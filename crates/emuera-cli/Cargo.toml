@@ -8,5 +8,6 @@ license.workspace = true
 emuera-core = { path = "../emuera-core" }
 emuera-data = { path = "../emuera-data" }
 emuera-script = { path = "../emuera-script" }
+emuera-runtime = { path = "../emuera-runtime" }
 serde = { workspace = true }
 serde_json = { workspace = true }

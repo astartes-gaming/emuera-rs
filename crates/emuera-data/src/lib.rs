@@ -7,5 +7,5 @@ pub mod variable;
 pub use character::{CharacterData, UserDefCharaArray};
 pub use constant::{CharacterTemplate, ConstantData, CsvNameTable};
 pub use game_base::GameBase;
-pub use var_code::{VarFlags, VariableCode};
-pub use variable::{Array2D, Array3D, UserDefScope, UserDefinedVarDef, UserDefinedVarStorage, VariableData};
+pub use var_code::{VarFlags, VariableCode, ext_save_codes};
+pub use variable::{Array2D, Array3D, CharacterPrintKind, UserDefScope, UserDefinedVarDef, UserDefinedVarStorage, VariableData};

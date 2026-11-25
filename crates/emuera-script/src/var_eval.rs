@@ -118,8 +118,9 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
             Ok(def.lengths.clone())
         }
         VarTarget::UserPrivate(name) => {
-            if let Some(invoker) = ctx.user_methods.as_deref() {
-                invoker.private_var_lengths(name)
+            let (invoker, env) = ctx.split_user_ref();
+            if let Some(invoker) = invoker {
+                invoker.private_var_lengths(name, &env)
             } else if let Some(def) = find_private_def(name, ctx) {
                 Ok(def.lengths.clone())
             } else {
@@ -325,8 +326,11 @@ pub fn get_var_int_at(
             }
         }
         VarTarget::UserPrivate(name) => {
-            if let Some(invoker) = ctx.user_methods.as_deref() {
-                return invoker.get_private_var(name, indices)?.as_int();
+            {
+                let (invoker, env) = ctx.split_user_ref();
+                if let Some(invoker) = invoker {
+                    return invoker.get_private_var(name, indices, &env)?.as_int();
+                }
             }
             if let Some(def) = find_private_def(name, ctx)
                 && def.is_const
@@ -420,8 +424,11 @@ pub fn get_var_str_at(
             }
         }
         VarTarget::UserPrivate(name) => {
-            if let Some(invoker) = ctx.user_methods.as_deref() {
-                return invoker.get_private_var(name, indices)?.into_str();
+            {
+                let (invoker, env) = ctx.split_user_ref();
+                if let Some(invoker) = invoker {
+                    return invoker.get_private_var(name, indices, &env)?.into_str();
+                }
             }
             if let Some(def) = find_private_def(name, ctx)
                 && def.is_const
@@ -445,6 +452,16 @@ pub fn set_var_int(
     ctx: &mut EvalContext<'_>,
 ) -> Result<(), EmueraError> {
     let indices = eval_var_indices(var, ctx)?;
+    set_var_int_at(var, &indices, value, ctx)
+}
+
+/// Assigns an integer to `var` at pre-evaluated `indices` (Builtin/Local/UserGlobal/UserChara/UserPrivate).
+pub fn set_var_int_at(
+    var: &VariableRef,
+    indices: &[i64],
+    value: i64,
+    ctx: &mut EvalContext<'_>,
+) -> Result<(), EmueraError> {
     if var.is_const || var.is_calc {
         return Err(EmueraError::code(format!(
             "読み取り専用の変数{}に代入しようとしました",
@@ -452,7 +469,7 @@ pub fn set_var_int(
         )));
     }
     match &var.target {
-        VarTarget::Builtin(code) => set_builtin_int(*code, value, &indices, ctx),
+        VarTarget::Builtin(code) => set_builtin_int(*code, value, indices, ctx),
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
             let len = local_int_len(*code, &key, ctx);
@@ -516,13 +533,14 @@ pub fn set_var_int(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let Some(invoker) = ctx.user_methods.as_deref_mut() else {
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
                 return Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
-                    position: ctx.position.clone(),
+                    position: env.position.clone(),
                 });
             };
-            invoker.set_private_var(name, &indices, Value::Int(value))
+            invoker.set_private_var(name, indices, Value::Int(value), &mut env)
         }
     }
 }
@@ -583,8 +601,14 @@ pub fn plus_var_int(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let invoker = ctx.user_methods.as_deref_mut().unwrap();
-            return invoker.plus_private_var(name, &indices, delta);
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
+                return Err(EmueraError::NotImpl {
+                    message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
+                    position: env.position.clone(),
+                });
+            };
+            return invoker.plus_private_var(name, &indices, delta, &mut env);
         }
     }
     Ok(next)
@@ -600,6 +624,16 @@ pub fn set_var_str(
         ctx.console.set_window_title(&value);
         return Ok(());
     }
+    set_var_str_at(var, &indices, value, ctx)
+}
+
+/// Assigns a string to `var` at pre-evaluated `indices` (Builtin/Local/UserGlobal/UserChara/UserPrivate).
+pub fn set_var_str_at(
+    var: &VariableRef,
+    indices: &[i64],
+    value: String,
+    ctx: &mut EvalContext<'_>,
+) -> Result<(), EmueraError> {
     if var.is_const || var.is_calc {
         return Err(EmueraError::code(format!(
             "読み取り専用の変数{}に代入しようとしました",
@@ -607,7 +641,7 @@ pub fn set_var_str(
         )));
     }
     match &var.target {
-        VarTarget::Builtin(code) => set_builtin_str(*code, value, &indices, ctx),
+        VarTarget::Builtin(code) => set_builtin_str(*code, value, indices, ctx),
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
             let len = local_str_len(*code, &key, ctx);
@@ -671,13 +705,14 @@ pub fn set_var_str(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let Some(invoker) = ctx.user_methods.as_deref_mut() else {
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
                 return Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
-                    position: ctx.position.clone(),
+                    position: env.position.clone(),
                 });
             };
-            invoker.set_private_var(name, &indices, Value::Str(value))
+            invoker.set_private_var(name, indices, Value::Str(value), &mut env)
         }
     }
 }

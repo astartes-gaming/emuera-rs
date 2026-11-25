@@ -1,7 +1,7 @@
 use crate::ast::{Align, CaseExpr, Expr, StrFormExpr, StrFormPart, TripleSymbolKind, VarTarget, VariableRef};
 use crate::methods;
 use crate::parser::make_binary_expr;
-use crate::value::{EvalContext, Value, ValueType};
+use crate::value::{EvalContext, UserCallArg, Value, ValueType};
 use crate::var_eval;
 use emuera_core::{EmueraError, OperatorCode, WarningLevel, strlen_lang};
 use emuera_data::VariableCode;
@@ -94,28 +94,43 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
             Value::Int(v) => Ok(v),
             Value::Str(_) => Err(EmueraError::exe("組み込み関数の戻り値型不整合")),
         },
-        Expr::UserCall { name, args, .. } => {
-            let mut eval_args = Vec::with_capacity(args.len());
-            for a in args {
-                match a {
-                    Some(e) => eval_args.push(Some(eval_expr(e, ctx)?)),
-                    None => eval_args.push(None),
-                }
-            }
-            let Some(invoker) = ctx.user_methods.as_deref_mut() else {
-                return Err(EmueraError::NotImpl {
-                    message: format!("ユーザー定義式中関数{name}()はこのコンテキストでは呼び出せません"),
-                    position: ctx.position.clone(),
-                });
-            };
-            invoker.call_user_method(name, &eval_args)?.as_int()
-        }
+        Expr::UserCall { name, args, .. } => eval_user_call(name, args, ctx)?.as_int(),
         Expr::Str(_) | Expr::StrForm(_) => {
             Err(EmueraError::code("文字列式を整数として使用することはできません"))
         }
     }
 }
 
+/// Evaluates a user-defined expression-function call, passing `REF` parameters as unevaluated variables.
+fn eval_user_call(
+    name: &str,
+    args: &[Option<Expr>],
+    ctx: &mut EvalContext<'_>,
+) -> Result<Value, EmueraError> {
+    let ref_flags: Vec<bool> = ctx
+        .idents
+        .get_user_method_sig(name)
+        .map(|sig| sig.params.iter().map(|p| p.is_ref).collect())
+        .unwrap_or_default();
+    let mut eval_args = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        match a {
+            Some(Expr::Var(v)) if ref_flags.get(i).copied().unwrap_or(false) => {
+                eval_args.push(Some(UserCallArg::Ref(v.clone())));
+            }
+            Some(e) => eval_args.push(Some(UserCallArg::Val(eval_expr(e, ctx)?))),
+            None => eval_args.push(None),
+        }
+    }
+    let (invoker, mut env) = ctx.split_user();
+    let Some(invoker) = invoker else {
+        return Err(EmueraError::NotImpl {
+            message: format!("ユーザー定義式中関数{name}()はこのコンテキストでは呼び出せません"),
+            position: env.position.clone(),
+        });
+    };
+    invoker.call_user_method(name, &eval_args, &mut env)
+}
 pub fn eval_str(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<String, EmueraError> {
     match expr {
         Expr::Str(s) => Ok(s.clone()),
@@ -169,22 +184,7 @@ pub fn eval_str(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<String, Emuera
             Value::Str(s) => Ok(s),
             Value::Int(_) => Err(EmueraError::exe("組み込み関数の戻り値型不整合")),
         },
-        Expr::UserCall { name, args, .. } => {
-            let mut eval_args = Vec::with_capacity(args.len());
-            for a in args {
-                match a {
-                    Some(e) => eval_args.push(Some(eval_expr(e, ctx)?)),
-                    None => eval_args.push(None),
-                }
-            }
-            let Some(invoker) = ctx.user_methods.as_deref_mut() else {
-                return Err(EmueraError::NotImpl {
-                    message: format!("ユーザー定義式中関数{name}()はこのコンテキストでは呼び出せません"),
-                    position: ctx.position.clone(),
-                });
-            };
-            invoker.call_user_method(name, &eval_args)?.into_str()
-        }
+        Expr::UserCall { name, args, .. } => eval_user_call(name, args, ctx)?.into_str(),
         _ => Err(EmueraError::code("数値式を文字列として使用することはできません")),
     }
 }

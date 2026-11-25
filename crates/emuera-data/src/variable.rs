@@ -364,3 +364,601 @@ impl VariableData {
         &mut self.data_string_array[code.slot_index()]
     }
 }
+
+/// Which character table `PRINT_ABL` / `PRINT_TALENT` / `PRINT_MARK` / `PRINT_EXP` formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacterPrintKind {
+    Abl,
+    Talent,
+    Mark,
+    Exp,
+}
+
+fn fill_zero(arr: &mut [i64]) {
+    arr.fill(0);
+}
+
+fn chara_index(target: i64, len: usize) -> Result<usize, EmueraError> {
+    if target < 0 || (target as usize) >= len {
+        return Err(EmueraError::code("存在しない登録キャラクタを参照しようとしました"));
+    }
+    Ok(target as usize)
+}
+
+/// Scalar accessors (`VariableEvaluator` system-variable properties).
+impl VariableData {
+    fn int0(&self, code: VariableCode) -> i64 {
+        self.data_integer_array[code.slot_index()]
+            .first()
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn set_int0(&mut self, code: VariableCode, v: i64) {
+        if let Some(s) = self.data_integer_array[code.slot_index()].first_mut() {
+            *s = v;
+        }
+    }
+
+    pub fn result(&self) -> i64 {
+        self.int0(VariableCode::RESULT)
+    }
+
+    pub fn set_result(&mut self, v: i64) {
+        self.set_int0(VariableCode::RESULT, v);
+    }
+
+    /// `SetResultX`: writes `values` into `RESULT:0..`, stopping at the array end.
+    pub fn set_result_x(&mut self, values: &[i64]) {
+        let arr = &mut self.data_integer_array[VariableCode::RESULT.slot_index()];
+        for (dst, src) in arr.iter_mut().zip(values) {
+            *dst = *src;
+        }
+    }
+
+    pub fn results(&self) -> &str {
+        self.data_string_array[VariableCode::RESULTS.slot_index()]
+            .first()
+            .and_then(|s| s.as_deref())
+            .unwrap_or("")
+    }
+
+    pub fn set_results(&mut self, s: impl Into<String>) {
+        if let Some(slot) = self.data_string_array[VariableCode::RESULTS.slot_index()].first_mut() {
+            *slot = Some(s.into());
+        }
+    }
+
+    pub fn target(&self) -> i64 {
+        self.int0(VariableCode::TARGET)
+    }
+
+    pub fn set_target(&mut self, v: i64) {
+        self.set_int0(VariableCode::TARGET, v);
+    }
+
+    pub fn master(&self) -> i64 {
+        self.int0(VariableCode::MASTER)
+    }
+
+    pub fn set_master(&mut self, v: i64) {
+        self.set_int0(VariableCode::MASTER, v);
+    }
+
+    pub fn assi(&self) -> i64 {
+        self.int0(VariableCode::ASSI)
+    }
+
+    pub fn set_assi(&mut self, v: i64) {
+        self.set_int0(VariableCode::ASSI, v);
+    }
+
+    pub fn nextcom(&self) -> i64 {
+        self.int0(VariableCode::NEXTCOM)
+    }
+
+    pub fn set_nextcom(&mut self, v: i64) {
+        self.set_int0(VariableCode::NEXTCOM, v);
+    }
+
+    pub fn prevcom(&self) -> i64 {
+        self.int0(VariableCode::PREVCOM)
+    }
+
+    pub fn set_prevcom(&mut self, v: i64) {
+        self.set_int0(VariableCode::PREVCOM, v);
+    }
+
+    pub fn selectcom(&self) -> i64 {
+        self.int0(VariableCode::SELECTCOM)
+    }
+
+    pub fn set_selectcom(&mut self, v: i64) {
+        self.set_int0(VariableCode::SELECTCOM, v);
+    }
+
+    pub fn count(&self) -> i64 {
+        self.int0(VariableCode::COUNT)
+    }
+
+    pub fn set_count(&mut self, v: i64) {
+        self.set_int0(VariableCode::COUNT, v);
+    }
+
+    pub fn savedata_text(&self) -> &str {
+        self.data_string[VariableCode::SAVEDATA_TEXT.slot_index()]
+            .as_deref()
+            .unwrap_or("")
+    }
+
+    pub fn set_savedata_text(&mut self, s: impl Into<String>) {
+        self.data_string[VariableCode::SAVEDATA_TEXT.slot_index()] = Some(s.into());
+    }
+
+    pub fn money(&self) -> i64 {
+        self.int0(VariableCode::MONEY)
+    }
+
+    pub fn set_money(&mut self, v: i64) {
+        self.set_int0(VariableCode::MONEY, v);
+    }
+
+    pub fn set_bought(&mut self, v: i64) {
+        self.set_int0(VariableCode::BOUGHT, v);
+    }
+
+    pub fn set_assiplay(&mut self, v: i64) {
+        self.set_int0(VariableCode::ASSIPLAY, v);
+    }
+
+    pub fn player(&self) -> i64 {
+        self.int0(VariableCode::PLAYER)
+    }
+
+    pub fn set_player(&mut self, v: i64) {
+        self.set_int0(VariableCode::PLAYER, v);
+    }
+}
+
+/// Character list operations (`VariableEvaluator.cs` 1030-1230).
+impl VariableData {
+    fn push_template(
+        &mut self,
+        tmpl: &crate::constant::CharacterTemplate,
+        constant: &ConstantData,
+        replace: &ReplaceConfig,
+    ) -> usize {
+        let chara = CharacterData::from_template(tmpl, constant, replace, &self.user_def_chara_defs);
+        self.characters.push(chara);
+        self.characters.len() - 1
+    }
+
+    pub fn add_character_use_sp(
+        &mut self,
+        no: i64,
+        is_sp: bool,
+        constant: &ConstantData,
+        replace: &ReplaceConfig,
+        compati_sp: bool,
+    ) -> Result<usize, EmueraError> {
+        let tmpl = constant
+            .get_character_template_use_sp(no, is_sp, compati_sp)
+            .ok_or_else(|| EmueraError::code("定義していないキャラクタを作成しようとしました"))?;
+        Ok(self.push_template(tmpl, constant, replace))
+    }
+
+    /// Falls back to the pseudo character when `csv_no` is undefined (as the original does).
+    pub fn add_character_from_csv_no(
+        &mut self,
+        csv_no: i64,
+        constant: &ConstantData,
+        replace: &ReplaceConfig,
+    ) -> usize {
+        let pseudo = crate::constant::CharacterTemplate::new(0);
+        let tmpl = constant
+            .get_character_template_from_csv_no(csv_no)
+            .unwrap_or(&pseudo);
+        self.push_template(tmpl, constant, replace)
+    }
+
+    pub fn add_pseudo_character(&mut self, constant: &ConstantData, replace: &ReplaceConfig) -> usize {
+        let pseudo = crate::constant::CharacterTemplate::new(0);
+        self.push_template(&pseudo, constant, replace)
+    }
+
+    pub fn del_character(&mut self, idx: i64) -> Result<(), EmueraError> {
+        if idx < 0 || (idx as usize) >= self.characters.len() {
+            return Err(EmueraError::code(format!(
+                "存在しない登録キャラクタ({idx})を削除しようとしました"
+            )));
+        }
+        self.characters.remove(idx as usize);
+        Ok(())
+    }
+
+    /// Deletes several characters at once; rejects out-of-range and duplicate indices.
+    pub fn del_characters(&mut self, list: &[i64]) -> Result<(), EmueraError> {
+        let mut del: Vec<usize> = Vec::with_capacity(list.len());
+        for &no in list {
+            if no < 0 || (no as usize) >= self.characters.len() {
+                return Err(EmueraError::code(format!(
+                    "存在しない登録キャラクタ({no})を削除しようとしました"
+                )));
+            }
+            if del.contains(&(no as usize)) {
+                return Err(EmueraError::code(format!(
+                    "同一の登録キャラクタ番号({no})が複数回指定されました"
+                )));
+            }
+            del.push(no as usize);
+        }
+        del.sort_unstable_by(|a, b| b.cmp(a));
+        for i in del {
+            self.characters.remove(i);
+        }
+        Ok(())
+    }
+
+    pub fn del_all_characters(&mut self) {
+        self.characters.clear();
+    }
+
+    /// `PickUpChara`: keeps only the listed characters (in order) and remaps MASTER/TARGET/ASSI.
+    pub fn pickup_chara(&mut self, list: &[i64]) -> Result<(), EmueraError> {
+        let old_target = self.target();
+        let old_assi = self.assi();
+        let old_master = self.master();
+        self.set_target(-1);
+        self.set_assi(-1);
+        self.set_master(-1);
+        let mut pick: Vec<i64> = Vec::new();
+        for &n in list {
+            if n >= 0 && !pick.contains(&n) {
+                pick.push(n);
+            }
+        }
+        for i in 0..pick.len() {
+            let ii = i as i64;
+            if ii != pick[i] {
+                self.swap_chara(pick[i], ii)?;
+                if let Some(pos) = pick.iter().position(|&p| p == ii)
+                    && pos > i
+                {
+                    pick[pos] = pick[i];
+                }
+            }
+            if self.target() < 0 && pick[i] == old_target {
+                self.set_target(ii);
+            }
+            if self.assi() < 0 && pick[i] == old_assi {
+                self.set_assi(ii);
+            }
+            if self.master() < 0 && pick[i] == old_master {
+                self.set_master(ii);
+            }
+        }
+        self.characters.truncate(pick.len());
+        Ok(())
+    }
+
+    pub fn swap_chara(&mut self, x: i64, y: i64) -> Result<(), EmueraError> {
+        let len = self.characters.len() as i64;
+        if x < 0 || x >= len || y < 0 || y >= len {
+            return Err(EmueraError::code("存在しない登録キャラクタを入れ替えようとしました"));
+        }
+        if x != y {
+            self.characters.swap(x as usize, y as usize);
+        }
+        Ok(())
+    }
+
+    pub fn copy_chara(&mut self, x: i64, y: i64) -> Result<(), EmueraError> {
+        let len = self.characters.len() as i64;
+        if x < 0 || x >= len {
+            return Err(EmueraError::code("コピー元のキャラクタが存在しません"));
+        }
+        if y < 0 || y >= len {
+            return Err(EmueraError::code("コピー先のキャラクタが存在しません"));
+        }
+        let src = self.characters[x as usize].deep_clone();
+        self.characters[y as usize] = src;
+        Ok(())
+    }
+
+    pub fn add_copy_chara(
+        &mut self,
+        x: i64,
+        constant: &ConstantData,
+        replace: &ReplaceConfig,
+    ) -> Result<usize, EmueraError> {
+        if x < 0 || (x as usize) >= self.characters.len() {
+            return Err(EmueraError::code("コピー元のキャラクタが存在しません"));
+        }
+        let src = self.characters[x as usize].deep_clone();
+        let idx = self.add_pseudo_character(constant, replace);
+        self.characters[idx] = src;
+        Ok(idx)
+    }
+}
+
+/// System-state updates and formatters (`VariableEvaluator.cs` 1230-1740).
+impl VariableData {
+    /// `ResetData`: local vars, defaults (except GLOBAL), and the character list.
+    pub fn reset_data(&mut self, constant: &ConstantData, replace: &ReplaceConfig) {
+        self.reset_local();
+        self.reset_to_default(constant, replace);
+        self.characters.clear();
+    }
+
+    /// `setDefaultStain(chara)`.
+    pub fn set_default_stain_chara(chara: &mut CharacterData, replace: &ReplaceConfig) {
+        let arr = &mut chara.data_integer_array[VariableCode::STAIN.slot_index()];
+        let def = &replace.stain_default;
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = def.get(i).copied().unwrap_or(0);
+        }
+    }
+
+    pub fn set_default_stain(&mut self, idx: usize, replace: &ReplaceConfig) -> Result<(), EmueraError> {
+        let chara = self
+            .characters
+            .get_mut(idx)
+            .ok_or_else(|| EmueraError::code("存在しないキャラクターを参照しようとしました"))?;
+        Self::set_default_stain_chara(chara, replace);
+        Ok(())
+    }
+
+    pub fn update_in_begin_train(&mut self, replace: &ReplaceConfig) {
+        self.set_assiplay(0);
+        self.set_prevcom(-1);
+        self.set_nextcom(-1);
+        fill_zero(&mut self.data_integer_array[VariableCode::TFLAG.slot_index()]);
+        self.data_string_array[VariableCode::TSTR.slot_index()].fill(Some(String::new()));
+        for chara in &mut self.characters {
+            for code in [VariableCode::GOTJUEL, VariableCode::TEQUIP, VariableCode::EX] {
+                fill_zero(&mut chara.data_integer_array[code.slot_index()]);
+            }
+            Self::set_default_stain_chara(chara, replace);
+            for code in [VariableCode::PALAM, VariableCode::SOURCE, VariableCode::TCVAR] {
+                fill_zero(&mut chara.data_integer_array[code.slot_index()]);
+            }
+        }
+    }
+
+    pub fn update_after_show_usercom(&mut self) {
+        for code in [VariableCode::UP, VariableCode::DOWN, VariableCode::LOSEBASE] {
+            fill_zero(&mut self.data_integer_array[code.slot_index()]);
+        }
+        for chara in &mut self.characters {
+            for code in [VariableCode::DOWNBASE, VariableCode::CUP, VariableCode::CDOWN] {
+                fill_zero(&mut chara.data_integer_array[code.slot_index()]);
+            }
+        }
+    }
+
+    pub fn update_after_input_com(&mut self) {
+        for chara in &mut self.characters {
+            fill_zero(&mut chara.data_integer_array[VariableCode::NOWEX.slot_index()]);
+        }
+    }
+
+    pub fn update_after_source_check(&mut self) {
+        for chara in &mut self.characters {
+            fill_zero(&mut chara.data_integer_array[VariableCode::SOURCE.slot_index()]);
+        }
+    }
+
+    pub fn item_sales(&self, item_no: i64, constant: &ConstantData) -> bool {
+        let sales = self.int_1d(VariableCode::ITEMSALES);
+        let names = constant.csv_name_list(CsvNameTable::Item);
+        if item_no < 0 || (item_no as usize) >= sales.len() || (item_no as usize) >= names.len() {
+            return false;
+        }
+        let i = item_no as usize;
+        sales[i] != 0 && names[i].is_some()
+    }
+
+    pub fn buy_item(&mut self, item_no: i64, constant: &ConstantData) -> bool {
+        if !self.item_sales(item_no, constant) {
+            return false;
+        }
+        let i = item_no as usize;
+        let Some(&price) = constant.item_price.get(i) else {
+            return false;
+        };
+        let money = self.money();
+        if money < price {
+            return false;
+        }
+        self.set_money(money.wrapping_sub(price));
+        if let Some(slot) = self.data_integer_array[VariableCode::ITEM.slot_index()].get_mut(i) {
+            *slot = slot.wrapping_add(1);
+        }
+        self.set_bought(item_no);
+        true
+    }
+
+    pub fn get_having_items_string(&self, constant: &ConstantData) -> String {
+        let items = self.int_1d(VariableCode::ITEM);
+        let names = constant.csv_name_list(CsvNameTable::Item);
+        let mut out = String::from("所持アイテム：");
+        let mut count = 0;
+        for (i, &n) in items.iter().take(names.len()).enumerate() {
+            if n == 0 {
+                continue;
+            }
+            count += 1;
+            if let Some(name) = &names[i] {
+                out.push_str(name);
+            }
+            out.push_str(&format!("({n}) "));
+        }
+        if count == 0 {
+            out.push_str("なし");
+        }
+        out
+    }
+
+    pub fn get_character_data_string(
+        &self,
+        target: i64,
+        kind: CharacterPrintKind,
+        constant: &ConstantData,
+    ) -> Result<String, EmueraError> {
+        let chara = &self.characters[chara_index(target, self.characters.len())?];
+        let (code, table) = match kind {
+            CharacterPrintKind::Abl => (VariableCode::ABL, CsvNameTable::Abl),
+            CharacterPrintKind::Talent => (VariableCode::TALENT, CsvNameTable::Talent),
+            CharacterPrintKind::Mark => (VariableCode::MARK, CsvNameTable::Mark),
+            CharacterPrintKind::Exp => (VariableCode::EXP, CsvNameTable::Exp),
+        };
+        let array = &chara.data_integer_array[code.slot_index()];
+        let names = constant.csv_name_list(table);
+        let mut out = String::new();
+        for (i, &v) in array.iter().enumerate() {
+            if i >= names.len() {
+                break;
+            }
+            if v == 0 {
+                continue;
+            }
+            let Some(name) = names[i].as_deref().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            match kind {
+                CharacterPrintKind::Abl | CharacterPrintKind::Mark => {
+                    out.push_str(&format!("{name}LV{v} "));
+                }
+                CharacterPrintKind::Talent => out.push_str(&format!("[{name}]")),
+                CharacterPrintKind::Exp => out.push_str(&format!("{name}{v} ")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `GetCharacterParamString`: `None` when the PALAM is zero and unnamed.
+    pub fn get_character_param_string(
+        &self,
+        target: i64,
+        param_code: usize,
+        constant: &ConstantData,
+    ) -> Result<Option<String>, EmueraError> {
+        let chara = &self.characters[chara_index(target, self.characters.len())?];
+        let palam = &chara.data_integer_array[VariableCode::PALAM.slot_index()];
+        let param = *palam
+            .get(param_code)
+            .ok_or_else(|| EmueraError::code("存在しない名称を取得しようとしました"))?;
+        let names = constant.csv_name_list(CsvNameTable::Palam);
+        let name = names
+            .get(param_code)
+            .and_then(|n| n.as_deref())
+            .unwrap_or("");
+        if param == 0 && name.is_empty() {
+            return Ok(None);
+        }
+        let lv = self.int_1d(VariableCode::PALAMLV);
+        let lv_at = |i: usize| lv.get(i).copied().unwrap_or(0);
+        let mut c = '-';
+        let mut border = lv_at(1);
+        for (idx, ch) in [(2usize, '='), (3, '>'), (4, '*')] {
+            if param >= border {
+                c = ch;
+                border = lv_at(idx);
+            }
+        }
+        let mut bar = String::from("[");
+        if border <= 0 || border <= param {
+            bar.extend(std::iter::repeat_n(c, 10));
+        } else if param <= 0 {
+            bar.extend(std::iter::repeat_n('.', 10));
+        } else {
+            let count = ((param.wrapping_mul(10) / border) as usize).min(10);
+            bar.extend(std::iter::repeat_n(c, count));
+            bar.extend(std::iter::repeat_n('.', 10 - count));
+        }
+        bar.push(']');
+        Ok(Some(format!("{name}{bar}{param:>6}")))
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    fn make() -> (ConstantData, ReplaceConfig, VariableData) {
+        let c = ConstantData::new();
+        let r = ReplaceConfig::default();
+        let v = VariableData::new(GameBase::default(), &c, &r);
+        (c, r, v)
+    }
+
+    fn add_numbered(v: &mut VariableData, c: &ConstantData, r: &ReplaceConfig, n: usize) {
+        for i in 0..n {
+            let idx = v.add_pseudo_character(c, r);
+            v.characters[idx].data_integer[VariableCode::NO.slot_index()] = 100 + i as i64;
+        }
+    }
+
+    fn nos(v: &VariableData) -> Vec<i64> {
+        v.characters.iter().map(|c| c.no()).collect()
+    }
+
+    #[test]
+    fn scalar_accessors() {
+        let (_, _, mut v) = make();
+        v.set_result(5);
+        v.set_result_x(&[1, 2, 3]);
+        assert_eq!(v.result(), 1);
+        v.set_results("hi");
+        assert_eq!(v.results(), "hi");
+        v.set_savedata_text("memo");
+        assert_eq!(v.savedata_text(), "memo");
+        assert_eq!(v.target(), 1);
+        assert_eq!(v.assi(), -1);
+    }
+
+    #[test]
+    fn delete_and_swap() {
+        let (c, r, mut v) = make();
+        add_numbered(&mut v, &c, &r, 4);
+        assert!(v.del_characters(&[1, 1]).is_err());
+        assert!(v.del_characters(&[9]).is_err());
+        v.del_characters(&[0, 2]).unwrap();
+        assert_eq!(nos(&v), vec![101, 103]);
+        v.swap_chara(0, 1).unwrap();
+        assert_eq!(nos(&v), vec![103, 101]);
+        assert!(v.swap_chara(0, 5).is_err());
+        v.add_copy_chara(0, &c, &r).unwrap();
+        assert_eq!(nos(&v), vec![103, 101, 103]);
+        v.del_all_characters();
+        assert!(v.characters.is_empty());
+    }
+
+    #[test]
+    fn pickup_preserves_target() {
+        let (c, r, mut v) = make();
+        add_numbered(&mut v, &c, &r, 4);
+        v.set_target(2);
+        v.set_master(0);
+        v.pickup_chara(&[2, 0]).unwrap();
+        assert_eq!(nos(&v), vec![102, 100]);
+        assert_eq!(v.target(), 0);
+        // Faithful to VariableEvaluator.PickUpChara: entries remapped by an earlier swap no longer
+        // match the old MASTER number, so MASTER stays -1 here.
+        assert_eq!(v.master(), -1);
+        assert_eq!(v.assi(), -1);
+    }
+
+    #[test]
+    fn begin_train_resets() {
+        let (c, r, mut v) = make();
+        add_numbered(&mut v, &c, &r, 1);
+        v.characters[0].data_integer_array[VariableCode::PALAM.slot_index()][0] = 9;
+        v.set_prevcom(4);
+        v.update_in_begin_train(&r);
+        assert_eq!(v.prevcom(), -1);
+        assert_eq!(v.characters[0].data_integer_array[VariableCode::PALAM.slot_index()][0], 0);
+        assert!(v.set_default_stain(3, &r).is_err());
+        v.set_default_stain(0, &r).unwrap();
+    }
+}

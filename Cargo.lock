@@ -86,6 +86,7 @@ version = "0.1.0"
 dependencies = [
  "emuera-core",
  "emuera-data",
+ "emuera-runtime",
  "emuera-script",
  "serde",
  "serde_json",
@@ -107,6 +108,20 @@ dependencies = [
  "bitflags",
  "emuera-core",
  "serde",
+]
+
+[[package]]
+name = "emuera-runtime"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "emuera-core",
+ "emuera-data",
+ "emuera-script",
+ "encoding_rs",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -46,5 +46,7 @@ pub use program::{
     Program,
 };
 pub use value::{
-    ConsoleQuery, EvalContext, HeadlessConsoleQuery, UserMethodInvoker, Value, ValueType,
+    ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, HeadlessConsoleQuery, UserCallArg,
+    UserMethodInvoker, Value, ValueType,
 };
+pub use var_eval::{set_var_int_at, set_var_str_at};

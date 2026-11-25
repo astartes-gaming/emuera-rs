@@ -1,15 +1,23 @@
 use emuera_core::{
-    Config, DiagnosticSink, RenameMap, ReplaceConfig, Sfmt19937, Warning, WarningLevel,
+    Config, DiagnosticSink, EmueraError, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937,
+    Warning, WarningLevel,
 };
 use emuera_data::{ConstantData, GameBase, VariableData};
+use emuera_runtime::{
+    ButtonValue, ConsoleStyleState, HeadlessConsole, InputRequest, InputResponse, InputType,
+    OutputEvent, Process, RunOutcome, RuntimeConsole, RuntimeGame,
+};
 use emuera_script::{
-    ErbLoadOptions, ErbLoader, EvalContext, HeaderFileLoader, HeaderLoadResult,
-    HeadlessConsoleQuery, IdentifierDictionary, ParseContext, Value, eval_expr, eval_str_form,
-    parse_expression_str, parse_str_form_str, restructure,
+    ConsoleQuery, ErbLoadOptions, ErbLoader, EvalContext, HeaderFileLoader, HeaderLoadResult,
+    HeadlessConsoleQuery, IdentifierDictionary, ParseContext, TextAlignment, Value, eval_expr,
+    eval_str_form, parse_expression_str, parse_str_form_str, restructure,
 };
 use serde::Serialize;
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 #[derive(Debug, Serialize)]
 struct InspectReport {
@@ -157,6 +165,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_usage();
+        print_run_usage();
         return ExitCode::SUCCESS;
     }
 
@@ -164,6 +173,7 @@ fn main() -> ExitCode {
         "inspect" => run_inspect_cmd(&args[1..]),
         "eval" => run_eval_cmd(&args[1..]),
         "check" => run_check_cmd(&args[1..]),
+        "run" => run_cmd(&args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -647,5 +657,438 @@ fn run_check_cmd(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[derive(Debug)]
+struct RunOptions {
+    game_dir: PathBuf,
+    inputs: VecDeque<String>,
+    auto_wait: bool,
+    save_dir: Option<PathBuf>,
+    max_steps: u64,
+    seed: u64,
+    debug: bool,
+    reduce_all: bool,
+    json: bool,
+}
+
+impl RunOptions {
+    fn parse(args: &[String]) -> Result<Option<Self>, String> {
+        let mut options = Self {
+            game_dir: PathBuf::new(),
+            inputs: VecDeque::new(),
+            auto_wait: false,
+            save_dir: None,
+            max_steps: 1_000_000,
+            seed: 1,
+            debug: false,
+            reduce_all: false,
+            json: false,
+        };
+        let mut args = args.iter().map(String::as_str);
+        let mut game_dir = None;
+        while let Some(arg) = args.next() {
+            match arg {
+                "-h" | "--help" => return Ok(None),
+                "--auto-wait" => options.auto_wait = true,
+                "--debug" => options.debug = true,
+                "--all" | "--reduce-all" => options.reduce_all = true,
+                "--json" => options.json = true,
+                "--input" | "--inputs" | "--save-dir" | "--max-steps" | "--seed" => {
+                    let value = args.next().ok_or_else(|| format!("Missing value for {arg}"))?;
+                    match arg {
+                        "--input" => options.inputs.push_back(value.to_owned()),
+                        "--inputs" => {
+                            if let Some(path) = value.strip_prefix('@') {
+                                let content = std::fs::read_to_string(path)
+                                    .map_err(|err| format!("Could not read inputs file {path}: {err}"))?;
+                                for line in content.lines() {
+                                    append_inputs(&mut options.inputs, line);
+                                }
+                            } else {
+                                append_inputs(&mut options.inputs, value);
+                            }
+                        }
+                        "--save-dir" => options.save_dir = Some(PathBuf::from(value)),
+                        "--max-steps" => {
+                            options.max_steps = value.parse().map_err(|_| format!("Invalid step budget: {value}"))?;
+                        }
+                        "--seed" => {
+                            options.seed = value.parse().map_err(|_| format!("Invalid seed: {value}"))?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                flag if flag.starts_with('-') => return Err(format!("Unknown flag: {flag}")),
+                path if game_dir.is_none() => game_dir = Some(PathBuf::from(path)),
+                other => return Err(format!("Unexpected argument: {other}")),
+            }
+        }
+        options.game_dir = game_dir.ok_or("Missing <game_dir> argument")?;
+        Ok(Some(options))
+    }
+}
+
+fn append_inputs(queue: &mut VecDeque<String>, list: &str) {
+    queue.extend(
+        list.split([',', '\n'])
+            .map(|value| value.strip_suffix('\r').unwrap_or(value).to_owned()),
+    );
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RunReport {
+    outcome: &'static str,
+    steps: u64,
+    lines: Vec<String>,
+    events: Vec<OutputEvent>,
+    pending_input: Option<InputRequest>,
+    warnings: Vec<Warning>,
+    error: Option<String>,
+    await_ms: Option<i64>,
+}
+
+fn print_run_usage() {
+    println!("  emuera-cli run <game_dir> [--input <str>] [--inputs <list|@file>] [--auto-wait] [--save-dir <path>] [--max-steps <n>] [--seed <u64>] [--debug] [--all|--reduce-all] [--json]");
+}
+
+fn run_cmd(args: &[String]) -> ExitCode {
+    let mut options = match RunOptions::parse(args) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            print_run_usage();
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut report = RunReport::default();
+    if let Err(err) = run_game(&mut options, &mut report) {
+        report.outcome = "Error";
+        report.error = Some(err.to_string());
+    }
+    if options.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("JSON serialization error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        for line in &report.lines {
+            println!("{line}");
+        }
+        for warning in &report.warnings {
+            eprintln!("{warning}");
+        }
+        if let Some(error) = &report.error {
+            eprintln!("Error: {error}");
+        } else if let Some(request) = &report.pending_input {
+            eprintln!("Waiting for input: {:?}", request.input_type);
+        } else if let Some(ms) = report.await_ms {
+            eprintln!("Await: {ms} ms");
+        } else if report.outcome == "StepLimitReached" {
+            eprintln!("Step limit reached after {} steps", report.steps);
+        }
+    }
+    if report.error.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_game(options: &mut RunOptions, report: &mut RunReport) -> Result<(), Box<dyn std::error::Error>> {
+    let mut loaded = load_game(&options.game_dir, false)?;
+    if options.debug {
+        loaded.diag.min_level = WarningLevel::Info.as_i32();
+    }
+    let program = ErbLoader::load_erb_dir(
+        &options.game_dir.join("erb"),
+        &loaded.config,
+        &loaded.replace,
+        &loaded.rename,
+        &loaded.constant,
+        &mut loaded.var_data,
+        &mut loaded.idents,
+        &mut loaded.diag,
+        ErbLoadOptions {
+            debug_mode: options.debug,
+            analysis_mode: false,
+            force_reduce_all: options.reduce_all,
+        },
+    );
+    if program.is_err() || loaded.erh_result.had_error
+        || loaded.diag.warnings().iter().any(|warning| warning.level >= WarningLevel::Error)
+    {
+        report.warnings = loaded.diag.drain();
+        program?;
+        return Err("script loading reported errors".into());
+    }
+    let (program, _) = program?;
+    let game = RuntimeGame {
+        config: loaded.config,
+        replace: loaded.replace,
+        constant: loaded.constant,
+        var_data: loaded.var_data,
+        idents: loaded.idents,
+        program,
+        diag: loaded.diag,
+        rng: Sfmt19937::from_seed(options.seed as i64),
+        game_dir: options.game_dir.clone(),
+        save_dir: options.save_dir.clone(),
+        debug_mode: options.debug,
+    };
+    let output = Rc::new(Cell::new(None));
+    let console = CapturedConsole {
+        inner: HeadlessConsole::new(),
+        output: Rc::clone(&output),
+    };
+    let mut process = Process::new(game, Box::new(console));
+    let result = drive_process(&mut process, options, report);
+    report.steps = process.total_steps();
+    report.pending_input = process.pending_input().cloned();
+    report.warnings = process.game_mut().diag.drain();
+    drop(process);
+    let mut output = output.take().expect("process released its console");
+    report.lines = output.take_all_lines();
+    report.events = std::mem::take(&mut output.events);
+    result
+}
+
+fn drive_process(
+    process: &mut Process,
+    options: &mut RunOptions,
+    report: &mut RunReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    process.begin_title()?;
+    loop {
+        let remaining_steps = options.max_steps.saturating_sub(process.total_steps());
+        match process.run(remaining_steps)? {
+            RunOutcome::Quit => report.outcome = "Quit",
+            RunOutcome::StepLimitReached { .. } => report.outcome = "StepLimitReached",
+            RunOutcome::Await { .. } if options.auto_wait => continue,
+            RunOutcome::Await { ms } => {
+                report.outcome = "Await";
+                report.await_ms = Some(ms);
+            }
+            RunOutcome::WaitInput(request) => {
+                if let Some(response) = next_response(request.input_type, &mut options.inputs, options.auto_wait)? {
+                    process.submit_input(response)?;
+                    continue;
+                }
+                report.outcome = "WaitInput";
+            }
+        }
+        return Ok(());
+    }
+}
+
+fn next_response(
+    input_type: InputType,
+    inputs: &mut VecDeque<String>,
+    auto_wait: bool,
+) -> Result<Option<InputResponse>, String> {
+    let key = match input_type {
+        InputType::EnterKey | InputType::Void => Some(InputResponse::Enter),
+        InputType::AnyKey => Some(InputResponse::AnyKey),
+        _ => None,
+    };
+    if let Some(key) = key {
+        return Ok((auto_wait || inputs.pop_front().is_some()).then_some(key));
+    }
+    if input_type == InputType::PrimitiveMouseKey {
+        return Ok(None);
+    }
+    let Some(value) = inputs.pop_front() else {
+        return Ok(None);
+    };
+    let response = match input_type {
+        InputType::IntValue | InputType::IntButton => InputResponse::Int(
+            value.trim().parse().map_err(|_| format!("Expected an integer for {input_type:?}, got {value:?}"))?,
+        ),
+        InputType::StrValue => InputResponse::Str(value),
+        InputType::AnyValue => match value.trim().parse() {
+            Ok(number) => InputResponse::Int(number),
+            Err(_) => InputResponse::Str(value),
+        },
+        _ => unreachable!(),
+    };
+    Ok(Some(response))
+}
+
+// Process owns a trait object, so return the headless output when it releases the console.
+struct CapturedConsole {
+    inner: HeadlessConsole,
+    output: Rc<Cell<Option<HeadlessConsole>>>,
+}
+
+impl Drop for CapturedConsole {
+    fn drop(&mut self) {
+        self.output.set(Some(std::mem::take(&mut self.inner)));
+    }
+}
+
+macro_rules! forward_console {
+    ($($name:ident($receiver:ident: $receiver_ty:ty $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name($receiver: $receiver_ty $(, $arg: $ty)*) $(-> $ret)? {
+            $receiver.inner.$name($($arg),*)
+        })*
+    };
+}
+
+impl ConsoleQuery for CapturedConsole {
+    forward_console! {
+        line_count(self: &Self) -> i64;
+        is_timeout(self: &Self) -> i64;
+        is_skip(self: &Self) -> bool;
+        window_title(self: &Self) -> Option<&str>;
+        set_window_title(self: &mut Self, title: &str);
+        draw_line_str(self: &Self) -> Option<&str>;
+        color(self: &Self, config: &Config) -> i64;
+        bg_color(self: &Self, config: &Config) -> i64;
+        focus_color(self: &Self, config: &Config) -> i64;
+        font(self: &Self, config: &Config) -> String;
+        font_style(self: &Self) -> i64;
+        current_align(self: &Self) -> &'static str;
+        current_redraw(self: &Self) -> i64;
+        line_is_empty(self: &Self) -> bool;
+        html_get_printed_str(self: &Self, line_no: i64) -> Result<String, EmueraError>;
+        html_pop_printing_str(self: &mut Self) -> Result<String, EmueraError>;
+        current_file(self: &Self) -> &str;
+        current_function(self: &Self) -> &str;
+        current_line(self: &Self) -> i64;
+        emit_print(self: &mut Self, text: &str);
+        emit_print_plain(self: &mut Self, text: &str);
+        emit_print_single_line(self: &mut Self, text: &str);
+        emit_print_html(self: &mut Self, html: &str, no_newline: bool);
+        emit_print_img(self: &mut Self, name: &str);
+        emit_print_shape(self: &mut Self, kind: &str, params: &[i32]);
+        emit_print_temporary_line(self: &mut Self, text: &str);
+        emit_new_line(self: &mut Self);
+        emit_print_c(self: &mut Self, text: &str, right_align: bool, config: &Config);
+        emit_draw_line(self: &mut Self, config: &Config);
+        emit_draw_custom_line(self: &mut Self, pattern: &str, config: &Config);
+        emit_set_draw_line_str(self: &mut Self, s: Option<String>);
+        emit_print_button_int(self: &mut Self, text: &str, value: i64);
+        emit_print_button_str(self: &mut Self, text: &str, value: &str);
+        emit_clear_display(self: &mut Self);
+        emit_clear_lines(self: &mut Self, count: usize);
+        emit_clear_text_box(self: &mut Self);
+        emit_debug_print(self: &mut Self, text: &str);
+        emit_debug_new_line(self: &mut Self);
+        emit_debug_clear(self: &mut Self);
+        emit_set_color(self: &mut Self, color: i64);
+        emit_reset_color(self: &mut Self);
+        emit_set_bg_color(self: &mut Self, color: i64);
+        emit_reset_bg_color(self: &mut Self);
+        emit_set_focus_color(self: &mut Self, color: i64);
+        emit_set_font(self: &mut Self, name: Option<&str>);
+        emit_set_font_style(self: &mut Self, style: i64);
+        emit_set_alignment(self: &mut Self, align: TextAlignment);
+        emit_set_redraw(self: &mut Self, redraw: bool);
+        emit_reset_style(self: &mut Self);
+        emit_set_use_user_style(self: &mut Self, v: bool);
+        emit_set_use_set_color_style(self: &mut Self, v: bool);
+        emit_set_is_timeout(self: &mut Self, timeout: bool);
+        emit_set_is_skip(self: &mut Self, skip: bool);
+        emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
+        emit_set_tooltip_delay(self: &mut Self, ms: i32);
+        emit_set_tooltip_duration(self: &mut Self, ms: i32);
+        emit_set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+        emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
+    }
+}
+
+impl RuntimeConsole for CapturedConsole {
+    forward_console! {
+        as_query_mut(self: &mut Self) -> &mut dyn ConsoleQuery;
+        print(self: &mut Self, text: &str);
+        print_plain(self: &mut Self, text: &str);
+        print_single_line(self: &mut Self, text: &str);
+        print_html(self: &mut Self, html: &str, no_newline: bool);
+        print_img(self: &mut Self, name: &str);
+        print_shape(self: &mut Self, kind: &str, params: &[i32]);
+        print_temporary_line(self: &mut Self, text: &str);
+        new_line(self: &mut Self);
+        print_c(self: &mut Self, text: &str, right_align: bool, config: &Config);
+        draw_line(self: &mut Self, config: &Config);
+        draw_custom_line(self: &mut Self, pattern: &str, config: &Config);
+        set_draw_line_str(self: &mut Self, s: Option<String>);
+        print_button(self: &mut Self, text: &str, value: ButtonValue);
+        clear_display(self: &mut Self);
+        clear_lines(self: &mut Self, count: usize);
+        clear_text_box(self: &mut Self);
+        debug_print(self: &mut Self, text: &str);
+        debug_new_line(self: &mut Self);
+        debug_clear(self: &mut Self);
+        style(self: &Self) -> &ConsoleStyleState;
+        style_mut(self: &mut Self) -> &mut ConsoleStyleState;
+        reset_style(self: &mut Self);
+        set_use_user_style(self: &mut Self, v: bool);
+        set_use_set_color_style(self: &mut Self, v: bool);
+        set_is_timeout(self: &mut Self, timeout: bool);
+        set_is_skip(self: &mut Self, skip: bool);
+        set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
+        set_tooltip_delay(self: &mut Self, ms: i32);
+        set_tooltip_duration(self: &mut Self, ms: i32);
+        set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+        output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
+        last_line_is_temporary(self: &Self) -> bool;
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<RunOptions>, String> {
+        RunOptions::parse(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parses_options_in_order() {
+        let options = parse(&[
+            "game", "--input", "-7", "--inputs", "a,b\r\nc", "--input", "",
+            "--auto-wait", "--save-dir", "saves", "--max-steps", "42",
+            "--seed", "18446744073709551615", "--debug", "--all", "--json",
+        ]).unwrap().unwrap();
+        assert_eq!(options.game_dir, Path::new("game"));
+        assert_eq!(options.inputs, ["-7", "a", "b", "c", ""]);
+        assert_eq!(options.save_dir.as_deref(), Some(Path::new("saves")));
+        assert_eq!(options.max_steps, 42);
+        assert_eq!(options.seed, u64::MAX);
+        assert!(options.auto_wait && options.debug && options.reduce_all && options.json);
+    }
+
+    #[test]
+    fn validates_arguments() {
+        assert!(parse(&["--help"]).unwrap().is_none());
+        for args in [
+            &[][..], &["game", "--input"], &["game", "--seed", "-1"],
+            &["game", "--max-steps", "no"], &["game", "--unknown"], &["game", "extra"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&["game"]).unwrap().unwrap().max_steps, 1_000_000);
+    }
+
+    #[test]
+    fn converts_queued_inputs_and_preserves_values_across_auto_waits() {
+        let mut inputs = VecDeque::new();
+        append_inputs(&mut inputs, " 12 ,hello,,");
+        assert_eq!(next_response(InputType::AnyKey, &mut inputs, true), Ok(Some(InputResponse::AnyKey)));
+        assert_eq!(next_response(InputType::IntButton, &mut inputs, true), Ok(Some(InputResponse::Int(12))));
+        assert_eq!(next_response(InputType::AnyValue, &mut inputs, true), Ok(Some(InputResponse::Str("hello".into()))));
+        assert_eq!(next_response(InputType::EnterKey, &mut inputs, false), Ok(Some(InputResponse::Enter)));
+        assert_eq!(next_response(InputType::StrValue, &mut inputs, true), Ok(Some(InputResponse::Str(String::new()))));
+        assert_eq!(next_response(InputType::Void, &mut inputs, false), Ok(None));
+        inputs.push_back("bad".into());
+        assert!(next_response(InputType::IntValue, &mut inputs, false).is_err());
     }
 }

@@ -1,0 +1,721 @@
+﻿//! Non-flow instruction execution.
+
+use crate::chara_ops::{self, Operand};
+use crate::console::InputType;
+use crate::process::{ExecEnv, StepResult};
+use crate::state::PendingScriptInput;
+use emuera_core::{EmueraError, OperatorCode, ScriptPosition, Sfmt19937};
+use emuera_data::{CharacterPrintKind, CsvNameTable, VariableCode};
+use emuera_script::{
+    eval_expr, eval_int, eval_str_form, FunctionCode, InstructionArg, PrintVItem, Value,
+};
+
+pub(crate) fn position(env: &ExecEnv<'_>) -> Option<ScriptPosition> {
+    let line = env.state.current_line()?;
+    Some(env.program.get_label(line.label).lines.get(line.index)?.position.clone())
+}
+
+fn display(value: Value) -> String {
+    match value {
+        Value::Int(n) => n.to_string(),
+        Value::Str(s) => s,
+    }
+}
+
+fn text(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<String, EmueraError> {
+    use InstructionArg::*;
+    env.with_eval_ctx(position(env), |ctx| match arg {
+        RawStr(s) => Ok(s.clone()),
+        StrForm(form) => eval_str_form(form, ctx),
+        Str(expr) | Int(expr) => Ok(display(eval_expr(expr, ctx)?)),
+        OptStr(Some(expr)) => Ok(display(eval_expr(expr, ctx)?)),
+        OptStr(None) | Void => Ok(String::new()),
+        PrintV(items) => {
+            let mut result = String::new();
+            for item in items {
+                match item {
+                    PrintVItem::RawStr(s) => result.push_str(s),
+                    PrintVItem::Expr(expr) => result.push_str(&display(eval_expr(expr, ctx)?)),
+                }
+            }
+            Ok(result)
+        }
+        _ => Err(EmueraError::code("Expected a text argument")),
+    })
+}
+
+pub(crate) fn ints(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<Vec<i64>, EmueraError> {
+    use InstructionArg::*;
+    env.with_eval_ctx(position(env), |ctx| match arg {
+        Int(expr) | OptInt(Some(expr)) => Ok(vec![eval_int(expr, ctx)?]),
+        IntVec(exprs) => exprs.iter().map(|e| eval_int(e, ctx)).collect(),
+        Void | OptInt(None) => Ok(Vec::new()),
+        _ => Err(EmueraError::code("Expected integer arguments")),
+    })
+}
+
+pub(crate) fn exec_non_flow_instruction(
+    env: &mut ExecEnv<'_>,
+    code: FunctionCode,
+    arg: &InstructionArg,
+) -> Result<StepResult, EmueraError> {
+    use FunctionCode::*;
+    let pos = position(env);
+    match code {
+        PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
+        | PRINTFORM | PRINTFORML | PRINTFORMW | PRINTFORMS | PRINTFORMSL | PRINTFORMSW
+        | PRINTK | PRINTKL | PRINTKW | PRINTVK | PRINTVKL | PRINTVKW | PRINTSK | PRINTSKL
+        | PRINTSKW | PRINTFORMK | PRINTFORMKL | PRINTFORMKW | PRINTFORMSK | PRINTFORMSKL
+        | PRINTFORMSKW | PRINTD | PRINTDL | PRINTDW | PRINTVD | PRINTVDL | PRINTVDW
+        | PRINTSD | PRINTSDL | PRINTSDW | PRINTFORMD | PRINTFORMDL | PRINTFORMDW
+        | PRINTFORMSD | PRINTFORMSDL | PRINTFORMSDW | PRINTSINGLE | PRINTSINGLEV
+        | PRINTSINGLES | PRINTSINGLEFORM | PRINTSINGLEFORMS | PRINTSINGLEK | PRINTSINGLEVK
+        | PRINTSINGLESK | PRINTSINGLEFORMK | PRINTSINGLEFORMSK | PRINTSINGLED | PRINTSINGLEVD
+        | PRINTSINGLESD | PRINTSINGLEFORMD | PRINTSINGLEFORMSD | PRINTC | PRINTLC
+        | PRINTFORMC | PRINTFORMLC | PRINTCK | PRINTLCK | PRINTFORMCK | PRINTFORMLCK
+        | PRINTCD | PRINTLCD | PRINTFORMCD | PRINTFORMLCD | PRINTPLAIN | PRINTPLAINFORM => {
+            if env.state.skip_print() {
+                return Ok(StepResult::Continue);
+            }
+            let name = code.canonical_name();
+            let s = print_text(env, arg, name.contains("FORMS"))?;
+            let style = name.trim_end_matches(['L', 'W']).chars().last();
+            env.console.emit_set_use_user_style(true);
+            let s = if style == Some('K') {
+                convert_kana(s, env.state.force_kana)
+            } else {
+                s
+            };
+            env.console.emit_set_use_set_color_style(style != Some('D'));
+            if matches!(code, PRINTPLAIN | PRINTPLAINFORM) {
+                env.console.emit_print_plain(&s);
+            } else if name.starts_with("PRINTSINGLE") {
+                env.console.emit_print_single_line(&s);
+            } else if name.trim_end_matches(['K', 'D']).ends_with('C') {
+                let left = name.trim_end_matches(['K', 'D']).ends_with("LC");
+                env.console.emit_print_c(&s, !left, env.config);
+            } else {
+                env.console.emit_print(&s);
+            }
+            env.console.emit_set_use_user_style(true);
+            env.console.emit_set_use_set_color_style(true);
+            if name.ends_with(['L', 'W']) && !name.starts_with("PRINTSINGLE") {
+                env.console.emit_new_line();
+            }
+            if name.ends_with('W') {
+                let req = env.new_request(InputType::EnterKey);
+                return env.request_script_input(req, PendingScriptInput::Wait);
+            }
+        }
+        PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC | HTML_PRINT | PRINT_IMG | PRINT_RECT
+        | PRINT_SPACE | DRAWLINE | DRAWLINEFORM | BAR | BARL | PRINT_ABL | PRINT_TALENT
+        | PRINT_MARK | PRINT_EXP | PRINT_PALAM | PRINT_ITEM | PRINT_SHOPITEM | REUSELASTLINE => {
+            if !env.state.skip_print() {
+                print_extra(env, code, arg)?;
+            }
+        }
+        Null => {}
+        Method => {
+            if let InstructionArg::MethodExpr(expr) = arg {
+                env.with_eval_ctx(pos, |ctx| eval_expr(expr, ctx))?;
+            }
+        }
+        Set | TIMES | SWAP | SETBIT | CLEARBIT | INVERTBIT | POWER => mutate(env, code, arg)?,
+        VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYCOPY | SPLIT
+        | HTML_TAGSPLIT | ADDCHARA | ADDSPCHARA | ADDDEFCHARA | ADDVOIDCHARA | DELCHARA
+        | DELALLCHARA | PICKUPCHARA | SWAPCHARA | COPYCHARA | ADDCOPYCHARA | SORTCHARA
+        | UPCHECK | CUPCHECK | RESET_STAIN => {
+            return chara_ops::exec_chara_or_array_instruction(env, code, arg);
+        }
+        FORCEKANA => {
+            let mode = ints(env, arg)?
+                .first()
+                .copied()
+                .ok_or_else(|| EmueraError::code("FORCEKANAの引数が不足しています"))?;
+            if !(0..=3).contains(&mode) {
+                return Err(EmueraError::code("FORCEKANA requires a mode from 0 to 3"));
+            }
+            env.state.force_kana = mode;
+        }
+        CLEARLINE => {
+            let count = ints(env, arg)?.first().copied().unwrap_or(1).max(0);
+            env.console.emit_clear_lines(count as usize);
+        }
+        CLEARTEXTBOX => env.console.emit_clear_text_box(),
+        CUSTOMDRAWLINE => {
+            let s = text(env, arg)?;
+            env.console.emit_set_draw_line_str((!s.is_empty()).then_some(s));
+        }
+        SETCOLOR | SETBGCOLOR | SETCOLORBYNAME | SETBGCOLORBYNAME => {
+            let color = match arg {
+                InstructionArg::Color { args } => {
+                    let values = env.with_eval_ctx(pos, |ctx| {
+                        args.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>()
+                    })?;
+                    match values.as_slice() {
+                        [packed] if (0..=0xffffff).contains(packed) => *packed,
+                        [r, g, b] if values.iter().all(|v| (0..=255).contains(v)) => {
+                            (r << 16) | (g << 8) | b
+                        }
+                        _ => return Err(EmueraError::code("Invalid RGB color")),
+                    }
+                }
+                InstructionArg::ColorByName(name) => {
+                    let expr = emuera_script::Expr::BuiltinCall {
+                        id: emuera_script::BuiltinMethodId::ColorFromName,
+                        name: "COLOR_FROMNAME".into(),
+                        args: vec![Some(emuera_script::Expr::Str(name.clone()))],
+                        return_type: emuera_script::ValueType::Int,
+                    };
+                    env.with_eval_ctx(pos, |ctx| eval_int(&expr, ctx))?
+                }
+                _ => return Err(EmueraError::code("Expected a color")),
+            };
+            if matches!(code, SETCOLOR | SETCOLORBYNAME) {
+                env.console.emit_set_color(color);
+            } else {
+                env.console.emit_set_bg_color(color);
+            }
+        }
+        RESETCOLOR => env.console.emit_reset_color(),
+        RESETBGCOLOR => env.console.emit_reset_bg_color(),
+        FONTBOLD => env.console.emit_set_font_style(env.console.font_style() | 1),
+        FONTITALIC => env.console.emit_set_font_style(env.console.font_style() | 2),
+        FONTREGULAR => env.console.emit_set_font_style(0),
+        FONTSTYLE => {
+            let style = ints(env, arg)?.first().copied().unwrap_or(0) & 0xf;
+            env.console.emit_set_font_style(style);
+        }
+        SETFONT => {
+            let name = text(env, arg)?;
+            env.console.emit_set_font((!name.is_empty()).then_some(name.as_str()));
+        }
+        ALIGNMENT => {
+            if let InstructionArg::Alignment(align) = arg {
+                env.console.emit_set_alignment(*align);
+            }
+        }
+        REDRAW => {
+            let redraw = ints(env, arg)?.first().copied().unwrap_or(1);
+            env.console.emit_set_redraw(redraw & 1 != 0);
+        }
+        TOOLTIP_SETCOLOR => {
+            if let InstructionArg::TooltipColor { fg, bg } = arg {
+                let (fg, bg) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(fg, ctx)?, eval_int(bg, ctx)?)))?;
+                env.console.emit_set_tooltip_color(fg, bg);
+            }
+        }
+        TOOLTIP_SETDELAY | TOOLTIP_SETDURATION => {
+            let raw = ints(env, arg)?
+                .first()
+                .copied()
+                .ok_or_else(|| EmueraError::code("TOOLTIP設定の引数が不足しています"))?;
+            let ms = i32::try_from(raw).map_err(|_| EmueraError::code("Tooltip time out of range"))?;
+            if code == TOOLTIP_SETDELAY {
+                env.console.emit_set_tooltip_delay(ms);
+            } else {
+                env.console.emit_set_tooltip_duration(ms);
+            }
+        }
+        DEBUGPRINT | DEBUGPRINTL | DEBUGPRINTFORM | DEBUGPRINTFORML | DEBUGCLEAR | ASSERT => {
+            if env.debug_mode {
+                match code {
+                    DEBUGCLEAR => env.console.emit_debug_clear(),
+                    ASSERT => {
+                        let cond = ints(env, arg)?
+                            .first()
+                            .copied()
+                            .ok_or_else(|| EmueraError::code("ASSERTの引数が不足しています"))?;
+                        if cond == 0 {
+                            return Err(EmueraError::code("ASSERT failed"));
+                        }
+                    }
+                    _ => {
+                        let s = text(env, arg)?;
+                        env.console.emit_debug_print(&s);
+                        if matches!(code, DEBUGPRINTL | DEBUGPRINTFORML) {
+                            env.console.emit_debug_new_line();
+                        }
+                    }
+                }
+            }
+        }
+        PUTFORM => {
+            let s = text(env, arg)?;
+            let mut saved = env.vars.savedata_text().to_owned();
+            saved.push_str(&s);
+            env.vars.set_savedata_text(saved);
+        }
+        OUTPUTLOG => {
+            let name = text(env, arg)?;
+            let file_name = if name.is_empty() {
+                "emuera.log"
+            } else {
+                crate::save_load::check_dat_filename(&name)?;
+                &name
+            };
+            let path = env.save_base_dir().join(file_name);
+            env.console.emit_output_log(&path, false, env.config)?;
+        }
+        RANDOMIZE => {
+            let seed = ints(env, arg)?.first().copied().unwrap_or(0);
+            *env.rng = Sfmt19937::from_seed(seed);
+        }
+        DUMPRAND => {
+            let state = env.rng.get_rand();
+            let dst = env.vars.int_1d_mut(VariableCode::RANDDATA);
+            let len = dst.len().min(state.len());
+            dst[..len].copy_from_slice(&state[..len]);
+        }
+        INITRAND => env.rng.set_rand(env.vars.int_1d(VariableCode::RANDDATA))?,
+        GETTIME => {
+            let now = chrono::Local::now();
+            let result = now.format("%Y%m%d%H%M%S%3f").to_string().parse().map_err(|_| EmueraError::code("Date out of range"))?;
+            env.vars.set_result(result);
+            env.vars.set_results(now.format("%Y/%m/%d %H:%M:%S").to_string());
+        }
+        STRLEN | STRLENFORM | STRLENU | STRLENFORMU => {
+            let s = text(env, arg)?;
+            let length = if matches!(code, STRLENU | STRLENFORMU) {
+                s.encode_utf16().count()
+            } else {
+                emuera_core::strlen_lang(&s, env.config.use_language)
+            };
+            env.vars.set_result(length as i64);
+        }
+        PRINTCPERLINE => env.vars.set_result(i64::from(env.config.print_c_per_line)),
+        SAVENOS => env.vars.set_result(i64::from(env.config.save_data_nos)),
+        ENCODETOUNI => {
+            let s = text(env, arg)?;
+            let mut values = vec![0];
+            values.extend(s.chars().map(|c| i64::from(u32::from(c))));
+            values[0] = values.len() as i64 - 1;
+            if values.len() > env.vars.int_1d(VariableCode::RESULT).len() {
+                return Err(EmueraError::code("ENCODETOUNI exceeds RESULT capacity"));
+            }
+            env.vars.set_result_x(&values);
+        }
+        VARSIZE => {
+            let name = text(env, arg)?;
+            let var = chara_ops::named_var(env, &name)?;
+            let sizes = Operand::resolve(env, &var)?.lengths(env)?;
+            let mut values = Vec::with_capacity(3);
+            for size in sizes {
+                values.push(size as i64);
+            }
+            env.vars.set_result_x(&values);
+        }
+        SAVEVAR | LOADVAR => {
+            return Err(EmueraError::NotImpl {
+                message: format!("{} is unavailable in Emuera 1824+v24", code.canonical_name()),
+                position: pos,
+            });
+        }
+        CALL | CALLFORM | CALLF | CALLFORMF | CALLEVENT | TRYCALL | TRYCALLFORM
+        | TRYCCALL | TRYCCALLFORM | TRYCALLLIST | JUMP | JUMPFORM | TRYJUMP | TRYJUMPFORM
+        | TRYCJUMP | TRYCJUMPFORM | TRYJUMPLIST | GOTO | GOTOFORM | TRYGOTO | TRYGOTOFORM
+        | TRYCGOTO | TRYCGOTOFORM | TRYGOTOLIST | RETURN | RETURNF | RETURNFORM | RESTART
+        | IF | ELSE | ELSEIF | ENDIF | SIF | SELECTCASE | CASE | CASEELSE | ENDSELECT
+        | FOR | NEXT | WHILE | WEND | REPEAT | REND | DO | LOOP | BREAK | CONTINUE | CATCH
+        | ENDCATCH | FUNC | ENDFUNC | PRINTDATA | PRINTDATAL | PRINTDATAW | PRINTDATAK
+        | PRINTDATAKL | PRINTDATAKW | PRINTDATAD | PRINTDATADL | PRINTDATADW | STRDATA
+        | DATA | DATAFORM | ENDDATA | DATALIST | ENDLIST | REF | REFBYNAME | BEGIN | QUIT
+        | THROW | SAVEGAME | LOADGAME | SAVEDATA | LOADDATA | DELDATA | SAVEGLOBAL | LOADGLOBAL
+        | SAVECHARA | LOADCHARA | RESETDATA | RESETGLOBAL | CALLTRAIN | STOPCALLTRAIN | DOTRAIN
+        | INPUT | INPUTS | TINPUT | TINPUTS | ONEINPUT | ONEINPUTS | TONEINPUT | TONEINPUTS
+        | WAIT | FORCEWAIT | WAITANYKEY | TWAIT | AWAIT | INPUTMOUSEKEY | SKIPDISP | NOSKIP
+        | ENDNOSKIP => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
+    }
+    Ok(StepResult::Continue)
+}
+
+
+fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Result<(), EmueraError> {
+    use FunctionCode::*;
+    match (code, arg) {
+        (PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC, InstructionArg::PrintButton { text, val }) => {
+            let (s, value) = env.with_eval_ctx(position(env), |ctx| {
+                Ok::<_, EmueraError>((emuera_script::eval_str(text, ctx)?, eval_expr(val, ctx)?))
+            })?;
+            let s = if code == PRINTBUTTON { s } else {
+                let width = (env.config.print_c_length.max(0) as usize)
+                    .saturating_sub(emuera_core::strlen_lang(&s, env.config.use_language));
+                let padding = " ".repeat(width);
+                if code == PRINTBUTTONC { padding + &s } else { s + &padding }
+            };
+            match value {
+                Value::Int(n) => env.console.emit_print_button_int(&s, n),
+                Value::Str(v) => env.console.emit_print_button_str(&s, &v),
+            }
+        }
+        (HTML_PRINT, InstructionArg::HtmlPrint { html, no_newline }) => {
+            let (html, no_newline) = env.with_eval_ctx(position(env), |ctx| {
+                Ok::<_, EmueraError>((emuera_script::eval_str(html, ctx)?, no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
+            })?;
+            env.console.emit_print_html(&html, no_newline);
+        }
+        (PRINT_IMG | DRAWLINEFORM | REUSELASTLINE, _) => {
+            let s = text(env, arg)?;
+            match code {
+                PRINT_IMG => env.console.emit_print_img(&s),
+                DRAWLINEFORM => {
+                    env.console.emit_draw_custom_line(&s, env.config);
+                }
+                _ => env.console.emit_print_temporary_line(&s),
+            }
+        }
+        (DRAWLINE, _) => {
+            env.console.emit_draw_line(env.config);
+        }
+        (PRINT_SPACE | PRINT_RECT, _) => {
+            let params = ints(env, arg)?.into_iter().map(i32::try_from)
+                .collect::<Result<Vec<_>, _>>().map_err(|_| EmueraError::code("Shape parameter out of range"))?;
+            env.console.emit_print_shape(if code == PRINT_SPACE { "space" } else { "rect" }, &params);
+        }
+        (BAR | BARL, InstructionArg::Bar { val, max, width }) => {
+            let (val, max, width) = env.with_eval_ctx(position(env), |ctx| {
+                Ok::<_, EmueraError>((eval_int(val, ctx)?, eval_int(max, ctx)?, eval_int(width, ctx)?))
+            })?;
+            if max <= 0 || !(1..100).contains(&width) {
+                return Err(EmueraError::code("Invalid bar dimensions"));
+            }
+            let filled = (i128::from(val.clamp(0, max)) * i128::from(width) / i128::from(max)) as usize;
+            let s = format!("[{}{}]", env.replace.bar_char1.to_string().repeat(filled),
+                env.replace.bar_char2.to_string().repeat(width as usize - filled));
+            env.console.emit_print(&s);
+            if code == BARL {
+                env.console.emit_new_line();
+            }
+        }
+        (PRINT_ABL | PRINT_TALENT | PRINT_MARK | PRINT_EXP, _) => {
+            let target = ints(env, arg)?
+                .first()
+                .copied()
+                .ok_or_else(|| EmueraError::code("キャラクタ番号が指定されていません"))?;
+            let kind = match code {
+                PRINT_ABL => CharacterPrintKind::Abl,
+                PRINT_TALENT => CharacterPrintKind::Talent,
+                PRINT_MARK => CharacterPrintKind::Mark,
+                _ => CharacterPrintKind::Exp,
+            };
+            let s = env.vars.get_character_data_string(target, kind, env.constant)?;
+            env.console.emit_print(&s);
+            env.console.emit_new_line();
+        }
+        (PRINT_PALAM, _) => {
+            let raw = ints(env, arg)?
+                .first()
+                .copied()
+                .ok_or_else(|| EmueraError::code("キャラクタ番号が指定されていません"))?;
+            let index = usize::try_from(raw)
+                .map_err(|_| EmueraError::code("Invalid character index"))?;
+            let chara = env.vars.characters.get(index).ok_or_else(|| EmueraError::code("Invalid character index"))?;
+            let len = chara.data_integer_array[VariableCode::PALAM.slot_index()].len();
+            for i in 0..len.min(100) {
+                if let Some(s) = env.vars.get_character_param_string(index as i64, i, env.constant)? {
+                    env.console.emit_print_c(&s, true, env.config);
+                }
+            }
+            if !env.console.line_is_empty() {
+                env.console.emit_new_line();
+            }
+        }
+        (PRINT_ITEM, _) => {
+            env.console.emit_print(&env.vars.get_having_items_string(env.constant));
+            env.console.emit_new_line();
+        }
+        (PRINT_SHOPITEM, _) => {
+            for (i, (name, price)) in env.constant.csv_name_list(CsvNameTable::Item).iter().zip(&env.constant.item_price).enumerate() {
+                if env.vars.item_sales(i as i64, env.constant) {
+                    let label = &env.replace.money_label;
+                    let price = if env.replace.money_first { format!("{label}{price}") } else { format!("{price}{label}") };
+                    let name = name.as_deref().unwrap_or_default();
+                    env.console.emit_print_c(&format!("[{i}] {name}({price})"), false, env.config);
+                }
+            }
+            if !env.console.line_is_empty() {
+                env.console.emit_new_line();
+            }
+        }
+        _ => return Err(EmueraError::code("Invalid print arguments")),
+    }
+    Ok(())
+}
+
+fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Result<(), EmueraError> {
+    use InstructionArg::*;
+    let pos = position(env);
+    match arg {
+        Set { lhs, op, rhs, raw_str, is_array_set } => {
+            let dst = Operand::resolve(env, lhs)?;
+            let values = env.with_eval_ctx(pos, |ctx| {
+                if let Some(form) = raw_str {
+                    return Ok(vec![Value::Str(eval_str_form(form, ctx)?)]);
+                }
+                rhs.iter().map(|expr| eval_expr(expr, ctx)).collect::<Result<Vec<_>, _>>()
+            })?;
+            if *is_array_set || matches!(op, OperatorCode::Assignment | OperatorCode::AssignmentStr) {
+                if values.len() <= 1 && !*is_array_set {
+                    let value = values.into_iter().next().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
+                    dst.write(env, value)?;
+                } else {
+                    dst.write_consecutive(env, values)?;
+                }
+            } else {
+                let previous = dst.read(env)?;
+                let next = if matches!(op, OperatorCode::Increment | OperatorCode::Decrement) {
+                    let n = previous.as_int()?;
+                    Value::Int(if *op == OperatorCode::Increment { n.wrapping_add(1) } else { n.wrapping_sub(1) })
+                } else {
+                    let value = values.into_iter().next().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
+                    let lhs = literal(previous);
+                    let rhs = literal(value);
+                    let expr = emuera_script::make_binary_expr(*op, lhs, rhs)?;
+                    env.with_eval_ctx(position(env), |ctx| eval_expr(&expr, ctx))?
+                };
+                dst.write(env, next)?;
+            }
+        }
+        Times { var, coeff } => {
+            let dst = Operand::resolve(env, var)?;
+            let n = dst.read(env)?.as_int()?;
+            let next = if env.config.times_not_rigorous_calculation {
+                ((n as f64) * coeff) as i64
+            } else {
+                times_decimal(n, *coeff)
+            };
+            dst.write(env, Value::Int(next))?;
+        }
+        Swap { lhs, rhs } => {
+            let a = Operand::resolve(env, lhs)?;
+            let b = Operand::resolve(env, rhs)?;
+            let x = a.read(env)?;
+            let y = b.read(env)?;
+            a.validate(env, &y)?;
+            b.validate(env, &x)?;
+            a.write(env, y)?;
+            b.write(env, x)?;
+        }
+        BitOp { var, bits } => {
+            let dst = Operand::resolve(env, var)?;
+            let mut value = dst.read(env)?.as_int()?;
+            let bits = env.with_eval_ctx(pos, |ctx| bits.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>())?;
+            for bit in bits {
+                if !(0..64).contains(&bit) {
+                    return Err(EmueraError::code("Bit index must be in 0..64"));
+                }
+                let mask = 1_i64 << bit;
+                match code {
+                    FunctionCode::SETBIT => value |= mask,
+                    FunctionCode::CLEARBIT => value &= !mask,
+                    _ => value ^= mask,
+                }
+            }
+            dst.write(env, Value::Int(value))?;
+        }
+        Power { dst, base, exp } => {
+            let dst = Operand::resolve(env, dst)?;
+            let (base, exp) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(base, ctx)?, eval_int(exp, ctx)?)))?;
+            let value = (base as f64).powf(exp as f64);
+            if !(-9223372036854775808.0..9223372036854775808.0).contains(&value) {
+                return Err(EmueraError::code("POWER result out of range"));
+            }
+            dst.write(env, Value::Int(value as i64))?;
+        }
+        _ => return Err(EmueraError::code("Invalid mutation arguments")),
+    }
+    Ok(())
+}
+
+fn literal(value: Value) -> emuera_script::Expr {
+    match value {
+        Value::Int(n) => emuera_script::Expr::Int(n),
+        Value::Str(s) => emuera_script::Expr::Str(s),
+    }
+}
+
+fn convert_kana(text: String, mode: i64) -> String {
+    let text = if mode == 3 { emuera_core::to_full_width(&text) } else { text };
+    match mode {
+        1 => text.chars().map(|ch| match ch {
+            '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309E}' => char::from_u32(ch as u32 + 0x60).unwrap_or(ch),
+            _ => ch,
+        }).collect(),
+        2 | 3 => text.chars().map(|ch| match ch {
+            '\u{30A1}'..='\u{30F6}' | '\u{30FD}'..='\u{30FE}' => char::from_u32(ch as u32 - 0x60).unwrap_or(ch),
+            _ => ch,
+        }).collect(),
+        _ => text,
+    }
+}
+
+fn print_text(env: &mut ExecEnv<'_>, arg: &InstructionArg, dynamic_form: bool) -> Result<String, EmueraError> {
+    let source = text(env, arg)?;
+    if !dynamic_form {
+        return Ok(source);
+    }
+    env.with_eval_ctx(position(env), |ctx| {
+        let mut escaped = String::new();
+        let mut chars = source.chars().peekable();
+        while let Some(ch) = chars.next() {
+            escaped.push(ch);
+            if ch == '\\' {
+                match chars.peek().copied() {
+                    Some('\\' | '{' | '}' | '%' | '@') => escaped.push(chars.next().unwrap()),
+                    _ => escaped.push('\\'),
+                }
+            }
+        }
+        let form = emuera_script::parse_str_form_str(&escaped, &mut emuera_script::ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        })?;
+        eval_str_form(&form, ctx)
+    })
+}
+
+fn times_decimal(n: i64, coeff: f64) -> i64 {
+    let fallback = || ((n as f64) * coeff) as i64;
+    if !coeff.is_finite() {
+        return fallback();
+    }
+    if n == 0 || coeff == 0.0 {
+        return 0;
+    }
+    let text = format!("{coeff}");
+    let (coeff_neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text.strip_prefix('+').unwrap_or(&text)),
+    };
+    let (mantissa_str, explicit_exp) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let Ok(exp) = rest[idx + 1..].parse::<i32>() else {
+                return fallback();
+            };
+            (&rest[..idx], exp)
+        }
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa_str.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa_str, ""),
+    };
+    let combined: String = int_part.chars().chain(frac_part.chars()).collect();
+    let trimmed_end = combined.trim_end_matches('0');
+    let stripped_zeros = combined.len() - trimmed_end.len();
+    let sig = trimmed_end.trim_start_matches('0');
+    if sig.is_empty() {
+        return 0;
+    }
+    let (digits, extra_dropped) = if sig.len() > 19 {
+        (&sig[..19], (sig.len() - 19) as i32)
+    } else {
+        (sig, 0)
+    };
+    let Ok(mantissa) = digits.parse::<u128>() else {
+        return fallback();
+    };
+    let exp10 =
+        explicit_exp - (frac_part.len() as i32) + (stripped_zeros as i32) + extra_dropped;
+    let Some(mut scaled) = u128::from(n.unsigned_abs()).checked_mul(mantissa) else {
+        return fallback();
+    };
+    if exp10 >= 0 {
+        let Some(pow) = 10u128.checked_pow(exp10 as u32) else {
+            return fallback();
+        };
+        let Some(v) = scaled.checked_mul(pow) else {
+            return fallback();
+        };
+        scaled = v;
+    } else {
+        let shift = (-exp10) as u32;
+        if let Some(pow) = 10u128.checked_pow(shift) {
+            scaled /= pow;
+        } else {
+            scaled = 0;
+        }
+    }
+    let neg = (n < 0) ^ coeff_neg;
+    if neg {
+        if scaled == (1u128 << 63) {
+            return i64::MIN;
+        }
+        match i64::try_from(scaled) {
+            Ok(v) => -v,
+            Err(_) => fallback(),
+        }
+    } else {
+        i64::try_from(scaled).unwrap_or_else(|_| fallback())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::HeadlessConsole;
+    use crate::state::ProcessState;
+    use emuera_core::{Config, DiagnosticSink, ReplaceConfig};
+    use emuera_data::{ConstantData, GameBase, VariableData};
+    use emuera_script::{IdentifierDictionary, Program};
+    use std::path::Path;
+
+    #[test]
+    fn wait_print_skips_output_and_requests_only_when_visible() {
+        let config = Config::default();
+        let replace = ReplaceConfig::default();
+        let constant = ConstantData::default();
+        let mut vars = VariableData::new(GameBase::default(), &constant, &replace);
+        let idents = IdentifierDictionary::new(&config, &constant);
+        let mut console = HeadlessConsole::new();
+        let mut state = ProcessState::new();
+        let mut request_id = 42;
+        let mut env = ExecEnv {
+            config: &config,
+            replace: &replace,
+            constant: &constant,
+            vars: &mut vars,
+            rng: &mut Sfmt19937::from_seed(0),
+            idents: &idents,
+            program: &Program::default(),
+            diag: &mut DiagnosticSink::new(0, false),
+            console: &mut console,
+            state: &mut state,
+            game_dir: Path::new("."),
+            save_dir: None,
+            debug_mode: false,
+            next_request_id: &mut request_id,
+            in_method: false,
+        };
+        let arg = InstructionArg::RawStr("message".into());
+        env.state.skip_disp = true;
+        assert_eq!(
+            exec_non_flow_instruction(&mut env, FunctionCode::PRINTW, &arg).unwrap(),
+            StepResult::Continue,
+        );
+        assert_eq!(*env.next_request_id, 42);
+        assert!(env.state.pending_input_kind.is_none());
+
+        env.state.noskip_depth = 1;
+        let result = exec_non_flow_instruction(&mut env, FunctionCode::PRINTW, &arg).unwrap();
+        assert_eq!(result, StepResult::WaitInput(crate::console::InputRequest::new(42, InputType::EnterKey)));
+        assert!(matches!(env.state.pending_input_kind, Some(PendingScriptInput::Wait)));
+        assert_eq!(env.state.current_line(), None);
+        assert_eq!(console.take_all_lines(), vec!["message"]);
+    }
+
+    #[test]
+    fn times_decimal_matches_csharp_exact_multiplication() {
+        assert_eq!(times_decimal(100, 0.29), 29);
+        assert_eq!(times_decimal(-100, 0.29), -29);
+        assert_eq!(times_decimal(100, -0.29), -29);
+        assert_eq!(times_decimal(-100, -0.29), 29);
+        assert_eq!(times_decimal(10_000, 1e-4), 1);
+        assert_eq!(times_decimal(3, 0.5), 1);
+        assert_eq!(times_decimal(0, 0.29), 0);
+    }
+}

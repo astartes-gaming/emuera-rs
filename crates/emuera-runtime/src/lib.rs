@@ -1,0 +1,24 @@
+//! Phase 4 runtime: console model, process state machine and system-flow scaffolding.
+//!
+//! Execution is decoupled from any GUI: all output goes through [`console::RuntimeConsole`] and all
+//! input is requested via [`console::InputRequest`] / answered with [`console::InputResponse`].
+//! There is no global mutable state; everything lives in [`process::Process`].
+
+pub mod chara_ops;
+pub mod console;
+pub mod exec_ops;
+pub mod process;
+pub mod save_load;
+pub mod state;
+pub mod system_proc;
+
+pub use console::{
+    ButtonValue, ConsoleAlign, ConsoleStyleState, HeadlessConsole, InputRequest, InputResponse,
+    InputType, OutputEvent, RuntimeConsole,
+};
+pub use process::{Process, RunOutcome, RuntimeGame};
+pub use save_load::{EraDataResult, EraDataState, EraSaveFileType};
+pub use state::{
+    BeginType, CallFrame, EventCursor, LoopRuntimeState, PendingScriptInput, PrivateSlot,
+    ProcessState, ResolvedRefTarget, SavedProcessState, SystemStateCode,
+};

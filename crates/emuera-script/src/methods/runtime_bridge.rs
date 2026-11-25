@@ -3,7 +3,7 @@ use crate::eval::{eval_int, eval_str};
 use crate::methods::id::BuiltinMethodId;
 use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
 use crate::value::{EvalContext, Value, ValueType};
-use emuera_core::{EmueraError, WarningLevel};
+use emuera_core::{EmueraError, ScriptPosition, WarningLevel};
 
 pub fn check_args(
     id: BuiltinMethodId,
@@ -264,12 +264,41 @@ pub fn eval(
         BuiltinMethodId::MouseY => Ok(Value::Int(ctx.console.mouse_y())),
         BuiltinMethodId::IsActive => Ok(Value::Int(i64::from(ctx.console.is_active()))),
 
-        _ => Err(EmueraError::NotImpl {
-            message: format!(
-                "{}関数は現フェーズでは未実装です(Phase 6/7で実装予定)",
-                id.canonical_name()
-            ),
-            position: ctx.position.clone(),
-        }),
+        BuiltinMethodId::ChkData => {
+            let slot = eval_int(args[0].as_ref().unwrap(), ctx)?;
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
+                return Err(not_impl_bridge(id, &env.position));
+            };
+            Ok(Value::Int(invoker.chk_data(slot, &mut env)?))
+        }
+        BuiltinMethodId::ChkCharaData => {
+            let name = eval_str(args[0].as_ref().unwrap(), ctx)?;
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
+                return Err(not_impl_bridge(id, &env.position));
+            };
+            Ok(Value::Int(invoker.chk_chara_data(&name, &mut env)?))
+        }
+        BuiltinMethodId::FindCharaData => {
+            let pattern = eval_str(args[0].as_ref().unwrap(), ctx)?;
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
+                return Err(not_impl_bridge(id, &env.position));
+            };
+            Ok(Value::Int(invoker.find_chara_data(&pattern, &mut env)?))
+        }
+
+        _ => Err(not_impl_bridge(id, &ctx.position)),
+    }
+}
+
+fn not_impl_bridge(id: BuiltinMethodId, position: &Option<ScriptPosition>) -> EmueraError {
+    EmueraError::NotImpl {
+        message: format!(
+            "{}関数は現フェーズでは未実装です(Phase 6/7で実装予定)",
+            id.canonical_name()
+        ),
+        position: position.clone(),
     }
 }

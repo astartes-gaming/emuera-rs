@@ -315,10 +315,13 @@ fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usiz
             ResolvedVariable::UserPrivate(def) => Ok(def.lengths),
         };
     }
-    if let Some(invoker) = ctx.user_methods.as_deref()
-        && let Ok(lens) = invoker.private_var_lengths(var_name)
     {
-        return Ok(lens);
+        let (invoker, env) = ctx.split_user_ref();
+        if let Some(invoker) = invoker
+            && let Ok(lens) = invoker.private_var_lengths(var_name, &env)
+        {
+            return Ok(lens);
+        }
     }
     Err(EmueraError::code(format!(
         "VARSIZE関数の1番目の引数(\"{var_name}\")が定義された変数名ではありません"

@@ -641,6 +641,68 @@ impl VariableCode {
         self.flags().contains(VarFlags::ARRAY_3D)
     }
 
+    /// `VariableToken.IsGlobal`: only `GLOBAL` / `GLOBALS`.
+    pub fn is_global(self) -> bool {
+        matches!(self, Self::GLOBAL | Self::GLOBALS)
+    }
+
+    /// `__SAVE_EXTENDED__`: saved by the extended-save mechanism.
+    pub fn is_save_extended(self) -> bool {
+        self.flags().contains(VarFlags::SAVE_EXTENDED)
+    }
+
+    /// `__UNCHANGEABLE__`.
+    pub fn is_unchangeable(self) -> bool {
+        self.flags().contains(VarFlags::UNCHANGEABLE)
+    }
+
+    /// `__CONSTANT__`: fully constant CSV-derived `*NAME` tables.
+    pub fn is_const(self) -> bool {
+        self.flags().contains(VarFlags::CONSTANT)
+    }
+
+    /// Mirrors the `IsSavedata` initialisation in `VariableToken.cs` for built-in variables.
+    pub fn is_savedata(self) -> bool {
+        if self.is_global() || self.is_save_extended() {
+            return true;
+        }
+        let f = self.flags();
+        if f.intersects(
+            VarFlags::EXTENDED | VarFlags::CALC | VarFlags::UNCHANGEABLE | VarFlags::LOCAL,
+        ) || self.canonical_name().starts_with("NOTUSE_")
+        {
+            return false;
+        }
+        if f.intersects(VarFlags::ARRAY_2D | VarFlags::ARRAY_3D) {
+            return false;
+        }
+        let slot = self.slot_index();
+        let limit = match (self.is_chara(), self.is_int(), self.is_array_1d()) {
+            (true, true, false) => COUNT_SAVE_CHARACTER_INTEGER,
+            (true, false, false) => COUNT_SAVE_CHARACTER_STRING,
+            (true, true, true) => COUNT_SAVE_CHARACTER_INTEGER_ARRAY,
+            (true, false, true) => COUNT_SAVE_CHARACTER_STRING_ARRAY,
+            (false, true, false) => COUNT_SAVE_INTEGER,
+            (false, false, false) => COUNT_SAVE_STRING,
+            (false, true, true) => COUNT_SAVE_INTEGER_ARRAY,
+            (false, false, true) => COUNT_SAVE_STRING_ARRAY,
+        };
+        slot < limit
+    }
+
+    /// Array dimensionality (0 for scalars).
+    pub fn dimensions(self) -> u8 {
+        if self.is_array_3d() {
+            3
+        } else if self.is_array_2d() {
+            2
+        } else if self.is_array_1d() {
+            1
+        } else {
+            0
+        }
+    }
+
     pub fn all_defined() -> impl Iterator<Item = VariableCode> {
         META_TABLE
             .iter()
@@ -649,9 +711,36 @@ impl VariableCode {
     }
 }
 
+/// `VariableIdentifier.GetExtSaveList`: `SAVE_EXTENDED` variables matching the given shape,
+/// in declaration order. `dims` is 0 (scalar) or 1..=3.
+pub fn ext_save_codes(chara: bool, is_str: bool, dims: u8) -> Vec<VariableCode> {
+    VariableCode::all_defined()
+        .filter(|c| {
+            c.is_save_extended()
+                && c.is_chara() == chara
+                && c.is_str() == is_str
+                && c.dimensions() == dims
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ext_save_codes_and_flags() {
+        let codes = ext_save_codes(false, false, 1);
+        assert!(codes.contains(&VariableCode::RANDDATA));
+        assert!(ext_save_codes(true, true, 0).contains(&VariableCode::NICKNAME));
+        assert!(ext_save_codes(false, true, 1).contains(&VariableCode::TSTR));
+        assert!(VariableCode::GLOBAL.is_global());
+        assert!(VariableCode::GLOBAL.is_savedata());
+        assert!(VariableCode::MONEY.is_savedata());
+        assert!(!VariableCode::ITEMNAME.is_savedata());
+        assert!(VariableCode::ITEMPRICE.is_unchangeable());
+        assert!(VariableCode::ITEMNAME.is_const());
+    }
 
     #[test]
     fn meta_table_indices_match_enum_discriminants() {

@@ -1,3 +1,5 @@
+use crate::argument::TextAlignment;
+use crate::ast::VariableRef;
 use crate::ident::IdentifierDictionary;
 pub use crate::methods::id::ValueType;
 use emuera_core::{Config, DiagnosticSink, EmueraError, ReplaceConfig, ScriptPosition, Sfmt19937};
@@ -148,6 +150,52 @@ pub trait ConsoleQuery {
     fn current_line(&self) -> i64 {
         -1
     }
+    fn emit_print(&mut self, _text: &str) {}
+    fn emit_print_plain(&mut self, _text: &str) {}
+    fn emit_print_single_line(&mut self, _text: &str) {}
+    fn emit_print_html(&mut self, _html: &str, _no_newline: bool) {}
+    fn emit_print_img(&mut self, _name: &str) {}
+    fn emit_print_shape(&mut self, _kind: &str, _params: &[i32]) {}
+    fn emit_print_temporary_line(&mut self, _text: &str) {}
+    fn emit_new_line(&mut self) {}
+    fn emit_print_c(&mut self, _text: &str, _right_align: bool, _config: &Config) {}
+    fn emit_draw_line(&mut self, _config: &Config) {}
+    fn emit_draw_custom_line(&mut self, _pattern: &str, _config: &Config) {}
+    fn emit_set_draw_line_str(&mut self, _s: Option<String>) {}
+    fn emit_print_button_int(&mut self, _text: &str, _value: i64) {}
+    fn emit_print_button_str(&mut self, _text: &str, _value: &str) {}
+    fn emit_clear_display(&mut self) {}
+    fn emit_clear_lines(&mut self, _count: usize) {}
+    fn emit_clear_text_box(&mut self) {}
+    fn emit_debug_print(&mut self, _text: &str) {}
+    fn emit_debug_new_line(&mut self) {}
+    fn emit_debug_clear(&mut self) {}
+    fn emit_set_color(&mut self, _color: i64) {}
+    fn emit_reset_color(&mut self) {}
+    fn emit_set_bg_color(&mut self, _color: i64) {}
+    fn emit_reset_bg_color(&mut self) {}
+    fn emit_set_focus_color(&mut self, _color: i64) {}
+    fn emit_set_font(&mut self, _name: Option<&str>) {}
+    fn emit_set_font_style(&mut self, _style: i64) {}
+    fn emit_set_alignment(&mut self, _align: TextAlignment) {}
+    fn emit_set_redraw(&mut self, _redraw: bool) {}
+    fn emit_reset_style(&mut self) {}
+    fn emit_set_use_user_style(&mut self, _v: bool) {}
+    fn emit_set_use_set_color_style(&mut self, _v: bool) {}
+    fn emit_set_is_timeout(&mut self, _timeout: bool) {}
+    fn emit_set_is_skip(&mut self, _skip: bool) {}
+    fn emit_set_tooltip_color(&mut self, _fg: i64, _bg: i64) {}
+    fn emit_set_tooltip_delay(&mut self, _ms: i32) {}
+    fn emit_set_tooltip_duration(&mut self, _ms: i32) {}
+    fn emit_set_position(&mut self, _position: Option<ScriptPosition>, _function: &str) {}
+    fn emit_output_log(
+        &self,
+        _path: &Path,
+        _hide_info: bool,
+        _config: &Config,
+    ) -> Result<bool, EmueraError> {
+        Ok(true)
+    }
 }
 
 /// Default headless `ConsoleQuery` used during `.ERH` loading, unit tests, and `emuera-cli eval`.
@@ -166,21 +214,61 @@ impl ConsoleQuery for HeadlessConsoleQuery {
     }
 }
 
+/// Argument handed to a user-defined `#FUNCTION`: a value, or an unevaluated variable for `REF` params.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserCallArg {
+    Val(Value),
+    Ref(VariableRef),
+}
+
+/// Mutable evaluation environment passed to `UserMethodInvoker` (disjoint borrows of `EvalContext`).
+pub struct EvalEnv<'a> {
+    pub config: &'a Config,
+    pub replace: &'a ReplaceConfig,
+    pub constant: &'a ConstantData,
+    pub vars: &'a mut VariableData,
+    pub rng: &'a mut Sfmt19937,
+    pub idents: &'a IdentifierDictionary,
+    pub diag: &'a mut DiagnosticSink,
+    pub console: &'a mut dyn ConsoleQuery,
+    pub game_dir: Option<&'a Path>,
+    pub position: Option<ScriptPosition>,
+}
+
+/// Read-only evaluation environment passed to `UserMethodInvoker` getters.
+pub struct EvalEnvRef<'a> {
+    pub config: &'a Config,
+    pub replace: &'a ReplaceConfig,
+    pub constant: &'a ConstantData,
+    pub vars: &'a VariableData,
+    pub idents: &'a IdentifierDictionary,
+    pub console: &'a dyn ConsoleQuery,
+    pub game_dir: Option<&'a Path>,
+    pub position: Option<ScriptPosition>,
+}
+
 /// Bridge trait for Phase 3/4 `#FUNCTION`/`#FUNCTIONS` calls and function-scoped private `#DIM` vars.
 pub trait UserMethodInvoker {
     fn call_user_method(
         &mut self,
         name: &str,
-        args: &[Option<Value>],
+        args: &[Option<UserCallArg>],
+        env: &mut EvalEnv<'_>,
     ) -> Result<Value, EmueraError>;
 
-    fn get_private_var(&self, name: &str, indices: &[i64]) -> Result<Value, EmueraError>;
+    fn get_private_var(
+        &self,
+        name: &str,
+        indices: &[i64],
+        env: &EvalEnvRef<'_>,
+    ) -> Result<Value, EmueraError>;
 
     fn set_private_var(
         &mut self,
         name: &str,
         indices: &[i64],
         value: Value,
+        env: &mut EvalEnv<'_>,
     ) -> Result<(), EmueraError>;
 
     fn plus_private_var(
@@ -188,9 +276,42 @@ pub trait UserMethodInvoker {
         name: &str,
         indices: &[i64],
         delta: i64,
+        env: &mut EvalEnv<'_>,
     ) -> Result<i64, EmueraError>;
 
-    fn private_var_lengths(&self, name: &str) -> Result<Vec<usize>, EmueraError>;
+    fn private_var_lengths(
+        &self,
+        name: &str,
+        env: &EvalEnvRef<'_>,
+    ) -> Result<Vec<usize>, EmueraError>;
+
+    /// `CHKDATA(slot)`.
+    fn chk_data(&mut self, _slot: i64, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
+        Err(EmueraError::NotImpl {
+            message: "CHKDATA関数はこのコンテキストでは未実装です".to_string(),
+            position: env.position.clone(),
+        })
+    }
+
+    /// `CHKCHARADATA(name)`.
+    fn chk_chara_data(&mut self, _name: &str, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
+        Err(EmueraError::NotImpl {
+            message: "CHKCHARADATA関数はこのコンテキストでは未実装です".to_string(),
+            position: env.position.clone(),
+        })
+    }
+
+    /// `FINDCHARADATA(pattern)`.
+    fn find_chara_data(
+        &mut self,
+        _pattern: &str,
+        env: &mut EvalEnv<'_>,
+    ) -> Result<i64, EmueraError> {
+        Err(EmueraError::NotImpl {
+            message: "FINDCHARADATA関数はこのコンテキストでは未実装です".to_string(),
+            position: env.position.clone(),
+        })
+    }
 }
 
 /// Non-global execution & constant-folding context replacing `ExpressionMediator` + `GlobalStatic`.
@@ -209,3 +330,50 @@ pub struct EvalContext<'a> {
     pub game_dir: Option<&'a Path>,
     pub position: Option<ScriptPosition>,
 }
+
+impl<'a> EvalContext<'a> {
+    /// Splits `self` into the user-method invoker and a mutable env over the other fields.
+    pub fn split_user<'b>(
+        &'b mut self,
+    ) -> (Option<&'b mut dyn UserMethodInvoker>, EvalEnv<'b>) {
+        let invoker = self
+            .user_methods
+            .as_deref_mut()
+            .map(|i| i as &'b mut dyn UserMethodInvoker);
+        let env = EvalEnv {
+            config: self.config,
+            replace: self.replace,
+            constant: self.constant,
+            vars: &mut *self.vars,
+            rng: &mut *self.rng,
+            idents: self.idents,
+            diag: &mut *self.diag,
+            console: &mut *self.console,
+            game_dir: self.game_dir,
+            position: self.position.clone(),
+        };
+        (invoker, env)
+    }
+
+    /// Immutable counterpart of [`Self::split_user`].
+    pub fn split_user_ref<'b>(
+        &'b self,
+    ) -> (Option<&'b dyn UserMethodInvoker>, EvalEnvRef<'b>) {
+        let invoker = self
+            .user_methods
+            .as_deref()
+            .map(|i| i as &'b dyn UserMethodInvoker);
+        let env = EvalEnvRef {
+            config: self.config,
+            replace: self.replace,
+            constant: self.constant,
+            vars: &*self.vars,
+            idents: self.idents,
+            console: &*self.console,
+            game_dir: self.game_dir,
+            position: self.position.clone(),
+        };
+        (invoker, env)
+    }
+}
+

@@ -4,6 +4,7 @@ members = [
     "crates/emuera-core",
     "crates/emuera-data",
     "crates/emuera-script",
+    "crates/emuera-runtime",
     "crates/emuera-cli",
 ]
 
