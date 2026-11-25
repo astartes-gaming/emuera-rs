@@ -1,0 +1,561 @@
+use emuera_core::{
+    Config, DefineMacro, DiagnosticSink, DisplayWarningFlag, OperatorCode, RenameMap,
+    ReplaceConfig, WarningLevel, Word, WordCollection,
+};
+use emuera_data::{ConstantData, GameBase, VariableCode, VariableData};
+use emuera_script::{
+    CallArgValue, ErbLoadOptions, ErbLoader, ErbSourceFile, Expr, FunctionCode,
+    IdentifierDictionary, InstructionArg, LineKind, Program, SortOrder, TextAlignment, Value,
+    ValueType,
+};
+
+struct Harness {
+    config: Config,
+    replace: ReplaceConfig,
+    rename: RenameMap,
+    constant: ConstantData,
+    var_data: VariableData,
+    idents: IdentifierDictionary,
+    diag: DiagnosticSink,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let config = Config {
+            ignore_case: true,
+            use_rename_file: true,
+            ..Config::default()
+        };
+        let replace = ReplaceConfig::default();
+        let rename = RenameMap::default();
+        let constant = ConstantData::new();
+        let var_data = VariableData::new(GameBase::default(), &constant, &replace);
+        let idents = IdentifierDictionary::new(&config, &constant);
+        let diag = DiagnosticSink::new(0, false);
+        Self {
+            config,
+            replace,
+            rename,
+            constant,
+            var_data,
+            idents,
+            diag,
+        }
+    }
+
+    fn load_sources(&mut self, files: &[(&str, &str)], opts: ErbLoadOptions) -> Program {
+        let sources: Vec<ErbSourceFile> = files
+            .iter()
+            .map(|(f, c)| ErbSourceFile {
+                filename: (*f).to_string(),
+                content: (*c).to_string(),
+            })
+            .collect();
+        ErbLoader::load_erb_sources(
+            &sources,
+            &self.config,
+            &self.replace,
+            &self.rename,
+            &self.constant,
+            &mut self.var_data,
+            &mut self.idents,
+            &mut self.diag,
+            opts,
+        )
+        .unwrap()
+    }
+}
+
+fn reduce_all() -> ErbLoadOptions {
+    ErbLoadOptions {
+        debug_mode: false,
+        analysis_mode: false,
+        force_reduce_all: true,
+    }
+}
+
+#[test]
+fn preprocessor_line_continuation_and_rename_expansion() {
+    let mut h = Harness::new();
+    h.rename.insert("[[FLAG_HP]]".to_string(), "BASE:0".to_string());
+    let mut wc = WordCollection::new();
+    wc.add(Word::LiteralInt(1));
+    h.idents
+        .add_macro(DefineMacro::new("ENABLE_FEATURE", wc, 0))
+        .unwrap();
+
+    let src = r#"
+@SYSTEM_TITLE
+[SKIPSTART] ; comment after directive
+THIS WOULD BE AN INVALID LINE IF PARSED
+{
+    unfinished block inside skipstart is ignored
+}
+[SKIPEND]
+[IF ENABLE_FEATURE]
+    LOCAL = 10
+[ELSEIF DISABLED]
+    LOCAL = 20
+[ELSE]
+    LOCAL = 30
+[ENDIF]
+[IF_DEBUG]
+    DEBUGPRINTL debug only
+[ENDIF]
+[IF_NDEBUG]
+    {
+        [[FLAG_HP]] =
+        10 +
+        20
+    }
+[ENDIF]
+    RETURN
+"#;
+    let prog = h.load_sources(&[("MAIN.ERB", src)], reduce_all());
+    let diags = h.diag.drain();
+    assert!(
+        diags.iter().all(|w| w.level < WarningLevel::Error),
+        "unexpected errors: {diags:?}"
+    );
+    let fl = &prog.labels[0];
+    assert_eq!(fl.lines.len(), 3); // LOCAL = 10, BASE:0 = 30, RETURN
+    let assign = fl.lines[1].as_instruction().unwrap();
+    assert_eq!(assign.code, FunctionCode::Set);
+    match assign.arg.as_ref().unwrap() {
+        InstructionArg::Set { lhs, rhs, .. } => {
+            assert_eq!(lhs.name, "BASE");
+            assert_eq!(rhs, &[Expr::Int(30)]);
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+}
+
+#[test]
+fn event_buckets_pri_later_only_local_unification_and_duplicate_dollar() {
+    let mut h = Harness::new();
+    let f1 = r#"
+@EVENTTRAIN
+#PRI
+#LATER
+#LOCALSIZE 5
+    LOCAL:4 = 1
+    RETURN
+"#;
+    let f2 = r#"
+@EVENTTRAIN
+#LOCALSIZE 12
+    LOCAL:10 = 2
+$LOOP
+$LOOP
+    RETURN
+"#;
+    let f3 = r#"
+@EVENTSHOP
+#ONLY
+    RETURN
+@EVENTSHOP
+    RETURN
+"#;
+    let prog = h.load_sources(&[("A.ERB", f1), ("B.ERB", f2), ("C.ERB", f3)], reduce_all());
+    let diags = h.diag.drain();
+    assert!(
+        diags
+            .iter()
+            .any(|w| w.level >= WarningLevel::Error && w.message.contains("既に")),
+        "expected duplicate $LOOP error, got {diags:?}"
+    );
+
+    let bucket = prog.event_bucket("EVENTTRAIN").unwrap();
+    // f1 has BOTH #PRI and #LATER so it appears in pri_labels and later_labels.
+    assert_eq!(bucket.pri_labels, vec![prog.labels[0].id]);
+    assert_eq!(bucket.normal_labels, vec![prog.labels[1].id]);
+    assert_eq!(bucket.later_labels, vec![prog.labels[0].id]);
+    // Both EVENTTRAIN functions get max #LOCALSIZE (12).
+    assert_eq!(prog.labels[0].local_length, Some(12));
+    assert_eq!(prog.labels[1].local_length, Some(12));
+    assert_eq!(
+        h.var_data
+            .local_ints
+            .get(&(VariableCode::LOCAL, "EVENTTRAIN".to_string()))
+            .map(|v| v.len()),
+        Some(12)
+    );
+
+    let shop_bucket = prog.event_bucket("EVENTSHOP").unwrap();
+    assert_eq!(shop_bucket.ordered_labels(), vec![prog.labels[2].id]);
+}
+
+#[test]
+fn formal_params_defaults_private_dim_const_ref_and_function_validation() {
+    let mut h = Harness::new();
+    let src = r#"
+@SYSTEM_TITLE
+#DIM MY_ARR, 5
+    MY_ARR:0 = ADD_MUL(2, , MY_ARR)
+    CALL DO_WORK, 10, , MY_ARR
+    IF MY_UNSAFE()
+        RETURN
+    ENDIF
+    RETURN
+
+@ADD_MUL(PX, PY = 5, PARR)
+#FUNCTION
+#DIM PX
+#DIM CONST MULTIPLIER = 3
+#DIM PY
+#DIM REF PARR
+    LOCAL = PX + PY * MULTIPLIER
+    PARR:0 = LOCAL
+    RETURNF LOCAL
+
+@MY_UNSAFE
+#FUNCTION
+    SETCOLOR 0xFFFFFF
+    PRINTFORML safe print in method
+    WAIT
+    RETURNF 0
+
+@DO_WORK[1](ARG, ARGS = "hi", PREF, LOCAL)
+#DIM REF PREF
+    RETURN
+
+@NEED_LOCAL(LOCAL)
+    RETURN
+"#;
+    let prog = h.load_sources(&[("FUNC.ERB", src)], reduce_all());
+    let diags = h.diag.drain();
+    assert!(
+        diags
+            .iter()
+            .any(|w| w.message.contains("#FUNCTION") && w.message.contains("WAIT")),
+        "expected #FUNCTION WAIT error, got {diags:?}"
+    );
+    // Notice errors in other lines are isolated to that instruction / function without aborting rest.
+    let add_mul_id = prog
+        .resolve_non_event("ADD_MUL")
+        .unwrap_or_else(|| panic!("ADD_MUL missing; diags={diags:?}"));
+    let add_mul = prog.get_label(add_mul_id);
+    assert_eq!(add_mul.method_return_type, Some(ValueType::Int));
+    assert_eq!(add_mul.params.len(), 3);
+    assert_eq!(add_mul.params[0].default_val, Some(Value::Int(0)));
+    assert_eq!(add_mul.params[1].default_val, Some(Value::Int(5)));
+    assert!(add_mul.params[2].is_ref);
+    assert!(
+        !prog.labels[0].lines[0].is_error(),
+        "MY_ARR:0 = ADD_MUL(...) failed: {:?}",
+        prog.labels[0].lines[0]
+    );
+
+    // Check NEED_LOCAL(LOCAL) has no automatic default (only ARG/ARGS/private #DIM do)
+    let need_local = prog.get_label(prog.resolve_non_event("NEED_LOCAL").unwrap());
+    assert_eq!(need_local.params[0].default_val, None);
+
+    // Check DO_WORK[1](...) parsed `[1]` + 4 params cleanly
+    let do_work = prog.get_label(prog.resolve_non_event("DO_WORK").unwrap());
+    assert_eq!(do_work.params.len(), 4);
+    assert_eq!(do_work.params[0].default_val, Some(Value::Int(0)));
+    assert_eq!(do_work.params[1].default_val, Some(Value::Str("hi".to_string())));
+    assert!(do_work.params[2].is_ref);
+    assert_eq!(do_work.params[3].default_val, None);
+
+    // Check CALL DO_WORK with omitted LOCAL triggers error
+    let call_do_work = prog.labels[0].lines[1].as_instruction().unwrap();
+    assert!(call_do_work.is_error);
+    // Test passing wrong type or literal to REF fails cleanly
+    let mut h2 = Harness::new();
+    let src2 = r#"
+@SYSTEM_TITLE
+    CALL TAKE_REF(123)
+    RETURN
+@TAKE_REF(REF_ARG)
+#DIM REF REF_ARG
+    RETURN
+"#;
+    let _p2 = h2.load_sources(&[("REF_ERR.ERB", src2)], reduce_all());
+    let d2 = h2.diag.drain();
+    assert!(d2.iter().any(|w| w.level >= WarningLevel::Error && w.message.contains("参照")));
+
+    // Check ADD_MUL(2, , MY_ARR) materialized default PY=5 and REF MY_ARR
+    let call_mul = prog.labels[0].lines[0].as_instruction().unwrap();
+    match call_mul.arg.as_ref().unwrap() {
+        InstructionArg::Set { rhs, .. } => match &rhs[0] {
+            Expr::UserCall { name, args, .. } => {
+                assert_eq!(name, "ADD_MUL");
+                assert_eq!(args[0], Some(Expr::Int(2)));
+                assert_eq!(args[1], Some(Expr::Int(5))); // default PY=5 materialized
+                assert!(matches!(args[2], Some(Expr::Var(_))));
+            }
+            other => panic!("expected UserCall, got {other:?}"),
+        },
+        other => panic!("expected Set, got {other:?}"),
+    }
+}
+
+#[test]
+fn set_modes_and_representative_instructions() {
+    let mut h = Harness::new();
+    h.config.system_ignore_string_set = false;
+    let src = r#"
+@SYSTEM_TITLE
+#DIM ARR, 5
+#DIMS SARR, 5
+#DIM REF RARR
+    SET LOCAL = 1, 2, 3
+    LOCALS = raw string %RESULTS:0%
+    LOCALS '= "expr " + RESULTS:0
+    LOCAL += 4
+    ++LOCAL
+    LOCAL--
+    LOCAL == 5
+    PRINTL   indented raw text ; not a comment
+    PRINTV 'hello, 1 + 2, LOCALS
+    TIMES LOCAL, 0.25
+    VARSET ARR, 7, 0, 5
+    CVARSET CFLAG, , 1, 0, 1
+    SPLIT "a,b,c", ",", SARR, LOCAL:1
+    HTML_PRINT "<p>hi</p>", 1
+    REF RARR, ARR
+    SORTCHARA BASE:0, DESC
+    ARRAYSORT ARR, BACK, 0, 3
+    ALIGNMENT CENTER
+    REPLACE LOCALS, "a", "b"
+    TOINT RESULTS
+    LOCAL = RAND:(CHARANUM - 1) + 1
+    STRDATA
+        DATA default_results
+    ENDDATA
+    RETURN
+"#;
+    let prog = h.load_sources(&[("INST.ERB", src)], reduce_all());
+    let diags = h.diag.drain();
+    assert!(
+        diags.iter().any(|w| w.level == WarningLevel::Info && w.message.contains("==")),
+        "expected Info warning on `==` assignment, got {diags:?}"
+    );
+    assert!(
+        diags.iter().all(|w| w.level < WarningLevel::Error),
+        "unexpected errors: {diags:?}"
+    );
+
+    let lines = &prog.labels[0].lines;
+    // PRINTL preserves leading 2 spaces after single separator AND semicolon
+    match lines[7].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::RawStr(s) => assert_eq!(s, "  indented raw text ; not a comment"),
+        other => panic!("expected RawStr, got {other:?}"),
+    }
+    match lines[17].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::Alignment(al) => assert_eq!(*al, TextAlignment::Center),
+        other => panic!("expected Alignment, got {other:?}"),
+    }
+    match lines[16].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::ArraySort { order, .. } => assert_eq!(*order, SortOrder::Descending),
+        other => panic!("expected ArraySort, got {other:?}"),
+    }
+    match lines[18].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::MethodExpr(Expr::BuiltinCall { name, args, .. }) => {
+            assert_eq!(name, "REPLACE");
+            assert_eq!(args.len(), 3);
+        }
+        other => panic!("expected REPLACE MethodExpr, got {other:?}"),
+    }
+    match lines[19].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::MethodExpr(Expr::BuiltinCall { name, args, .. }) => {
+            assert_eq!(name, "TOINT");
+            assert_eq!(args.len(), 1);
+        }
+        other => panic!("expected TOINT MethodExpr, got {other:?}"),
+    }
+    match lines[21].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::StrData(v) => assert_eq!(v.name, "RESULTS"),
+        other => panic!("expected StrData defaulting to RESULTS, got {other:?}"),
+    }
+    match lines[3].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::Set { op, rhs, .. } => {
+            assert_eq!(*op, OperatorCode::Plus);
+            assert_eq!(rhs, &[Expr::Int(4)]);
+        }
+        other => panic!("expected Set +=, got {other:?}"),
+    }
+
+    // Verify SystemIgnoreStringSet = true rejects unquoted LOCALS = foo
+    let mut h2 = Harness::new();
+    h2.config.system_ignore_string_set = true;
+    let _p2 = h2.load_sources(
+        &[(
+            "STRICT_STR.ERB",
+            "@SYSTEM_TITLE\n    LOCALS = unquoted\n    RETURN\n",
+        )],
+        reduce_all(),
+    );
+    assert!(h2.diag.drain().iter().any(|w| w.level >= WarningLevel::Error));
+}
+
+#[test]
+fn control_flow_nesting_jump_linking_and_sif_rules() {
+    let mut h = Harness::new();
+    let src = r#"
+@SYSTEM_TITLE
+    IF LOCAL == 0
+        LOCAL = 1
+    ELSEIF LOCAL == 1
+        LOCAL = 2
+    ELSE
+        LOCAL = 3
+    ENDIF
+
+    SELECTCASE LOCAL
+        CASE 1 TO 3, IS >= 10
+            LOCAL = 9
+        CASEELSE
+            LOCAL = 0
+    ENDSELECT
+
+    REPEAT 3
+        CONTINUE
+        BREAK
+    REND
+
+    FOR LOCAL, 0, 5, 1
+        WHILE LOCAL < 3
+            DO
+                LOCAL++
+            LOOP LOCAL < 2
+        WEND
+    NEXT
+
+    SIF LOCAL == 9
+        LOCAL = 10
+
+    TRYCCALL SUB_ROUTINE(42)
+        LOCAL = 1
+    CATCH
+        LOCAL = 2
+    ENDCATCH
+
+    PRINTDATA
+        DATA plain choice
+        DATAFORM formatted %LOCALS%
+        DATALIST
+            DATA nested 1
+            DATAFORM nested 2
+        ENDLIST
+    ENDDATA
+
+    STRDATA LOCALS
+        DATA s1
+    ENDDATA
+
+    TRYCALLLIST
+        FUNC SUB_ROUTINE(1)
+        FUNC DYNAMIC_%LOCALS%
+    ENDFUNC
+
+    NOSKIP
+        PRINTL inside noskip
+    ENDNOSKIP
+
+    GOTO TARGET_END
+$TARGET_END
+    RETURN
+
+@SUB_ROUTINE(ARG)
+    IF ARG == 0
+        CALL HELPER_FUNC
+    ENDIF
+    LOCAL = EXPR_FN(ARG)
+    RETURN
+
+@HELPER_FUNC
+    RETURN
+
+@EXPR_FN(ARG)
+#FUNCTION
+    RETURNF ARG + 1
+"#;
+    let prog = h.load_sources(&[("CF.ERB", src)], reduce_all());
+    let diags = h.diag.drain();
+    assert!(
+        diags.iter().all(|w| w.level < WarningLevel::Error),
+        "unexpected errors: {diags:?}"
+    );
+
+    let main_lines = &prog.labels[0].lines;
+    // IF (0) -> ELSEIF (2) -> ELSE (4) -> ENDIF (6)
+    let if_node = main_lines[0].as_instruction().unwrap();
+    let elseif_node = main_lines[2].as_instruction().unwrap();
+    let else_node = main_lines[4].as_instruction().unwrap();
+    assert_eq!(if_node.jump_to_line, Some(2));
+    assert_eq!(if_node.jump_to_end, Some(6));
+    assert_eq!(elseif_node.jump_to_line, Some(4));
+    assert_eq!(elseif_node.jump_to_end, Some(6));
+    assert_eq!(else_node.jump_to_line, Some(6));
+    assert_eq!(else_node.jump_to_end, Some(6));
+
+    // SELECTCASE (7) -> CASE (8), CASEELSE (10), ENDSELECT (12)
+    let sel_node = main_lines[7].as_instruction().unwrap();
+    assert_eq!(sel_node.case_jumps, vec![8, 10, 12]);
+    assert_eq!(sel_node.jump_to_end, Some(12));
+
+    // GOTO TARGET_END jumps directly to $TARGET_END line index
+    let goto_idx = main_lines
+        .iter()
+        .position(|l| matches!(l.as_instruction().map(|n| n.code), Some(FunctionCode::GOTO)))
+        .unwrap();
+    let dollar_idx = main_lines
+        .iter()
+        .position(|l| matches!(l.kind, LineKind::GotoLabel { .. }))
+        .unwrap();
+    assert_eq!(main_lines[goto_idx].as_instruction().unwrap().jump_to_line, Some(dollar_idx));
+
+    // Verify BFS call depth: SYSTEM_TITLE(0) -> SUB_ROUTINE(1) -> HELPER_FUNC(2), EXPR_FN(2)
+    let sub_id = prog.resolve_non_event("SUB_ROUTINE").unwrap();
+    let helper_id = prog.resolve_non_event("HELPER_FUNC").unwrap();
+    let expr_id = prog.resolve_non_event("EXPR_FN").unwrap();
+    assert_eq!(prog.labels[0].depth, Some(0));
+    assert_eq!(prog.get_label(sub_id).depth, Some(1));
+    assert_eq!(prog.get_label(helper_id).depth, Some(2));
+    assert_eq!(prog.get_label(expr_id).depth, Some(2));
+
+    // Also verify invalid SIF / unclosed IF / bad GOTO / invalid CALLF diagnostics
+    let mut h_bad = Harness::new();
+    h_bad.config.ignore_uncalled_function = false;
+    h_bad.config.function_not_called_warning = DisplayWarningFlag::Later;
+    let bad_src = r#"
+@SYSTEM_TITLE
+    SIF 1
+    IF 1
+        GOTO MISSING_LBL
+    ENDIF
+    CALLF SUB_NOT_METHOD
+    SIF 1
+@SUB_NOT_METHOD
+    RETURN
+"#;
+    let _bad_prog = h_bad.load_sources(&[("BAD.ERB", bad_src)], reduce_all());
+    let bad_diags = h_bad.diag.drain();
+    assert!(bad_diags.iter().any(|w| w.message.contains("SIF文")));
+    assert!(bad_diags.iter().any(|w| w.message.contains("MISSING_LBL")));
+    assert!(bad_diags.iter().any(|w| w.message.contains("CALLF")));
+    assert!(bad_diags.iter().any(|w| w.message.contains("SUB_NOT_METHOD") || w.message.contains("一度も呼び出されていません")));
+
+    // Check `CALL` converted args
+    let tryc_idx = main_lines
+        .iter()
+        .position(|l| matches!(l.as_instruction().map(|n| n.code), Some(FunctionCode::TRYCCALL)))
+        .unwrap();
+    match main_lines[tryc_idx].as_instruction().unwrap().arg.as_ref().unwrap() {
+        InstructionArg::Call {
+            converted: Some(conv),
+            ..
+        } => {
+            assert_eq!(conv.bindings.len(), 1);
+            assert_eq!(conv.bindings[0].value, CallArgValue::Expr(Expr::Int(42)));
+        }
+        other => panic!("expected linked TRYCCALL args, got {other:?}"),
+    }
+
+    // Verify full Program JSON serialization roundtrip!
+    let json = serde_json::to_string(&prog).unwrap();
+    let roundtrip: Program = serde_json::from_str(&json).unwrap();
+    assert_eq!(prog, roundtrip);
+}

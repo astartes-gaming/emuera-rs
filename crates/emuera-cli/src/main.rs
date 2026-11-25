@@ -1,11 +1,11 @@
 use emuera_core::{
-    Config, DiagnosticSink, RenameMap, ReplaceConfig, Sfmt19937, Warning,
+    Config, DiagnosticSink, RenameMap, ReplaceConfig, Sfmt19937, Warning, WarningLevel,
 };
 use emuera_data::{ConstantData, GameBase, VariableData};
 use emuera_script::{
-    EvalContext, HeaderFileLoader, HeaderLoadResult, HeadlessConsoleQuery, IdentifierDictionary,
-    ParseContext, Value, eval_expr, eval_str_form, parse_expression_str, parse_str_form_str,
-    restructure,
+    ErbLoadOptions, ErbLoader, EvalContext, HeaderFileLoader, HeaderLoadResult,
+    HeadlessConsoleQuery, IdentifierDictionary, ParseContext, Value, eval_expr, eval_str_form,
+    parse_expression_str, parse_str_form_str, restructure,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,22 @@ struct InspectReport {
     user_chara_vars_count: usize,
     erh_had_error: bool,
     characters: Vec<CharaSummary>,
+    warnings: Vec<Warning>,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckReport {
+    game_title: String,
+    erh_files_loaded: usize,
+    erh_had_error: bool,
+    erb_files_loaded: usize,
+    function_count: usize,
+    event_bucket_count: usize,
+    user_method_count: usize,
+    total_lines: usize,
+    instruction_count: usize,
+    error_count: usize,
+    warning_count: usize,
     warnings: Vec<Warning>,
 }
 
@@ -147,6 +163,7 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "inspect" => run_inspect_cmd(&args[1..]),
         "eval" => run_eval_cmd(&args[1..]),
+        "check" => run_check_cmd(&args[1..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -412,6 +429,7 @@ fn run_eval(
             console: &mut console,
             user_methods: None,
             current_function_key: None,
+            private_var_defs: None,
             game_dir,
             position: None,
         };
@@ -439,6 +457,7 @@ fn run_eval(
             console: &mut console,
             user_methods: None,
             current_function_key: None,
+            private_var_defs: None,
             game_dir,
             position: None,
         };
@@ -476,4 +495,157 @@ fn print_usage() {
     println!("Usage:");
     println!("  emuera-cli inspect <game_dir> [--json] [--debug] [--analysis]");
     println!("  emuera-cli eval <expr> [--game <dir>] [--strform] [--add-chara <no>] [--json]");
+    println!("  emuera-cli check <game_dir> [--json] [--debug] [--analysis] [--reduce-all]");
+}
+
+fn run_check_cmd(args: &[String]) -> ExitCode {
+    let mut game_dir: Option<PathBuf> = None;
+    let mut json_output = false;
+    let mut debug_mode = false;
+    let mut analysis_mode = false;
+    let mut force_reduce_all = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            "--debug" => debug_mode = true,
+            "--analysis" => analysis_mode = true,
+            "--reduce-all" => force_reduce_all = true,
+            "-h" | "--help" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                if game_dir.is_none() {
+                    game_dir = Some(PathBuf::from(other));
+                } else {
+                    eprintln!("Unexpected argument: {other}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+
+    let Some(dir) = game_dir else {
+        eprintln!("Error: <game_dir> is required.");
+        print_usage();
+        return ExitCode::from(2);
+    };
+
+    let mut loaded = match load_game(&dir, analysis_mode) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("Check failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if debug_mode {
+        loaded.diag.min_level = WarningLevel::Info.as_i32();
+    }
+
+    let erb_dir = dir.join("erb");
+    let (program, erb_files_loaded) = match ErbLoader::load_erb_dir(
+        &erb_dir,
+        &loaded.config,
+        &loaded.replace,
+        &loaded.rename,
+        &loaded.constant,
+        &mut loaded.var_data,
+        &mut loaded.idents,
+        &mut loaded.diag,
+        ErbLoadOptions {
+            debug_mode,
+            analysis_mode,
+            force_reduce_all,
+        },
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("Check failed loading ERB: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let warnings = loaded.diag.drain();
+    let error_count = warnings
+        .iter()
+        .filter(|w| w.level >= WarningLevel::Error)
+        .count();
+    let warning_count = warnings
+        .iter()
+        .filter(|w| w.level < WarningLevel::Error)
+        .count();
+    let user_method_count = program
+        .labels
+        .iter()
+        .filter(|l| l.method_return_type.is_some() && !l.is_overloaded && !l.is_error)
+        .count();
+
+    let report = CheckReport {
+        game_title: loaded.var_data.game_base.title.clone(),
+        erh_files_loaded: loaded.erh_result.files_loaded,
+        erh_had_error: loaded.erh_result.had_error,
+        erb_files_loaded,
+        function_count: program.function_count(),
+        event_bucket_count: program.event_labels.len(),
+        user_method_count,
+        total_lines: program.total_lines(),
+        instruction_count: program.instruction_count(),
+        error_count,
+        warning_count,
+        warnings,
+    };
+
+    if json_output {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("JSON serialization error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("Game       : {}", report.game_title);
+        println!(
+            "ERH Data   : {} files, had_error={}",
+            report.erh_files_loaded, report.erh_had_error
+        );
+        println!(
+            "ERB Data   : {} files, {} functions ({} #FUNCTION/#FUNCTIONS, {} event groups), {} lines ({} instructions)",
+            report.erb_files_loaded,
+            report.function_count,
+            report.user_method_count,
+            report.event_bucket_count,
+            report.total_lines,
+            report.instruction_count
+        );
+        println!(
+            "Diagnostics: {} errors, {} warnings",
+            report.error_count, report.warning_count
+        );
+        for (shown, w) in report.warnings.iter().enumerate() {
+            if shown >= 50 && w.level < WarningLevel::Error {
+                continue;
+            }
+            let tag = match w.level {
+                WarningLevel::Info => "INFO",
+                WarningLevel::Warn => "WARN",
+                WarningLevel::Error => "ERROR",
+                WarningLevel::Fatal => "FATAL",
+            };
+            match &w.position {
+                Some(pos) => println!("  [{tag}] {pos}: {}", w.message),
+                None => println!("  [{tag}] {}", w.message),
+            }
+        }
+        if report.warning_count > 50 {
+            println!("  ... (additional warnings truncated)");
+        }
+    }
+
+    if report.error_count > 0 || report.erh_had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }

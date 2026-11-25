@@ -216,6 +216,7 @@ impl TestEnv {
             console,
             user_methods: None,
             current_function_key: None,
+            private_var_defs: None,
             game_dir: Some(&self.dir),
             position: None,
         };
@@ -255,6 +256,7 @@ impl TestEnv {
             console: &mut console,
             user_methods: None,
             current_function_key: None,
+            private_var_defs: None,
             game_dir: Some(&self.dir),
             position: None,
         };
@@ -397,6 +399,7 @@ fn case_expressions_and_variable_str_arg_term() {
         console: &mut console,
         user_methods: None,
         current_function_key: None,
+        private_var_defs: None,
         game_dir: Some(&env.dir),
         position: None,
     };

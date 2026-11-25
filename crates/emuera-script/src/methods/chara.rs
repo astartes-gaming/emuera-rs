@@ -296,7 +296,10 @@ pub fn eval(
 }
 
 fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usize>, EmueraError> {
-    if let Some(resolved) = ctx.idents.resolve_variable(var_name, None, None)? {
+    if let Some(resolved) = ctx
+        .idents
+        .resolve_variable(var_name, None, ctx.private_var_defs)?
+    {
         return match resolved {
             ResolvedVariable::Builtin(code) => var_eval::builtin_var_lengths(code, ctx),
             ResolvedVariable::Local(code) => {

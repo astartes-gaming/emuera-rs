@@ -376,6 +376,7 @@ fn analyze_sharp_dim_lines(
                     console: &mut console,
                     user_methods: None,
                     current_function_key: None,
+                    private_var_defs: None,
                     game_dir: None,
                     position: Some(item.position.clone()),
                 };

@@ -51,7 +51,7 @@ pub fn check_single_index(
     val: i64,
     ctx: &EvalContext<'_>,
 ) -> Result<(), EmueraError> {
-    if var.is_calc {
+    if var.is_calc || var.is_ref {
         return Ok(());
     }
     if arg_pos == 0 && var.is_chara {
@@ -84,7 +84,16 @@ pub fn check_single_index(
 pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize>, EmueraError> {
     match &var.target {
         VarTarget::Builtin(code) => builtin_var_lengths(*code, ctx),
-        VarTarget::Local { code, .. } => {
+        VarTarget::Local { code, sub_key } => {
+            if let Ok(key) = resolve_local_key(*code, sub_key.as_deref(), ctx) {
+                if code.is_int() {
+                    if let Some(v) = ctx.vars.local_ints.get(&key) {
+                        return Ok(vec![v.len()]);
+                    }
+                } else if let Some(v) = ctx.vars.local_strs.get(&key) {
+                    return Ok(vec![v.len()]);
+                }
+            }
             if code.is_int() {
                 Ok(vec![ctx.constant.variable_int_array_length[code.slot_index()]])
             } else {
@@ -111,6 +120,8 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
         VarTarget::UserPrivate(name) => {
             if let Some(invoker) = ctx.user_methods.as_deref() {
                 invoker.private_var_lengths(name)
+            } else if let Some(def) = find_private_def(name, ctx) {
+                Ok(def.lengths.clone())
             } else {
                 Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
@@ -253,7 +264,12 @@ pub fn get_var_int_at(
         VarTarget::Builtin(code) => get_builtin_int(*code, indices, ctx),
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
-            let len = ctx.constant.variable_int_array_length[code.slot_index()];
+            let len = ctx
+                .vars
+                .local_ints
+                .get(&key)
+                .map(|v| v.len())
+                .unwrap_or_else(|| ctx.constant.variable_int_array_length[code.slot_index()]);
             let idx = check_bound(indices[0], len, &var.name, 1)?;
             Ok(ctx
                 .vars
@@ -309,13 +325,21 @@ pub fn get_var_int_at(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let Some(invoker) = ctx.user_methods.as_deref() else {
-                return Err(EmueraError::NotImpl {
-                    message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
-                    position: ctx.position.clone(),
-                });
-            };
-            invoker.get_private_var(name, indices)?.as_int()
+            if let Some(invoker) = ctx.user_methods.as_deref() {
+                return invoker.get_private_var(name, indices)?.as_int();
+            }
+            if let Some(def) = find_private_def(name, ctx)
+                && def.is_const
+                && !def.is_str
+            {
+                let len = def.lengths.first().copied().unwrap_or(def.default_int.len());
+                let i0 = check_bound(indices[0], len, name, 1)?;
+                return Ok(def.default_int.get(i0).copied().unwrap_or(0));
+            }
+            Err(EmueraError::NotImpl {
+                message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
+                position: ctx.position.clone(),
+            })
         }
     }
 }
@@ -334,7 +358,12 @@ pub fn get_var_str_at(
         VarTarget::Builtin(code) => get_builtin_str(*code, indices, ctx),
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
-            let len = ctx.constant.variable_str_array_length[code.slot_index()];
+            let len = ctx
+                .vars
+                .local_strs
+                .get(&key)
+                .map(|v| v.len())
+                .unwrap_or_else(|| ctx.constant.variable_str_array_length[code.slot_index()]);
             let idx = check_bound(indices[0], len, &var.name, 1)?;
             Ok(ctx
                 .vars
@@ -391,13 +420,21 @@ pub fn get_var_str_at(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let Some(invoker) = ctx.user_methods.as_deref() else {
-                return Err(EmueraError::NotImpl {
-                    message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
-                    position: ctx.position.clone(),
-                });
-            };
-            invoker.get_private_var(name, indices)?.into_str()
+            if let Some(invoker) = ctx.user_methods.as_deref() {
+                return invoker.get_private_var(name, indices)?.into_str();
+            }
+            if let Some(def) = find_private_def(name, ctx)
+                && def.is_const
+                && def.is_str
+            {
+                let len = def.lengths.first().copied().unwrap_or(def.default_str.len());
+                let i0 = check_bound(indices[0], len, name, 1)?;
+                return Ok(def.default_str.get(i0).cloned().unwrap_or_default());
+            }
+            Err(EmueraError::NotImpl {
+                message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
+                position: ctx.position.clone(),
+            })
         }
     }
 }
@@ -418,7 +455,7 @@ pub fn set_var_int(
         VarTarget::Builtin(code) => set_builtin_int(*code, value, &indices, ctx),
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
-            let len = ctx.constant.variable_int_array_length[code.slot_index()];
+            let len = local_int_len(*code, &key, ctx);
             let idx = check_bound(indices[0], len, &var.name, 1)?;
             let vec = ctx
                 .vars
@@ -508,7 +545,7 @@ pub fn plus_var_int(
         VarTarget::Builtin(code) => set_builtin_int(*code, next, &indices, ctx)?,
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
-            let len = ctx.constant.variable_int_array_length[code.slot_index()];
+            let len = local_int_len(*code, &key, ctx);
             let idx = check_bound(indices[0], len, &var.name, 1)?;
             let vec = ctx
                 .vars
@@ -573,7 +610,7 @@ pub fn set_var_str(
         VarTarget::Builtin(code) => set_builtin_str(*code, value, &indices, ctx),
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
-            let len = ctx.constant.variable_str_array_length[code.slot_index()];
+            let len = local_str_len(*code, &key, ctx);
             let idx = check_bound(indices[0], len, &var.name, 1)?;
             let vec = ctx
                 .vars
@@ -663,6 +700,31 @@ fn resolve_local_key(
         },
     };
     Ok((code, key))
+}
+
+fn local_int_len(code: VariableCode, key: &(VariableCode, String), ctx: &EvalContext<'_>) -> usize {
+    ctx.vars
+        .local_ints
+        .get(key)
+        .map(|v| v.len())
+        .unwrap_or_else(|| ctx.constant.variable_int_array_length[code.slot_index()])
+}
+
+fn local_str_len(code: VariableCode, key: &(VariableCode, String), ctx: &EvalContext<'_>) -> usize {
+    ctx.vars
+        .local_strs
+        .get(key)
+        .map(|v| v.len())
+        .unwrap_or_else(|| ctx.constant.variable_str_array_length[code.slot_index()])
+}
+
+fn find_private_def<'a>(
+    name: &str,
+    ctx: &'a EvalContext<'_>,
+) -> Option<&'a emuera_data::UserDefinedVarDef> {
+    let defs = ctx.private_var_defs?;
+    let key = ctx.idents.norm_var(name);
+    defs.get(&key).or_else(|| defs.get(name))
 }
 
 fn check_bound(val: i64, len: usize, name: &str, arg_no: usize) -> Result<usize, EmueraError> {

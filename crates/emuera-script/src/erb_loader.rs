@@ -1,0 +1,2626 @@
+use crate::arg_builder::build_instruction_arg;
+use crate::argument::{FunctionParam, InstructionArg, convert_call_args};
+use crate::ast::{CaseExpr, Expr, StrFormExpr, StrFormPart, VarTarget, VariableRef};
+use crate::erb_parser::{ParsedLine, SharpDirective, parse_line, parse_sharp_line};
+use crate::eval::restructure;
+use crate::ident::IdentifierDictionary;
+use crate::instruction::{FunctionCode, match_close_name};
+use crate::parser::{ArgsEndWith, ParseContext, TermEndWith, parse_arguments, parse_expression};
+use crate::program::{FunctionLabel, InstructionNode, LabelId, LineKind, LogicalLine, Program};
+use crate::value::{EvalContext, HeadlessConsoleQuery, Value, ValueType};
+use emuera_core::{
+    Config, DiagnosticSink, DisplayWarningFlag, EmueraError, EraStreamReader, LexAnalyzeFlag,
+    LexEndWith, LexOptions, LexicalAnalyzer, MacroProvider, ReduceArgumentOnLoadFlag, RenameMap,
+    ReplaceConfig, ScriptPosition, Sfmt19937, StringStream, WarningLevel, Word, decode_era_bytes,
+};
+use emuera_data::{ConstantData, VariableCode, VariableData};
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ErbLoadOptions {
+    pub debug_mode: bool,
+    pub analysis_mode: bool,
+    pub force_reduce_all: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ErbSourceFile {
+    pub filename: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PPFrame {
+    SkipStart,
+    IfBlock {
+        /// Any branch (`[IF]` or previous `[ELSEIF]`) already succeeded in this chain.
+        any_taken: bool,
+        /// Current branch is active (modulo enclosing frames).
+        branch_active: bool,
+        in_else: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+struct PPState {
+    frames: Vec<PPFrame>,
+}
+
+impl PPState {
+    fn is_skipping(&self) -> bool {
+        self.frames.iter().any(|f| match f {
+            PPFrame::SkipStart => true,
+            PPFrame::IfBlock { branch_active, .. } => !branch_active,
+        })
+    }
+
+    fn in_skip_start(&self) -> bool {
+        matches!(self.frames.last(), Some(PPFrame::SkipStart))
+    }
+
+    /// Processes `[SKIPSTART]`, `[SKIPEND]`, `[IF ...]`, `[IF_DEBUG]`, `[IF_NDEBUG]`,
+    /// `[ELSEIF ...]`, `[ELSE]`, `[ENDIF]`. Returns `true` if the line was a preprocessor directive.
+    fn try_consume(
+        &mut self,
+        raw_line: &str,
+        idents: &IdentifierDictionary,
+        debug_mode: bool,
+        diag: &mut DiagnosticSink,
+        pos: &ScriptPosition,
+    ) -> bool {
+        let stripped = strip_line_comment_respecting_quotes(raw_line.trim(), debug_mode);
+        let s = stripped.trim();
+        if !s.starts_with('[') || !s.ends_with(']') {
+            return false;
+        }
+        let inner_trimmed = s[1..s.len() - 1].trim();
+        if inner_trimmed.is_empty() {
+            return false;
+        }
+        let mut parts = inner_trimmed.splitn(2, char::is_whitespace);
+        let kw = parts.next().unwrap_or("").to_ascii_uppercase();
+        let rest = parts.next().unwrap_or("").trim();
+
+        if self.in_skip_start() {
+            if kw == "SKIPEND" {
+                self.frames.pop();
+            }
+            return true;
+        }
+
+        match kw.as_str() {
+            "SKIPSTART" => {
+                self.frames.push(PPFrame::SkipStart);
+                true
+            }
+            "SKIPEND" => {
+                diag.warn(
+                    "対応する[SKIPSTART]のない[SKIPEND]です",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                true
+            }
+            "IF_DEBUG" => {
+                self.frames.push(PPFrame::IfBlock {
+                    any_taken: debug_mode,
+                    branch_active: debug_mode,
+                    in_else: false,
+                });
+                true
+            }
+            "IF_NDEBUG" => {
+                let cond = !debug_mode;
+                self.frames.push(PPFrame::IfBlock {
+                    any_taken: cond,
+                    branch_active: cond,
+                    in_else: false,
+                });
+                true
+            }
+            "IF" => {
+                let cond = eval_pp_macro_cond(rest, idents, diag, pos);
+                self.frames.push(PPFrame::IfBlock {
+                    any_taken: cond,
+                    branch_active: cond,
+                    in_else: false,
+                });
+                true
+            }
+            "ELSEIF" => {
+                match self.frames.last_mut() {
+                    Some(PPFrame::IfBlock {
+                        any_taken,
+                        branch_active,
+                        in_else,
+                    }) => {
+                        if *in_else {
+                            diag.warn(
+                                "[ELSE]の後に[ELSEIF]があります",
+                                Some(pos.clone()),
+                                WarningLevel::Error,
+                            );
+                            *branch_active = false;
+                        } else if *any_taken {
+                            *branch_active = false;
+                        } else {
+                            let cond = eval_pp_macro_cond(rest, idents, diag, pos);
+                            *any_taken = cond;
+                            *branch_active = cond;
+                        }
+                    }
+                    _ => {
+                        diag.warn(
+                            "対応する[IF]のない[ELSEIF]です",
+                            Some(pos.clone()),
+                            WarningLevel::Error,
+                        );
+                    }
+                }
+                true
+            }
+            "ELSE" => {
+                match self.frames.last_mut() {
+                    Some(PPFrame::IfBlock {
+                        any_taken,
+                        branch_active,
+                        in_else,
+                    }) => {
+                        if *in_else {
+                            diag.warn(
+                                "[ELSE]が重複しています",
+                                Some(pos.clone()),
+                                WarningLevel::Error,
+                            );
+                            *branch_active = false;
+                        } else {
+                            *in_else = true;
+                            *branch_active = !*any_taken;
+                            *any_taken = true;
+                        }
+                    }
+                    _ => {
+                        diag.warn(
+                            "対応する[IF]のない[ELSE]です",
+                            Some(pos.clone()),
+                            WarningLevel::Error,
+                        );
+                    }
+                }
+                true
+            }
+            "ENDIF" => {
+                match self.frames.pop() {
+                    Some(PPFrame::IfBlock { .. }) => {}
+                    _ => {
+                        diag.warn(
+                            "対応する[IF]のない[ENDIF]です",
+                            Some(pos.clone()),
+                            WarningLevel::Error,
+                        );
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn eval_pp_macro_cond(
+    cond: &str,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    pos: &ScriptPosition,
+) -> bool {
+    let token = cond.trim();
+    if token.is_empty() {
+        diag.warn(
+            "[IF]に条件式がありません",
+            Some(pos.clone()),
+            WarningLevel::Error,
+        );
+        return false;
+    }
+    let Some(m) = idents.get_macro(token) else {
+        return false;
+    };
+    if m.has_arguments() {
+        diag.warn(
+            format!("引数付きマクロ\"{token}\"は[IF]に使用できません"),
+            Some(pos.clone()),
+            WarningLevel::Error,
+        );
+        return false;
+    }
+    if m.is_null() {
+        return true;
+    }
+    if m.statement.collection.len() == 1
+        && matches!(m.statement.collection[0].word, Word::LiteralInt(0))
+    {
+        return false;
+    }
+    true
+}
+
+fn strip_line_comment_respecting_quotes(line: &str, debug_mode: bool) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut in_double = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && in_double && i + 1 < chars.len() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ';' && !in_double {
+            let rest: String = chars[i..].iter().collect();
+            if (debug_mode && rest.starts_with(";#;")) || rest.starts_with(";!;") {
+                i += 3;
+                continue;
+            }
+            break;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+pub struct ErbLoader;
+
+impl ErbLoader {
+    pub fn collect_erb_paths(
+        erb_dir: &Path,
+        search_subdirectory: bool,
+        sort_with_filename: bool,
+    ) -> Result<Vec<PathBuf>, EmueraError> {
+        let mut files = Vec::new();
+        collect_dir(erb_dir, search_subdirectory, &mut files)?;
+        if sort_with_filename {
+            files.sort_by(|a, b| {
+                let sa = a.to_string_lossy().to_ascii_lowercase();
+                let sb = b.to_string_lossy().to_ascii_lowercase();
+                sa.cmp(&sb)
+            });
+        } else {
+            // Keep deterministic order even when Config.SortWithFilename is false
+            files.sort_by(|a, b| {
+                let sa = a.to_string_lossy().to_ascii_lowercase();
+                let sb = b.to_string_lossy().to_ascii_lowercase();
+                sa.cmp(&sb)
+            });
+        }
+        Ok(files)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_erb_dir(
+        erb_dir: &Path,
+        config: &Config,
+        replace: &ReplaceConfig,
+        rename: &RenameMap,
+        constant: &ConstantData,
+        vars: &mut VariableData,
+        idents: &mut IdentifierDictionary,
+        diag: &mut DiagnosticSink,
+        opts: ErbLoadOptions,
+    ) -> Result<(Program, usize), EmueraError> {
+        let paths = Self::collect_erb_paths(
+            erb_dir,
+            config.search_subdirectory,
+            config.sort_with_filename,
+        )?;
+        let file_count = paths.len();
+        let mut sources = Vec::with_capacity(paths.len());
+        for p in paths {
+            let bytes = fs::read(&p).map_err(|e| {
+                EmueraError::exe(format!("ERB読み込み失敗 {}: {e}", p.display()))
+            })?;
+            let content = decode_era_bytes(&bytes, config.use_language);
+            let rel = p
+                .strip_prefix(erb_dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('/', "\\");
+            sources.push(ErbSourceFile {
+                filename: rel,
+                content,
+            });
+        }
+        let program = Self::load_erb_sources(
+            &sources,
+            config,
+            replace,
+            rename,
+            constant,
+            vars,
+            idents,
+            diag,
+            opts,
+        )?;
+        Ok((program, file_count))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_erb_sources(
+        sources: &[ErbSourceFile],
+        config: &Config,
+        replace: &ReplaceConfig,
+        rename: &RenameMap,
+        constant: &ConstantData,
+        vars: &mut VariableData,
+        idents: &mut IdentifierDictionary,
+        diag: &mut DiagnosticSink,
+        opts: ErbLoadOptions,
+    ) -> Result<Program, EmueraError> {
+        let mut program = Program::default();
+
+        // Pass 1: Read each ERB file line-by-line (preprocessor + _Rename + `{...}` continuation + private #DIM/#LOCALSIZE).
+        for (file_order, src) in sources.iter().enumerate() {
+            load_single_source(
+                src,
+                file_order,
+                config,
+                replace,
+                rename,
+                constant,
+                vars,
+                idents,
+                diag,
+                opts,
+                &mut program,
+            );
+        }
+
+        // Pass 2: Parse formal parameters `@FUNC(arg = default)` (using private #DIMs parsed in Pass 1),
+        // sort labels into event/non-event buckets, resize per-function LOCAL/LOCALS/ARG/ARGS in VariableData,
+        // and register user-defined #FUNCTION/#FUNCTIONS signatures on IdentifierDictionary.
+        set_labels_arg(
+            &mut program,
+            config,
+            replace,
+            constant,
+            vars,
+            idents,
+            diag,
+            opts,
+        );
+        program.sort_labels(idents, config, diag);
+        resize_function_locals(&program, vars);
+
+        // Pass 3: Nest check, argument AST reduction/type-check, intra/inter-function jump linking,
+        // BFS reachability depth, and uncalled/not-found warnings.
+        check_script(
+            &mut program,
+            config,
+            replace,
+            constant,
+            vars,
+            idents,
+            diag,
+            opts,
+        );
+
+        Ok(program)
+    }
+}
+
+fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), EmueraError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| EmueraError::exe(format!("ディレクトリ走査失敗 {}: {e}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| EmueraError::exe(format!("エントリ取得失敗: {e}")))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if recursive {
+                collect_dir(&path, recursive, out)?;
+            }
+        } else if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("erb"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_single_source(
+    src: &ErbSourceFile,
+    file_order: usize,
+    config: &Config,
+    replace: &ReplaceConfig,
+    rename: &RenameMap,
+    constant: &ConstantData,
+    vars: &mut VariableData,
+    idents: &mut IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    opts: ErbLoadOptions,
+    program: &mut Program,
+) {
+    let use_rename = config.use_rename_file && !rename.is_empty();
+    let rename_ref = if use_rename { Some(rename) } else { None };
+    let mut reader = EraStreamReader::from_str(&src.content, &src.filename, use_rename);
+    let mut pp = PPState::default();
+    let mut cur_label: Option<LabelId> = None;
+    let mut rng = Sfmt19937::from_seed(0);
+    let mut console = HeadlessConsoleQuery::default();
+
+    loop {
+        let lex_opts = LexOptions {
+            system_allow_full_space: config.system_allow_full_space,
+            system_ignore_triple_symbol: config.system_ignore_triple_symbol,
+            debug_mode: opts.debug_mode,
+            use_macro: idents.use_macro(),
+            has_rename_dic: use_rename,
+        };
+        let st = match reader.read_enabled_line(pp.is_skipping(), rename_ref, &lex_opts) {
+            Ok(Some(st)) => st,
+            Ok(None) => break,
+            Err(e) => {
+                let err_pos = e
+                    .position()
+                    .cloned()
+                    .unwrap_or_else(|| ScriptPosition::new(&src.filename, reader.line_no()));
+                diag.warn(e.to_string(), Some(err_pos), WarningLevel::Error);
+                continue;
+            }
+        };
+
+        let pos = ScriptPosition::new(&src.filename, reader.line_no());
+        let line_str = st.substring(0, st.len());
+
+        if pp.try_consume(&line_str, idents, opts.debug_mode, diag, &pos) {
+            continue;
+        }
+        if pp.is_skipping() {
+            continue;
+        }
+
+        let parsed = parse_line(
+            &line_str,
+            config,
+            idents,
+            diag,
+            Some(&pos),
+            opts.debug_mode,
+        );
+
+        match parsed {
+            ParsedLine::Null => {}
+            ParsedLine::Label(lbl) => {
+                if let Some(warn) = lbl.warn_msg {
+                    diag.warn(
+                        warn,
+                        Some(pos.clone()),
+                        if lbl.is_error {
+                            WarningLevel::Error
+                        } else {
+                            WarningLevel::Warn
+                        },
+                    );
+                }
+                if !lbl.is_dollar {
+                    let key = idents.norm_func(&lbl.name);
+                    let is_event = idents.is_event_label_name(&lbl.name);
+                    let is_system = idents.is_system_label_name(&lbl.name);
+                    let id = LabelId(program.labels.len());
+                    let mut fl = FunctionLabel::new(
+                        id,
+                        lbl.name,
+                        key,
+                        lbl.arg_text,
+                        pos,
+                        file_order,
+                        is_event,
+                        is_system,
+                    );
+                    if lbl.is_error {
+                        fl.is_error = true;
+                    }
+                    program.labels.push(fl);
+                    cur_label = Some(id);
+                } else {
+                    let Some(label_id) = cur_label else {
+                        diag.warn(
+                            "@の前に$ラベルが存在します",
+                            Some(pos),
+                            WarningLevel::Error,
+                        );
+                        continue;
+                    };
+                    let key = idents.norm_func(&lbl.name);
+                    let fl = program.get_label_mut(label_id);
+                    let line_idx = fl.lines.len();
+                    let is_duplicate = match fl.add_goto_label(&lbl.name, key.clone(), line_idx) {
+                        Ok(()) => false,
+                        Err(msg) => {
+                            diag.warn(msg, Some(pos.clone()), WarningLevel::Error);
+                            true
+                        }
+                    };
+                    fl.lines.push(LogicalLine {
+                        position: pos,
+                        kind: LineKind::GotoLabel {
+                            name: lbl.name,
+                            key,
+                            is_duplicate,
+                        },
+                    });
+                }
+            }
+            ParsedLine::Sharp(after_sharp) => {
+                let Some(label_id) = cur_label else {
+                    diag.warn(
+                        "@の前に#行が存在します",
+                        Some(pos),
+                        WarningLevel::Error,
+                    );
+                    continue;
+                };
+                let parsed_sharp = {
+                    let fl = program.get_label(label_id);
+                    let mut eval_ctx = EvalContext {
+                        config,
+                        replace,
+                        constant,
+                        vars,
+                        rng: &mut rng,
+                        idents,
+                        diag,
+                        console: &mut console,
+                        user_methods: None,
+                        current_function_key: Some(fl.key.clone()),
+                        private_var_defs: Some(&fl.private_vars),
+                        game_dir: None,
+                        position: Some(pos.clone()),
+                    };
+                    parse_sharp_line(&after_sharp, &mut eval_ctx, opts.debug_mode)
+                };
+                match parsed_sharp {
+                    Ok(dir) => apply_sharp_directive(
+                        program.get_label_mut(label_id),
+                        dir,
+                        diag,
+                        &pos,
+                        idents,
+                    ),
+                    Err(e) => {
+                        diag.warn(e.to_string(), Some(pos), WarningLevel::Error);
+                    }
+                }
+            }
+            ParsedLine::Instruction { code, raw_arg } => {
+                let Some(label_id) = cur_label else {
+                    diag.warn(
+                        "@の前に文が存在します",
+                        Some(pos),
+                        WarningLevel::Error,
+                    );
+                    continue;
+                };
+                program.get_label_mut(label_id).lines.push(LogicalLine {
+                    position: pos,
+                    kind: LineKind::Instruction(Box::new(InstructionNode::new(code, raw_arg))),
+                });
+            }
+            ParsedLine::Invalid { raw, message } => {
+                diag.warn(&message, Some(pos.clone()), WarningLevel::Error);
+                if let Some(label_id) = cur_label {
+                    program.get_label_mut(label_id).lines.push(LogicalLine {
+                        position: pos,
+                        kind: LineKind::Invalid { raw, message },
+                    });
+                }
+            }
+        }
+    }
+
+    if !pp.frames.is_empty() {
+        diag.warn(
+            "ファイルの終端までに[ENDIF]または[SKIPEND]が閉じられていません",
+            Some(ScriptPosition::new(&src.filename, reader.line_no().max(1))),
+            WarningLevel::Error,
+        );
+    }
+}
+
+fn apply_sharp_directive(
+    fl: &mut FunctionLabel,
+    dir: SharpDirective,
+    diag: &mut DiagnosticSink,
+    pos: &ScriptPosition,
+    idents: &mut IdentifierDictionary,
+) {
+    match dir {
+        SharpDirective::Pri => {
+            if !fl.is_event {
+                diag.warn(
+                    format!("イベント関数以外の関数@{}に#PRIは指定できません", fl.name),
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            if fl.method_return_type.is_some() {
+                diag.warn(
+                    "#FUNCTIONと#PRIは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if fl.is_only {
+                diag.warn(
+                    "#ONLYと#PRIは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            fl.is_pri = true;
+        }
+        SharpDirective::Later => {
+            if !fl.is_event {
+                diag.warn(
+                    format!("イベント関数以外の関数@{}に#LATERは指定できません", fl.name),
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            if fl.method_return_type.is_some() {
+                diag.warn(
+                    "#FUNCTIONと#LATERは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if fl.is_only {
+                diag.warn(
+                    "#ONLYと#LATERは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            fl.is_later = true;
+        }
+        SharpDirective::Only => {
+            if !fl.is_event {
+                diag.warn(
+                    format!("イベント関数以外の関数@{}に#ONLYは指定できません", fl.name),
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            if fl.method_return_type.is_some() {
+                diag.warn(
+                    "#FUNCTIONと#ONLYは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if fl.is_pri || fl.is_later || fl.is_single {
+                diag.warn(
+                    "#ONLYと#PRI/#LATER/#SINGLEは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            fl.is_only = true;
+        }
+        SharpDirective::Single => {
+            if !fl.is_event {
+                diag.warn(
+                    format!("イベント関数以外の関数@{}に#SINGLEは指定できません", fl.name),
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            if fl.method_return_type.is_some() {
+                diag.warn(
+                    "#FUNCTIONと#SINGLEは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if fl.is_only {
+                diag.warn(
+                    "#ONLYと#SINGLEは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            fl.is_single = true;
+        }
+        SharpDirective::Function | SharpDirective::Functions => {
+            if fl.is_event {
+                diag.warn(
+                    format!("イベント関数@{}に#FUNCTIONは指定できません", fl.name),
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                fl.mark_error("イベント関数に#FUNCTIONが指定されました");
+                return;
+            }
+            if fl.is_pri || fl.is_later || fl.is_only || fl.is_single {
+                diag.warn(
+                    "#PRI/#LATER/#ONLY/#SINGLEと#FUNCTION/#FUNCTIONSは同時に指定できません",
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if fl.method_return_type.is_some() {
+                diag.warn(
+                    "#FUNCTION/#FUNCTIONSが重複しています",
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            fl.method_return_type = Some(if matches!(dir, SharpDirective::Function) {
+                ValueType::Int
+            } else {
+                ValueType::Str
+            });
+        }
+        SharpDirective::LocalSize(n) => {
+            if fl.local_length.is_some() {
+                diag.warn(
+                    "#LOCALSIZEが二重に定義されています",
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            fl.local_length = Some(n);
+        }
+        SharpDirective::LocalsSize(n) => {
+            if fl.locals_length.is_some() {
+                diag.warn(
+                    "#LOCALSSIZEが二重に定義されています",
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            fl.locals_length = Some(n);
+        }
+        SharpDirective::Dim(def) | SharpDirective::DimS(def) => {
+            if let Err(e) = idents.check_user_private_var_name(&def.name) {
+                diag.warn(e.to_string(), Some(pos.clone()), WarningLevel::Error);
+                return;
+            }
+            let key = idents.norm_var(&def.name);
+            if fl.private_vars.contains_key(&key) {
+                diag.warn(
+                    format!("プライベート変数{}は既に定義されています", def.name),
+                    Some(pos.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            fl.private_vars.insert(key, def);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_labels_arg(
+    program: &mut Program,
+    config: &Config,
+    replace: &ReplaceConfig,
+    constant: &ConstantData,
+    vars: &mut VariableData,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    opts: ErbLoadOptions,
+) {
+    let mut rng = Sfmt19937::from_seed(0);
+    let mut console = HeadlessConsoleQuery::default();
+    let lex_opts = LexOptions {
+        system_allow_full_space: config.system_allow_full_space,
+        system_ignore_triple_symbol: config.system_ignore_triple_symbol,
+        debug_mode: opts.debug_mode,
+        use_macro: idents.use_macro(),
+        has_rename_dic: false,
+    };
+
+    for fl in &mut program.labels {
+        if fl.is_error || fl.raw_arg_text.is_empty() {
+            continue;
+        }
+        let mut st = StringStream::new(&fl.raw_arg_text);
+        LexicalAnalyzer::skip_white_space(&mut st, &lex_opts);
+        if st.eos() || st.current() == ';' {
+            continue;
+        }
+
+        if fl.is_event {
+            let msg = format!("イベント関数@{} に引数は設定できません", fl.name);
+            diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+            fl.mark_error(msg);
+            continue;
+        }
+        if fl.is_system {
+            diag.warn(
+                format!("システム関数@{} に引数が設定されています", fl.name),
+                Some(fl.position.clone()),
+                WarningLevel::Warn,
+            );
+        }
+
+        let lex_res = LexicalAnalyzer::analyse(
+            &mut st,
+            LexEndWith::EoL,
+            LexAnalyzeFlag::ALLOW_ASSIGNMENT,
+            &lex_opts,
+            idents,
+            Some((diag, Some(&fl.position))),
+        );
+        let mut wc = match lex_res {
+            Ok(w) => w,
+            Err(e) => {
+                diag.warn(e.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                fl.mark_error(e.to_string());
+                continue;
+            }
+        };
+
+        // Optional `[subNames]` before `(` or `,`
+        if wc.current_word().word_type() == '[' {
+            wc.shift_next();
+            let sub_res = {
+                let mut pctx = ParseContext {
+                    config,
+                    constant,
+                    idents,
+                    diag,
+                    allow_private_vars: Some(&fl.private_vars),
+                    position: Some(fl.position.clone()),
+                };
+                parse_arguments(&mut wc, ArgsEndWith::RightBracket, false, &mut pctx)
+            };
+            match sub_res {
+                Ok(subs) => {
+                    if subs.is_empty() {
+                        let msg = format!("関数@{}の[]内の引数は空にできません", fl.name);
+                        diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                        fl.mark_error(msg);
+                        continue;
+                    }
+                    let mut eval_ctx = EvalContext {
+                        config,
+                        replace,
+                        constant,
+                        vars,
+                        rng: &mut rng,
+                        idents,
+                        diag,
+                        console: &mut console,
+                        user_methods: None,
+                        current_function_key: Some(fl.key.clone()),
+                        private_var_defs: Some(&fl.private_vars),
+                        game_dir: None,
+                        position: Some(fl.position.clone()),
+                    };
+                    let mut sub_ok = true;
+                    for item in subs {
+                        let Some(e) = item else {
+                            let msg = format!("関数@{}の[]内の引数は省略できません", fl.name);
+                            diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                            fl.mark_error(msg);
+                            sub_ok = false;
+                            break;
+                        };
+                        match restructure(e, &mut eval_ctx) {
+                            Ok(Expr::Int(_)) | Ok(Expr::Str(_)) => {}
+                            Ok(_) => {
+                                let msg = format!("関数@{}の[]内の引数は定数のみ指定できます", fl.name);
+                                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                                fl.mark_error(msg);
+                                sub_ok = false;
+                                break;
+                            }
+                            Err(err) => {
+                                diag.warn(err.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                                fl.mark_error(err.to_string());
+                                sub_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !sub_ok {
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    diag.warn(e.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(e.to_string());
+                    continue;
+                }
+            }
+            if wc.eol() {
+                continue;
+            }
+        }
+
+        let opener = wc.current_word().word_type();
+        let close_char = match opener {
+            '(' => ')',
+            ',' => '\0',
+            _ => {
+                let msg = format!("関数@{}の引数の書式が間違っています", fl.name);
+                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                fl.mark_error(msg);
+                continue;
+            }
+        };
+        wc.shift_next();
+
+        let mut params = Vec::new();
+        let mut seen_vars: HashSet<String> = HashSet::new();
+        let mut max_arg_len: usize = 0;
+        let mut max_args_len: usize = 0;
+        let mut failed = false;
+
+        loop {
+            if close_char != '\0' && wc.current_word().word_type() == close_char {
+                wc.shift_next();
+                if !wc.eol() {
+                    let msg = format!("関数@{}の引数閉じカッコの後に余分な文字があります", fl.name);
+                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(msg);
+                    failed = true;
+                }
+                break;
+            }
+            if wc.eol() {
+                if close_char != '\0' {
+                    let msg = format!("関数@{}の引数に対応する'{close_char}'がありません", fl.name);
+                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(msg);
+                    failed = true;
+                }
+                break;
+            }
+
+            let term_end = if opener == '(' {
+                TermEndWith::RIGHT_PAREN_COMMA_ASSIGNMENT
+            } else {
+                TermEndWith::COMMA_ASSIGNMENT
+            };
+            let var_expr = {
+                let mut pctx = ParseContext {
+                    config,
+                    constant,
+                    idents,
+                    diag,
+                    allow_private_vars: Some(&fl.private_vars),
+                    position: Some(fl.position.clone()),
+                };
+                parse_expression(&mut wc, term_end, &mut pctx)
+            };
+            let var = match var_expr {
+                Ok(Some(Expr::Var(mut v))) => {
+                    let mut eval_ctx = EvalContext {
+                        config,
+                        replace,
+                        constant,
+                        vars,
+                        rng: &mut rng,
+                        idents,
+                        diag,
+                        console: &mut console,
+                        user_methods: None,
+                        current_function_key: Some(fl.key.clone()),
+                        private_var_defs: Some(&fl.private_vars),
+                        game_dir: None,
+                        position: Some(fl.position.clone()),
+                    };
+                    let mut ok = true;
+                    for a in &mut v.args {
+                        let taken = std::mem::replace(a, Expr::Null);
+                        match restructure(taken, &mut eval_ctx) {
+                            Ok(folded) => *a = folded,
+                            Err(e) => {
+                                diag.warn(e.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                                fl.mark_error(e.to_string());
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        failed = true;
+                        break;
+                    }
+                    v
+                }
+                Ok(_) => {
+                    let msg = format!("関数@{}の引数には代入可能な変数を指定してください", fl.name);
+                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(msg);
+                    failed = true;
+                    break;
+                }
+                Err(e) => {
+                    diag.warn(e.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(e.to_string());
+                    failed = true;
+                    break;
+                }
+            };
+
+            if var.is_calc || var.is_const {
+                let msg = format!("関数@{}の引数には代入可能な変数を指定してください({})", fl.name, var.name);
+                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                fl.mark_error(msg);
+                failed = true;
+                break;
+            }
+            if !var.is_ref && var.is_no_arg && (var.dimensions > 1 || var.is_chara) {
+                let msg = format!("関数@{}の配列引数{}の要素が指定されていません", fl.name, var.name);
+                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                fl.mark_error(msg);
+                failed = true;
+                break;
+            }
+
+            // Formal variable indices must be constant
+            if !var.is_ref
+                && var
+                    .args
+                    .iter()
+                    .any(|a| !matches!(a, Expr::Int(_)))
+            {
+                let msg = format!("関数@{}の引数の添え字には定数を指定してください", fl.name);
+                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                fl.mark_error(msg);
+                failed = true;
+                break;
+            }
+
+            // Track ARG/ARGS required minimum length (`LabelDictionary.SortLabels`)
+            match var.target {
+                VarTarget::Local {
+                    code: VariableCode::ARG,
+                    ..
+                } => {
+                    if let [Expr::Int(i)] = var.args.as_slice()
+                        && *i >= 0
+                    {
+                        max_arg_len = max_arg_len.max(*i as usize + 1);
+                    }
+                }
+                VarTarget::Local {
+                    code: VariableCode::ARGS,
+                    ..
+                } => {
+                    if let [Expr::Int(i)] = var.args.as_slice()
+                        && *i >= 0
+                    {
+                        max_args_len = max_args_len.max(*i as usize + 1);
+                    }
+                }
+                _ => {}
+            }
+
+            // Duplicate check (`checkSameTerm` Lv1 warning)
+            let sig_key = format!("{}::{:?}", var.name, var.args);
+            if !seen_vars.insert(sig_key) {
+                diag.warn(
+                    format!("関数@{}の引数{}が重複して指定されています", fl.name, var.name),
+                    Some(fl.position.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+
+            let can_def = matches!(
+                var.target,
+                VarTarget::Local {
+                    code: VariableCode::ARG | VariableCode::ARGS,
+                    ..
+                } | VarTarget::UserPrivate(_)
+            );
+
+            let mut default_val = None;
+            if wc.current_word().word_type() == '=' {
+                if !can_def {
+                    let msg = format!(
+                        "関数@{}の引数の初期値を定義できるのは\"ARG\"、\"ARGS\"またはプライベート変数のみです",
+                        fl.name
+                    );
+                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(msg);
+                    failed = true;
+                    break;
+                }
+                if var.is_ref {
+                    let msg = format!(
+                        "関数@{}の参照型引数{}に初期値は定義できません",
+                        fl.name, var.name
+                    );
+                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                    fl.mark_error(msg);
+                    failed = true;
+                    break;
+                }
+                wc.shift_next();
+                let def_end = if opener == '(' {
+                    TermEndWith::RIGHT_PAREN_COMMA
+                } else {
+                    TermEndWith::COMMA
+                };
+                let def_expr = {
+                    let mut pctx = ParseContext {
+                        config,
+                        constant,
+                        idents,
+                        diag,
+                        allow_private_vars: Some(&fl.private_vars),
+                        position: Some(fl.position.clone()),
+                    };
+                    parse_expression(&mut wc, def_end, &mut pctx)
+                };
+                match def_expr {
+                    Ok(Some(e)) => {
+                        let mut eval_ctx = EvalContext {
+                            config,
+                            replace,
+                            constant,
+                            vars,
+                            rng: &mut rng,
+                            idents,
+                            diag,
+                            console: &mut console,
+                            user_methods: None,
+                            current_function_key: Some(fl.key.clone()),
+                            private_var_defs: Some(&fl.private_vars),
+                            game_dir: None,
+                            position: Some(fl.position.clone()),
+                        };
+                        match restructure(e, &mut eval_ctx) {
+                            Ok(Expr::Int(i)) => {
+                                if var.value_type != ValueType::Int {
+                                    let msg = format!(
+                                        "関数@{}の引数{}の型と初期値の型が一致していません",
+                                        fl.name, var.name
+                                    );
+                                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                                    fl.mark_error(msg);
+                                    failed = true;
+                                    break;
+                                }
+                                default_val = Some(Value::Int(i));
+                            }
+                            Ok(Expr::Str(s)) => {
+                                if var.value_type != ValueType::Str {
+                                    let msg = format!(
+                                        "関数@{}の引数{}の型と初期値の型が一致していません",
+                                        fl.name, var.name
+                                    );
+                                    diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                                    fl.mark_error(msg);
+                                    failed = true;
+                                    break;
+                                }
+                                default_val = Some(Value::Str(s));
+                            }
+                            Ok(_) => {
+                                let msg = format!(
+                                    "関数@{}の引数の初期値には定数のみを指定できます",
+                                    fl.name
+                                );
+                                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                                fl.mark_error(msg);
+                                failed = true;
+                                break;
+                            }
+                            Err(err) => {
+                                diag.warn(err.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                                fl.mark_error(err.to_string());
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let msg = format!(
+                            "関数@{}の引数{}の'='の後に初期値がありません",
+                            fl.name, var.name
+                        );
+                        diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                        fl.mark_error(msg);
+                        failed = true;
+                        break;
+                    }
+                    Err(err) => {
+                        diag.warn(err.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                        fl.mark_error(err.to_string());
+                        failed = true;
+                        break;
+                    }
+                }
+            } else if can_def && !var.is_ref {
+                // Emuera 1.824 (`ErbLoader.cs:578-587`): ARG / ARGS / private #DIM formal params
+                // receive implicit default `0` or `""` even without explicit `= ...`.
+                default_val = Some(match var.value_type {
+                    ValueType::Int => Value::Int(0),
+                    ValueType::Str => Value::Str(String::new()),
+                });
+            }
+
+            let is_ref = var.is_ref;
+            let ref_dims = var.dimensions;
+            let ref_is_chara = var.is_chara;
+            params.push(FunctionParam {
+                var,
+                default_val,
+                is_ref,
+                ref_dims,
+                ref_is_chara,
+            });
+
+            if wc.current_word().word_type() == ',' {
+                wc.shift_next();
+                continue;
+            }
+            if close_char != '\0' && wc.current_word().word_type() == close_char {
+                continue;
+            }
+            if close_char == '\0' && wc.eol() {
+                break;
+            }
+            let msg = format!("関数@{}の引数リストの区切りが不正です", fl.name);
+            diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+            fl.mark_error(msg);
+            failed = true;
+            break;
+        }
+
+        if !failed {
+            fl.params = params;
+            if max_arg_len > 0 {
+                let def_arg = constant.variable_int_array_length[VariableCode::ARG.slot_index()];
+                if max_arg_len > def_arg {
+                    fl.arg_length = Some(max_arg_len);
+                }
+            }
+            if max_args_len > 0 {
+                let def_args = constant.variable_str_array_length[VariableCode::ARGS.slot_index()];
+                if max_args_len > def_args {
+                    fl.args_length = Some(max_args_len);
+                }
+            }
+        }
+    }
+}
+
+fn resize_function_locals(program: &Program, vars: &mut VariableData) {
+    for fl in &program.labels {
+        if fl.is_error {
+            continue;
+        }
+        if let Some(len) = fl.local_length {
+            vars.local_ints
+                .insert((VariableCode::LOCAL, fl.key.clone()), vec![0; len]);
+        }
+        if let Some(len) = fl.locals_length {
+            vars.local_strs
+                .insert((VariableCode::LOCALS, fl.key.clone()), vec![None; len]);
+        }
+        if let Some(len) = fl.arg_length {
+            vars.local_ints
+                .insert((VariableCode::ARG, fl.key.clone()), vec![0; len]);
+        }
+        if let Some(len) = fl.args_length {
+            vars.local_strs
+                .insert((VariableCode::ARGS, fl.key.clone()), vec![None; len]);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NestFrame {
+    open_idx: usize,
+    code: FunctionCode,
+    branches: Vec<usize>,
+    in_else_or_catch: bool,
+    has_case: bool,
+}
+
+impl NestFrame {
+    fn is_loop(&self) -> bool {
+        matches!(
+            self.code,
+            FunctionCode::REPEAT | FunctionCode::FOR | FunctionCode::WHILE | FunctionCode::DO
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_script(
+    program: &mut Program,
+    config: &Config,
+    replace: &ReplaceConfig,
+    constant: &ConstantData,
+    vars: &mut VariableData,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    opts: ErbLoadOptions,
+) {
+    let mut use_call_form = false;
+    let need_reduce = opts.force_reduce_all
+        || opts.analysis_mode
+        || matches!(config.reduce_argument_on_load, ReduceArgumentOnLoadFlag::Yes);
+
+    let label_count = program.labels.len();
+    for label_idx in 0..label_count {
+        if program.labels[label_idx].is_error {
+            continue;
+        }
+
+        // Step A: nestCheck & control-flow linking within the function
+        nest_check_label(program.get_label_mut(LabelId(label_idx)), diag);
+
+        // Step B: setArgument
+        let label_key = program.labels[label_idx].key.clone();
+        let private_vars = program.labels[label_idx].private_vars.clone();
+        let mut rng = Sfmt19937::from_seed(0);
+        let mut console = HeadlessConsoleQuery::default();
+
+        let line_count = program.labels[label_idx].lines.len();
+        for line_idx in 0..line_count {
+            let line_pos = program.labels[label_idx].lines[line_idx].position.clone();
+            let node_info = match &program.labels[label_idx].lines[line_idx].kind {
+                LineKind::Instruction(node) if !node.is_error => {
+                    if matches!(
+                        node.code,
+                        FunctionCode::CALLFORM
+                            | FunctionCode::JUMPFORM
+                            | FunctionCode::TRYCALLFORM
+                            | FunctionCode::TRYJUMPFORM
+                            | FunctionCode::TRYCCALLFORM
+                            | FunctionCode::TRYCJUMPFORM
+                            | FunctionCode::CALLFORMF
+                            | FunctionCode::TRYCALLLIST
+                            | FunctionCode::TRYJUMPLIST
+                    ) {
+                        use_call_form = true;
+                    }
+                    if node.code.is_debug() && !opts.debug_mode {
+                        None
+                    } else if need_reduce || node.code.is_flow_control() || node.code.is_force_set_arg()
+                    {
+                        Some((node.code, node.raw_arg.clone()))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((code, raw_arg)) = node_info {
+                let built = {
+                    let mut eval_ctx = EvalContext {
+                        config,
+                        replace,
+                        constant,
+                        vars,
+                        rng: &mut rng,
+                        idents,
+                        diag,
+                        console: &mut console,
+                        user_methods: None,
+                        current_function_key: Some(label_key.clone()),
+                        private_var_defs: Some(&private_vars),
+                        game_dir: None,
+                        position: Some(line_pos.clone()),
+                    };
+                    build_instruction_arg(code, &raw_arg, &mut eval_ctx, opts.debug_mode)
+                };
+                if let Some(node) = program.labels[label_idx].lines[line_idx].as_instruction_mut() {
+                    match built {
+                        Ok(arg) => node.arg = Some(arg),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            diag.warn(&msg, Some(line_pos), WarningLevel::Error);
+                            node.mark_error(msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step C: setJumpTo
+    for label_idx in 0..label_count {
+        if program.labels[label_idx].is_error {
+            continue;
+        }
+        set_jump_to_label(program, LabelId(label_idx), config, idents, diag);
+    }
+
+    // Step D: BFS call graph depth & uncalled warnings
+    compute_call_depth_and_warn(program, config, idents, diag, use_call_form);
+}
+
+fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
+    let mut stack: Vec<NestFrame> = Vec::new();
+    let mut pending_sif: Option<usize> = None;
+    let is_method = fl.method_return_type.is_some();
+
+    let line_len = fl.lines.len();
+    for idx in 0..line_len {
+        let pos = fl.lines[idx].position.clone();
+        match &fl.lines[idx].kind {
+            LineKind::GotoLabel { .. } => {
+                if let Some(sif_idx) = pending_sif.take() {
+                    let msg = "SIF文の次の行に$ラベルを置くことはできません";
+                    diag.warn(msg, Some(pos.clone()), WarningLevel::Error);
+                    if let Some(node) = fl.lines[sif_idx].as_instruction_mut() {
+                        node.mark_error(msg);
+                    }
+                }
+                if let Some(top) = stack.last()
+                    && (top.code.is_data_container()
+                        || top.code == FunctionCode::DATALIST
+                        || top.code.is_try_list())
+                {
+                    let msg = format!(
+                        "{}の中に$ラベルを置くことはできません",
+                        top.code.canonical_name()
+                    );
+                    diag.warn(&msg, Some(pos), WarningLevel::Error);
+                }
+                continue;
+            }
+            LineKind::Invalid { .. } => {
+                pending_sif.take();
+                continue;
+            }
+            LineKind::Instruction(node) => {
+                let code = node.code;
+                let already_err = node.is_error;
+                if already_err {
+                    pending_sif.take();
+                    continue;
+                }
+
+                if is_method && !code.is_method_safe() {
+                    let msg = format!(
+                        "#FUNCTION指定された関数の中で命令{}は使用できません",
+                        code.canonical_name()
+                    );
+                    diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                    if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                        n.mark_error(msg);
+                    }
+                }
+
+                // Check `SIF` immediately before this line
+                if let Some(sif_idx) = pending_sif.take() {
+                    if code.is_sif_forbidden() {
+                        let msg = format!(
+                            "SIF文の次の行に命令{}を置くことはできません",
+                            code.canonical_name()
+                        );
+                        diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                        if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                            n.mark_error(msg);
+                        }
+                    } else if let Some(sif_node) = fl.lines[sif_idx].as_instruction_mut() {
+                        sif_node.jump_to_line = Some(idx + 1);
+                    }
+                }
+
+                if code == FunctionCode::SIF {
+                    pending_sif = Some(idx);
+                    continue;
+                }
+
+                // Restrict lines inside PRINTDATA / STRDATA / DATALIST / TRY*LIST
+                if let Some(top) = stack.last() {
+                    if top.code.is_data_container()
+                        && !matches!(
+                            code,
+                            FunctionCode::DATA
+                                | FunctionCode::DATAFORM
+                                | FunctionCode::DATALIST
+                                | FunctionCode::ENDDATA
+                        )
+                    {
+                        let msg = format!(
+                            "{}とENDDATAの間にはDATA/DATAFORM/DATALIST以外の命令を置けません",
+                            top.code.canonical_name()
+                        );
+                        diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                        if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                            n.mark_error(msg);
+                        }
+                        continue;
+                    }
+                    if top.code == FunctionCode::DATALIST
+                        && !matches!(
+                            code,
+                            FunctionCode::DATA | FunctionCode::DATAFORM | FunctionCode::ENDLIST
+                        )
+                    {
+                        let msg = "DATALISTとENDLISTの間にはDATA/DATAFORM以外の命令を置けません";
+                        diag.warn(msg, Some(pos.clone()), WarningLevel::Error);
+                        if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                            n.mark_error(msg);
+                        }
+                        continue;
+                    }
+                    if top.code.is_try_list()
+                        && !matches!(code, FunctionCode::FUNC | FunctionCode::ENDFUNC)
+                    {
+                        let msg = format!(
+                            "{}とENDFUNCの間にはFUNC以外の命令を置けません",
+                            top.code.canonical_name()
+                        );
+                        diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                        if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                            n.mark_error(msg);
+                        }
+                        continue;
+                    }
+                }
+
+                if code.is_block_opener() {
+                    stack.push(NestFrame {
+                        open_idx: idx,
+                        code,
+                        branches: vec![idx],
+                        in_else_or_catch: false,
+                        has_case: false,
+                    });
+                    continue;
+                }
+
+                match code {
+                    FunctionCode::ELSE | FunctionCode::ELSEIF => {
+                        if let Some(top) = stack.last_mut()
+                            && top.code == FunctionCode::IF
+                        {
+                            if top.in_else_or_catch {
+                                let msg =
+                                    format!("ELSEの後に{}が置かれています", code.canonical_name());
+                                diag.warn(&msg, Some(pos), WarningLevel::Error);
+                                if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                    n.mark_error(msg);
+                                }
+                            } else {
+                                if let Some(&prev_branch) = top.branches.last()
+                                    && let Some(prev_node) =
+                                        fl.lines[prev_branch].as_instruction_mut()
+                                {
+                                    prev_node.jump_to_line = Some(idx);
+                                }
+                                top.branches.push(idx);
+                                if code == FunctionCode::ELSE {
+                                    top.in_else_or_catch = true;
+                                }
+                            }
+                        } else {
+                            let msg = format!("対応するIFのない{}です", code.canonical_name());
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDIF => {
+                        if let Some(top) = stack.last()
+                            && top.code == FunctionCode::IF
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(&prev_branch) = frame.branches.last()
+                                && let Some(prev_node) =
+                                    fl.lines[prev_branch].as_instruction_mut()
+                            {
+                                prev_node.jump_to_line = Some(idx);
+                            }
+                            for b in frame.branches {
+                                if let Some(b_node) = fl.lines[b].as_instruction_mut() {
+                                    b_node.jump_to_end = Some(idx);
+                                }
+                            }
+                        } else {
+                            let msg = "対応するIFのないENDIFです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::CASE | FunctionCode::CASEELSE => {
+                        if let Some(top) = stack.last_mut()
+                            && top.code == FunctionCode::SELECTCASE
+                        {
+                            if top.in_else_or_catch {
+                                let msg = format!(
+                                    "CASEELSEの後に{}が置かれています",
+                                    code.canonical_name()
+                                );
+                                diag.warn(&msg, Some(pos), WarningLevel::Error);
+                                if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                    n.mark_error(msg);
+                                }
+                            } else {
+                                if let Some(&prev_branch) = top.branches.last()
+                                    && let Some(prev_node) =
+                                        fl.lines[prev_branch].as_instruction_mut()
+                                {
+                                    prev_node.jump_to_line = Some(idx);
+                                }
+                                top.branches.push(idx);
+                                top.has_case = true;
+                                if let Some(sel_node) = fl.lines[top.open_idx].as_instruction_mut()
+                                {
+                                    sel_node.case_jumps.push(idx);
+                                }
+                                if code == FunctionCode::CASEELSE {
+                                    top.in_else_or_catch = true;
+                                }
+                            }
+                        } else {
+                            let msg =
+                                format!("対応するSELECTCASEのない{}です", code.canonical_name());
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDSELECT => {
+                        if let Some(top) = stack.last()
+                            && top.code == FunctionCode::SELECTCASE
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(&prev_branch) = frame.branches.last()
+                                && let Some(prev_node) =
+                                    fl.lines[prev_branch].as_instruction_mut()
+                            {
+                                prev_node.jump_to_line = Some(idx);
+                            }
+                            if let Some(sel_node) = fl.lines[frame.open_idx].as_instruction_mut() {
+                                sel_node.case_jumps.push(idx);
+                            }
+                            for b in frame.branches {
+                                if let Some(b_node) = fl.lines[b].as_instruction_mut() {
+                                    b_node.jump_to_end = Some(idx);
+                                }
+                            }
+                        } else {
+                            let msg = "対応するSELECTCASEのないENDSELECTです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::REND
+                    | FunctionCode::NEXT
+                    | FunctionCode::WEND
+                    | FunctionCode::LOOP => {
+                        let expected = match code {
+                            FunctionCode::REND => FunctionCode::REPEAT,
+                            FunctionCode::NEXT => FunctionCode::FOR,
+                            FunctionCode::WEND => FunctionCode::WHILE,
+                            FunctionCode::LOOP => FunctionCode::DO,
+                            _ => unreachable!(),
+                        };
+                        if let Some(top) = stack.last()
+                            && top.code == expected
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
+                            {
+                                open_node.jump_to_line = Some(idx);
+                                open_node.jump_to_end = Some(idx);
+                            }
+                            for &b in &frame.branches {
+                                if b != frame.open_idx
+                                    && let Some(bn) = fl.lines[b].as_instruction_mut()
+                                {
+                                    if matches!(
+                                        bn.code,
+                                        FunctionCode::BREAK | FunctionCode::CONTINUE
+                                    ) {
+                                        bn.jump_to_line = Some(idx);
+                                    }
+                                    bn.jump_to_end = Some(idx);
+                                }
+                            }
+                            if let Some(close_node) = fl.lines[idx].as_instruction_mut() {
+                                close_node.jump_to_line = Some(frame.open_idx);
+                            }
+                        } else {
+                            let msg = format!(
+                                "対応する{}のない{}です",
+                                expected.canonical_name(),
+                                code.canonical_name()
+                            );
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::BREAK | FunctionCode::CONTINUE => {
+                        if let Some(loop_frame) = stack.iter_mut().rev().find(|f| f.is_loop()) {
+                            loop_frame.branches.push(idx);
+                        } else {
+                            let msg = format!(
+                                "ループ外で{}が使用されています",
+                                code.canonical_name()
+                            );
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::CATCH => {
+                        if let Some(top) = stack.last_mut()
+                            && top.code.is_try_c()
+                        {
+                            if top.in_else_or_catch {
+                                let msg = "CATCHが重複しています";
+                                diag.warn(msg, Some(pos), WarningLevel::Error);
+                                if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                    n.mark_error(msg);
+                                }
+                            } else {
+                                top.in_else_or_catch = true;
+                                top.branches.push(idx);
+                                if let Some(open_node) =
+                                    fl.lines[top.open_idx].as_instruction_mut()
+                                {
+                                    open_node.jump_to_line = Some(idx);
+                                }
+                            }
+                        } else {
+                            let msg = "対応するTRYC*のないCATCHです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDCATCH => {
+                        if let Some(top) = stack.last()
+                            && top.code.is_try_c()
+                        {
+                            let frame = stack.pop().unwrap();
+                            for b in frame.branches {
+                                if let Some(bn) = fl.lines[b].as_instruction_mut() {
+                                    bn.jump_to_end = Some(idx);
+                                    if bn.jump_to_line.is_none() {
+                                        bn.jump_to_line = Some(idx);
+                                    }
+                                }
+                            }
+                        } else {
+                            let msg = "対応するTRYC*のないENDCATCHです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDNOSKIP => {
+                        if let Some(top) = stack.last()
+                            && top.code == FunctionCode::NOSKIP
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
+                            {
+                                open_node.jump_to_line = Some(idx);
+                                open_node.jump_to_end = Some(idx);
+                            }
+                        } else {
+                            let msg = "対応するNOSKIPのないENDNOSKIPです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDLIST => {
+                        if let Some(top) = stack.last()
+                            && top.code == FunctionCode::DATALIST
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
+                            {
+                                open_node.jump_to_line = Some(idx);
+                                open_node.jump_to_end = Some(idx);
+                            }
+                        } else {
+                            let msg = "対応するDATALISTのないENDLISTです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDDATA => {
+                        if let Some(top) = stack.last()
+                            && top.code.is_data_container()
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
+                            {
+                                open_node.jump_to_line = Some(idx);
+                                open_node.jump_to_end = Some(idx);
+                            }
+                        } else {
+                            let msg = "対応するPRINTDATA/STRDATAのないENDDATAです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::ENDFUNC => {
+                        if let Some(top) = stack.last()
+                            && top.code.is_try_list()
+                        {
+                            let frame = stack.pop().unwrap();
+                            if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
+                            {
+                                open_node.jump_to_line = Some(idx);
+                                open_node.jump_to_end = Some(idx);
+                            }
+                        } else {
+                            let msg = "対応するTRY*LISTのないENDFUNCです";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::DATA | FunctionCode::DATAFORM => {
+                        let in_data = stack.last().is_some_and(|f| {
+                            f.code.is_data_container() || f.code == FunctionCode::DATALIST
+                        });
+                        if !in_data {
+                            let msg = format!(
+                                "PRINTDATA/STRDATA/DATALISTの外で{}が使用されています",
+                                code.canonical_name()
+                            );
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    FunctionCode::FUNC => {
+                        let in_list = stack.last().is_some_and(|f| f.code.is_try_list());
+                        if !in_list {
+                            let msg = "TRY*LISTの外でFUNCが使用されています";
+                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            if let Some(n) = fl.lines[idx].as_instruction_mut() {
+                                n.mark_error(msg);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(sif_idx) = pending_sif {
+        let pos = fl.lines[sif_idx].position.clone();
+        let msg = "SIF文の直後に関数が終了しています";
+        diag.warn(msg, Some(pos), WarningLevel::Error);
+        if let Some(n) = fl.lines[sif_idx].as_instruction_mut() {
+            n.mark_error(msg);
+        }
+    }
+
+    for unclosed in stack {
+        let pos = fl.lines[unclosed.open_idx].position.clone();
+        let closer = match_close_name(unclosed.code);
+        let msg = format!(
+            "{}に対応する{}がありません",
+            unclosed.code.canonical_name(),
+            closer
+        );
+        diag.warn(&msg, Some(pos), WarningLevel::Error);
+        if let Some(n) = fl.lines[unclosed.open_idx].as_instruction_mut() {
+            n.mark_error(msg);
+        }
+    }
+}
+
+fn set_jump_to_label(
+    program: &mut Program,
+    label_id: LabelId,
+    config: &Config,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+) {
+    let line_len = program.labels[label_id.0].lines.len();
+    let method_ret_type = program.labels[label_id.0].method_return_type;
+    let goto_map = program.labels[label_id.0].goto_labels.clone();
+
+    for line_idx in 0..line_len {
+        let (pos, code, arg_opt) = {
+            let line = &program.labels[label_id.0].lines[line_idx];
+            let Some(node) = line.as_instruction() else {
+                continue;
+            };
+            if node.is_error {
+                continue;
+            }
+            (line.position.clone(), node.code, node.arg.clone())
+        };
+
+        let Some(arg) = arg_opt else {
+            continue;
+        };
+
+        match code {
+            FunctionCode::GOTO | FunctionCode::TRYGOTO | FunctionCode::TRYCGOTO => {
+                if let InstructionArg::Goto {
+                    label: Expr::Str(target_name),
+                    is_form: false,
+                } = arg
+                {
+                    let target_key = idents.norm_func(&target_name);
+                    if let Some(&target_idx) = goto_map.get(&target_key) {
+                        if let Some(node) =
+                            program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.jump_to_line = Some(target_idx);
+                        }
+                    } else if code == FunctionCode::GOTO {
+                        let msg = format!("ジャンプ先ラベル\"${target_name}\"が見つかりません");
+                        diag.warn(&msg, Some(pos), WarningLevel::Error);
+                        if let Some(node) =
+                            program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.mark_error(msg);
+                        }
+                    }
+                }
+            }
+            FunctionCode::RETURNF => {
+                let Some(expected_ty) = method_ret_type else {
+                    let msg = "#FUNCTION指定のない関数でRETURNFが使用されています";
+                    diag.warn(msg, Some(pos), WarningLevel::Error);
+                    if let Some(node) =
+                        program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                    {
+                        node.mark_error(msg);
+                    }
+                    continue;
+                };
+                if let InstructionArg::ReturnF(Some(expr)) = &arg
+                    && expr.value_type() != expected_ty
+                {
+                    let msg = format!(
+                        "RETURNFの戻り値の型が関数の型({expected_ty:?})と一致しません"
+                    );
+                    diag.warn(&msg, Some(pos), WarningLevel::Error);
+                    if let Some(node) =
+                        program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                    {
+                        node.mark_error(msg);
+                    }
+                }
+            }
+            FunctionCode::CALLEVENT => {
+                if let InstructionArg::CallEvent { sub_name } = &arg {
+                    let key = idents.norm_func(sub_name);
+                    if program.event_labels.contains_key(&key) {
+                        if let Some(node) =
+                            program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.jump_to_event = Some(key);
+                        }
+                    } else if !idents.is_event_label_name(sub_name) {
+                        let msg =
+                            format!("CALLEVENTの対象\"{sub_name}\"はイベント関数ではありません");
+                        diag.warn(&msg, Some(pos), WarningLevel::Error);
+                        if let Some(node) =
+                            program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.mark_error(msg);
+                        }
+                    }
+                }
+            }
+            FunctionCode::CALL
+            | FunctionCode::JUMP
+            | FunctionCode::TRYCALL
+            | FunctionCode::TRYJUMP
+            | FunctionCode::TRYCCALL
+            | FunctionCode::TRYCJUMP
+            | FunctionCode::CALLF => {
+                if let InstructionArg::Call {
+                    name: Expr::Str(target_name),
+                    args,
+                    is_form: false,
+                    ..
+                } = &arg
+                {
+                    let key = idents.norm_func(target_name);
+                    if let Some(target_id) = program.non_event_labels.get(&key).copied() {
+                        let target_fn = &program.labels[target_id.0];
+                        let is_target_method = target_fn.method_return_type.is_some();
+                        if code == FunctionCode::CALLF && !is_target_method {
+                            let msg = format!(
+                                "CALLFの対象@{target_name}が#FUNCTION/#FUNCTIONS関数ではありません"
+                            );
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(node) =
+                                program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                            {
+                                node.mark_error(msg);
+                            }
+                            continue;
+                        }
+                        if code != FunctionCode::CALLF && is_target_method {
+                            let msg = format!(
+                                "関数@{target_name}は#FUNCTION指定されているためCALLでは呼び出せません"
+                            );
+                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            if let Some(node) =
+                                program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                            {
+                                node.mark_error(msg);
+                            }
+                            continue;
+                        }
+                        if !target_fn.is_error {
+                            match convert_call_args(&target_fn.params, args, target_name, config) {
+                                Ok(converted) => {
+                                    if let Some(node) = program.labels[label_id.0].lines[line_idx]
+                                        .as_instruction_mut()
+                                    {
+                                        node.jump_to_label = Some(target_id);
+                                        if let Some(InstructionArg::Call {
+                                            converted: slot, ..
+                                        }) = node.arg.as_mut()
+                                        {
+                                            *slot = Some(converted);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    diag.warn(&msg, Some(pos), WarningLevel::Error);
+                                    if let Some(node) = program.labels[label_id.0].lines[line_idx]
+                                        .as_instruction_mut()
+                                    {
+                                        node.mark_error(msg);
+                                    }
+                                }
+                            }
+                        } else if let Some(node) =
+                            program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.jump_to_label = Some(target_id);
+                        }
+                    } else if code != FunctionCode::CALLF
+                        && config.compati_call_event
+                        && program.event_labels.contains_key(&key)
+                    {
+                        if let Some(node) =
+                            program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.jump_to_event = Some(key);
+                        }
+                    } else if !code.is_try() {
+                        warn_with_flag(
+                            diag,
+                            config.function_not_found_warning,
+                            format!("呼び出し先関数@{target_name}が見つかりません"),
+                            pos,
+                        );
+                    }
+                }
+            }
+            FunctionCode::FUNC => {
+                if let InstructionArg::Call {
+                    name: Expr::StrForm(sf),
+                    args,
+                    ..
+                } = &arg
+                    && sf.parts.is_empty()
+                {
+                    let target_name = sf.literals.join("");
+                    let key = idents.norm_func(&target_name);
+                    if let Some(target_id) = program.non_event_labels.get(&key).copied() {
+                        let target_fn = &program.labels[target_id.0];
+                        if target_fn.method_return_type.is_none()
+                            && !target_fn.is_error
+                            && let Ok(converted) =
+                                convert_call_args(&target_fn.params, args, &target_name, config)
+                            && let Some(node) =
+                                program.labels[label_id.0].lines[line_idx].as_instruction_mut()
+                        {
+                            node.jump_to_label = Some(target_id);
+                            if let Some(InstructionArg::Call {
+                                converted: slot, ..
+                            }) = node.arg.as_mut()
+                            {
+                                *slot = Some(converted);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn warn_with_flag(
+    diag: &mut DiagnosticSink,
+    flag: DisplayWarningFlag,
+    msg: String,
+    pos: ScriptPosition,
+) {
+    match flag {
+        DisplayWarningFlag::Ignore => {}
+        DisplayWarningFlag::Later | DisplayWarningFlag::Once | DisplayWarningFlag::Display => {
+            diag.warn(msg, Some(pos), WarningLevel::Warn);
+        }
+    }
+}
+
+fn compute_call_depth_and_warn(
+    program: &mut Program,
+    config: &Config,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    use_call_form: bool,
+) {
+    let mut queue: VecDeque<LabelId> = VecDeque::new();
+    for label in &mut program.labels {
+        if !label.is_error && !label.is_overloaded && (label.is_system || label.is_event) {
+            label.depth = Some(0);
+            label.is_called = true;
+            queue.push_back(label.id);
+        }
+    }
+
+    while let Some(caller_id) = queue.pop_front() {
+        let caller_depth = program.labels[caller_id.0].depth.unwrap_or(0);
+        let mut outgoing: Vec<LabelId> = Vec::new();
+        let mut user_call_names: Vec<String> = Vec::new();
+
+        for line in &program.labels[caller_id.0].lines {
+            let Some(node) = line.as_instruction() else {
+                continue;
+            };
+            if let Some(target_id) = node.jump_to_label {
+                outgoing.push(target_id);
+            }
+            if let Some(event_key) = &node.jump_to_event
+                && let Some(bucket) = program.event_labels.get(event_key)
+            {
+                outgoing.extend(bucket.ordered_labels());
+            }
+            if let Some(arg) = &node.arg {
+                collect_arg_user_calls(arg, &mut user_call_names);
+            }
+        }
+
+        for name_key in user_call_names {
+            let norm = idents.norm_func(&name_key);
+            if let Some(target_id) = program.non_event_labels.get(&norm).copied() {
+                outgoing.push(target_id);
+            }
+        }
+
+        for target_id in outgoing {
+            let target = &mut program.labels[target_id.0];
+            target.is_called = true;
+            if target.depth.is_none() {
+                target.depth = Some(caller_depth + 1);
+                queue.push_back(target_id);
+            }
+        }
+    }
+
+    if !use_call_form
+        && !config.ignore_uncalled_function
+        && config.function_not_called_warning != DisplayWarningFlag::Ignore
+    {
+        for label in &program.labels {
+            if !label.is_error
+                && !label.is_overloaded
+                && !label.is_system
+                && !label.is_event
+                && !label.is_called
+            {
+                warn_with_flag(
+                    diag,
+                    config.function_not_called_warning,
+                    format!("関数@{}は一度も呼び出されていません", label.name),
+                    label.position.clone(),
+                );
+            }
+        }
+    }
+}
+
+fn collect_var_user_calls(v: &VariableRef, out: &mut Vec<String>) {
+    for a in &v.args {
+        collect_expr_user_calls(a, out);
+    }
+}
+
+fn collect_form_user_calls(sf: &StrFormExpr, out: &mut Vec<String>) {
+    for part in &sf.parts {
+        match part {
+            StrFormPart::IntExpr { expr, width, .. }
+            | StrFormPart::StrExpr { expr, width, .. } => {
+                collect_expr_user_calls(expr, out);
+                if let Some(w) = width {
+                    collect_expr_user_calls(w, out);
+                }
+            }
+            StrFormPart::Ternary { cond, left, right } => {
+                collect_expr_user_calls(cond, out);
+                collect_form_user_calls(left, out);
+                collect_form_user_calls(right, out);
+            }
+            StrFormPart::TripleSymbol(_) => {}
+        }
+    }
+}
+
+fn collect_expr_user_calls(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::UserCall { name, args, .. } => {
+            out.push(name.clone());
+            for a in args.iter().flatten() {
+                collect_expr_user_calls(a, out);
+            }
+        }
+        Expr::BuiltinCall { args, .. } => {
+            for a in args.iter().flatten() {
+                collect_expr_user_calls(a, out);
+            }
+        }
+        Expr::Var(v) => collect_var_user_calls(v, out),
+        Expr::StrForm(sf) => collect_form_user_calls(sf, out),
+        Expr::Unary { operand, .. } | Expr::UnaryAfter { operand, .. } => {
+            collect_expr_user_calls(operand, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_user_calls(lhs, out);
+            collect_expr_user_calls(rhs, out);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_user_calls(cond, out);
+            collect_expr_user_calls(then_expr, out);
+            collect_expr_user_calls(else_expr, out);
+        }
+        Expr::VarStrArg { str_expr, .. } => collect_expr_user_calls(str_expr, out),
+        Expr::Int(_) | Expr::Str(_) | Expr::Null => {}
+    }
+}
+
+fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
+    match arg {
+        InstructionArg::Void
+        | InstructionArg::RawStr(_)
+        | InstructionArg::CallEvent { .. }
+        | InstructionArg::ColorByName(_)
+        | InstructionArg::Alignment(_) => {}
+        InstructionArg::Int(e)
+        | InstructionArg::Str(e)
+        | InstructionArg::MethodExpr(e)
+        | InstructionArg::SelectCase(e) => collect_expr_user_calls(e, out),
+        InstructionArg::OptInt(Some(e))
+        | InstructionArg::OptStr(Some(e))
+        | InstructionArg::ReturnF(Some(e)) => collect_expr_user_calls(e, out),
+        InstructionArg::OptInt(None)
+        | InstructionArg::OptStr(None)
+        | InstructionArg::ReturnF(None) => {}
+        InstructionArg::IntVec(v) | InstructionArg::Return(v) => {
+            for e in v {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::StrForm(sf) => collect_form_user_calls(sf, out),
+        InstructionArg::ReturnForm(v) => {
+            for sf in v {
+                collect_form_user_calls(sf, out);
+            }
+        }
+        InstructionArg::Set {
+            lhs, rhs, raw_str, ..
+        } => {
+            collect_var_user_calls(lhs, out);
+            for e in rhs {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(sf) = raw_str {
+                collect_form_user_calls(sf, out);
+            }
+        }
+        InstructionArg::Call { name, args, .. } => {
+            collect_expr_user_calls(name, out);
+            for a in args.iter().flatten() {
+                collect_expr_user_calls(a, out);
+            }
+        }
+        InstructionArg::Goto { label, .. } => collect_expr_user_calls(label, out),
+        InstructionArg::PrintV(items) => {
+            for it in items {
+                if let crate::argument::PrintVItem::Expr(e) = it {
+                    collect_expr_user_calls(e, out);
+                }
+            }
+        }
+        InstructionArg::PrintButton { text, val } => {
+            collect_expr_user_calls(text, out);
+            collect_expr_user_calls(val, out);
+        }
+        InstructionArg::Times { var, .. } | InstructionArg::StrData(var) => {
+            collect_var_user_calls(var, out);
+        }
+        InstructionArg::PrintData(Some(var)) => collect_var_user_calls(var, out),
+        InstructionArg::PrintData(None) => {}
+        InstructionArg::Bar { val, max, width } => {
+            collect_expr_user_calls(val, out);
+            collect_expr_user_calls(max, out);
+            collect_expr_user_calls(width, out);
+        }
+        InstructionArg::Swap { lhs, rhs } => {
+            collect_var_user_calls(lhs, out);
+            collect_var_user_calls(rhs, out);
+        }
+        InstructionArg::BitOp { var, bits } => {
+            collect_var_user_calls(var, out);
+            for b in bits {
+                collect_expr_user_calls(b, out);
+            }
+        }
+        InstructionArg::VarSet {
+            var,
+            val,
+            start,
+            end,
+        } => {
+            collect_var_user_calls(var, out);
+            if let Some(e) = val {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = start {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = end {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::CVarSet {
+            var,
+            index,
+            val,
+            start,
+            end,
+        } => {
+            collect_var_user_calls(var, out);
+            if let Some(e) = index {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = val {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = start {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = end {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::ArrayShift {
+            var,
+            shift,
+            fill,
+            start,
+            count,
+        } => {
+            collect_var_user_calls(var, out);
+            collect_expr_user_calls(shift, out);
+            collect_expr_user_calls(fill, out);
+            if let Some(e) = start {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = count {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::ArrayRemove { var, start, count } => {
+            collect_var_user_calls(var, out);
+            collect_expr_user_calls(start, out);
+            collect_expr_user_calls(count, out);
+        }
+        InstructionArg::ArraySort {
+            var, start, count, ..
+        } => {
+            collect_var_user_calls(var, out);
+            if let Some(e) = start {
+                collect_expr_user_calls(e, out);
+            }
+            if let Some(e) = count {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::ArrayCopy { src, dst } => {
+            collect_expr_user_calls(src, out);
+            collect_expr_user_calls(dst, out);
+        }
+        InstructionArg::Split {
+            src,
+            sep,
+            dst,
+            count_var,
+        } => {
+            collect_expr_user_calls(src, out);
+            collect_expr_user_calls(sep, out);
+            collect_var_user_calls(dst, out);
+            if let Some(cv) = count_var {
+                collect_var_user_calls(cv, out);
+            }
+        }
+        InstructionArg::HtmlTagSplit {
+            src,
+            dst,
+            count_var,
+        } => {
+            collect_expr_user_calls(src, out);
+            collect_var_user_calls(dst, out);
+            if let Some(cv) = count_var {
+                collect_var_user_calls(cv, out);
+            }
+        }
+        InstructionArg::HtmlPrint { html, no_newline } => {
+            collect_expr_user_calls(html, out);
+            if let Some(nn) = no_newline {
+                collect_expr_user_calls(nn, out);
+            }
+        }
+        InstructionArg::SortChara { sort_key, .. } => {
+            if let Some((var, _)) = sort_key {
+                collect_var_user_calls(var, out);
+            }
+        }
+        InstructionArg::For {
+            var,
+            start,
+            end,
+            step,
+        } => {
+            collect_var_user_calls(var, out);
+            collect_expr_user_calls(start, out);
+            collect_expr_user_calls(end, out);
+            if let Some(e) = step {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::Case(cases) => {
+            for c in cases {
+                match c {
+                    CaseExpr::Normal(e) => collect_expr_user_calls(e, out),
+                    CaseExpr::To { left, right } => {
+                        collect_expr_user_calls(left, out);
+                        collect_expr_user_calls(right, out);
+                    }
+                    CaseExpr::Is { rhs, .. } => collect_expr_user_calls(rhs, out),
+                }
+            }
+        }
+        InstructionArg::Input {
+            default_val: Some(e),
+            ..
+        } => collect_expr_user_calls(e, out),
+        InstructionArg::Input {
+            default_val: None, ..
+        } => {}
+        InstructionArg::TInput {
+            timeout,
+            default_val,
+            disp_time,
+            timeout_msg,
+            ..
+        } => {
+            collect_expr_user_calls(timeout, out);
+            collect_expr_user_calls(default_val, out);
+            collect_expr_user_calls(disp_time, out);
+            if let Some(m) = timeout_msg {
+                collect_expr_user_calls(m, out);
+            }
+        }
+        InstructionArg::TWait { time, force } => {
+            collect_expr_user_calls(time, out);
+            collect_expr_user_calls(force, out);
+        }
+        InstructionArg::Color { args } => {
+            for e in args {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::TooltipColor { fg, bg } => {
+            collect_expr_user_calls(fg, out);
+            collect_expr_user_calls(bg, out);
+        }
+        InstructionArg::SaveData { slot, desc } => {
+            collect_expr_user_calls(slot, out);
+            collect_expr_user_calls(desc, out);
+        }
+        InstructionArg::SaveChara {
+            filename,
+            desc,
+            charas,
+        } => {
+            collect_expr_user_calls(filename, out);
+            collect_expr_user_calls(desc, out);
+            for e in charas {
+                collect_expr_user_calls(e, out);
+            }
+        }
+        InstructionArg::SaveVar {
+            filename,
+            desc,
+            vars,
+        } => {
+            collect_expr_user_calls(filename, out);
+            collect_expr_user_calls(desc, out);
+            for v in vars {
+                collect_var_user_calls(v, out);
+            }
+        }
+        InstructionArg::Ref { dst, src } => {
+            collect_var_user_calls(dst, out);
+            match src {
+                crate::argument::RefSource::Var(v) => collect_var_user_calls(v, out),
+                crate::argument::RefSource::Name(e) => collect_expr_user_calls(e, out),
+            }
+        }
+        InstructionArg::Power { dst, base, exp } => {
+            collect_var_user_calls(dst, out);
+            collect_expr_user_calls(base, out);
+            collect_expr_user_calls(exp, out);
+        }
+    }
+}

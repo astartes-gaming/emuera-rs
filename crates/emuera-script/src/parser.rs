@@ -430,11 +430,19 @@ fn resolve_method_call(
     args: Vec<Option<Expr>>,
     ctx: &ParseContext<'_>,
 ) -> Result<Expr, EmueraError> {
-    if let Some(ret_ty) = ctx.idents.get_user_method_type(id_str) {
+    if let Some(sig) = ctx.idents.get_user_method_sig(id_str).cloned() {
+        let checked_args = if sig.unchecked_args {
+            args
+        } else {
+            crate::argument::convert_user_method_args(&sig, &args, id_str, ctx.config)?
+                .into_iter()
+                .map(Some)
+                .collect()
+        };
         return Ok(Expr::UserCall {
             name: ctx.idents.norm_func(id_str),
-            args,
-            return_type: ret_ty,
+            args: checked_args,
+            return_type: sig.ret_type,
         });
     }
     if let Some(id) = ctx.idents.get_builtin_method(id_str) {
@@ -482,7 +490,7 @@ fn build_variable_ref(
     mut raw_args: Vec<Expr>,
     ctx: &ParseContext<'_>,
 ) -> Result<VariableRef, EmueraError> {
-    let (target, name, value_type, is_const, is_calc, is_chara, dimensions) = match resolved {
+    let (target, name, value_type, is_const, is_calc, is_chara, is_ref, dimensions) = match resolved {
         ResolvedVariable::Builtin(code) => (
             VarTarget::Builtin(code),
             code.canonical_name().to_string(),
@@ -494,6 +502,7 @@ fn build_variable_ref(
             code.flags().contains(emuera_data::VarFlags::UNCHANGEABLE),
             code.is_calc(),
             code.is_chara(),
+            false,
             if code.is_array_3d() {
                 3
             } else if code.is_array_2d() {
@@ -520,6 +529,7 @@ fn build_variable_ref(
                 false,
                 false,
                 false,
+                false,
                 1,
             )
         }
@@ -532,6 +542,7 @@ fn build_variable_ref(
                 ValueType::Int
             },
             def.is_const,
+            false,
             false,
             false,
             def.lengths.len() as u8,
@@ -550,6 +561,7 @@ fn build_variable_ref(
             def.is_const,
             false,
             true,
+            false,
             def.lengths.len() as u8,
         ),
         ResolvedVariable::UserPrivate(def) => (
@@ -563,6 +575,7 @@ fn build_variable_ref(
             def.is_const,
             false,
             def.chara_data,
+            def.is_ref,
             def.lengths.len() as u8,
         ),
     };
@@ -577,6 +590,7 @@ fn build_variable_ref(
             is_const: false,
             is_calc: false,
             is_chara: false,
+            is_ref: false,
             dimensions: 1,
         })
     };
@@ -728,6 +742,7 @@ fn build_variable_ref(
         is_const,
         is_calc,
         is_chara,
+        is_ref,
         dimensions,
     })
 }

@@ -31,6 +31,7 @@ pub struct VariableRef {
     pub is_const: bool,
     pub is_calc: bool,
     pub is_chara: bool,
+    pub is_ref: bool,
     /// Array dimensions excluding any character index (`0`, `1`, `2`, `3`).
     pub dimensions: u8,
 }

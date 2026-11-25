@@ -119,6 +119,7 @@ dependencies = [
  "emuera-data",
  "regex",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

@@ -1,0 +1,1838 @@
+use crate::argument::{
+    InstructionArg, PrintVItem, RefSource, SortOrder, TextAlignment, match_ref_type,
+};
+use crate::ast::{Expr, StrFormExpr, StrFormPart, VarTarget, VariableRef};
+use crate::eval::restructure;
+use crate::instruction::{ArgKind, FunctionCode};
+use crate::parser::{
+    ArgsEndWith, ParseContext, TermEndWith, parse_arguments, parse_case_expressions,
+    parse_expression, parse_integer_expression, parse_str_form_word,
+};
+use crate::value::{EvalContext, ValueType};
+use emuera_core::{
+    EmueraError, FormStrEndWith, LexAnalyzeFlag, LexEndWith, LexOptions, LexicalAnalyzer,
+    OperatorCode, StringStream, WarningLevel, Word, WordCollection,
+};
+
+fn lex_opts(ctx: &EvalContext<'_>, debug_mode: bool) -> LexOptions {
+    LexOptions {
+        system_allow_full_space: ctx.config.system_allow_full_space,
+        system_ignore_triple_symbol: ctx.config.system_ignore_triple_symbol,
+        debug_mode,
+        use_macro: ctx.idents.use_macro(),
+        has_rename_dic: false,
+    }
+}
+
+fn analyse_eol(
+    input: &str,
+    flags: LexAnalyzeFlag,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<WordCollection, EmueraError> {
+    let mut st = StringStream::new(input);
+    let opts = lex_opts(ctx, debug_mode);
+    LexicalAnalyzer::analyse(
+        &mut st,
+        LexEndWith::EoL,
+        flags,
+        &opts,
+        ctx.idents,
+        Some((ctx.diag, ctx.position.as_ref())),
+    )
+}
+
+fn fold_var_indices(var: &mut VariableRef, ctx: &mut EvalContext<'_>) -> Result<(), EmueraError> {
+    for arg in &mut var.args {
+        let taken = std::mem::replace(arg, Expr::Null);
+        *arg = restructure(taken, ctx)?;
+    }
+    Ok(())
+}
+
+fn expect_var(expr: Expr, what: &str) -> Result<VariableRef, EmueraError> {
+    match expr {
+        Expr::Var(v) => Ok(v),
+        _ => Err(EmueraError::code(format!("{what}は変数でなければなりません"))),
+    }
+}
+
+fn expect_writable_var(
+    expr: Expr,
+    allow_whole_array: bool,
+    expected_type: Option<ValueType>,
+    what: &str,
+    ctx: &mut EvalContext<'_>,
+) -> Result<VariableRef, EmueraError> {
+    let mut var = expect_var(expr, what)?;
+    if var.is_calc {
+        return Err(EmueraError::code(format!(
+            "疑似変数{}は変更できません",
+            var.name
+        )));
+    }
+    if var.is_const {
+        return Err(EmueraError::code(format!(
+            "定数{}は変更できません",
+            var.name
+        )));
+    }
+    if !allow_whole_array && var.is_no_arg && (var.dimensions > 1 || var.is_chara) {
+        return Err(EmueraError::code(format!(
+            "配列変数{}の引数が省略されています",
+            var.name
+        )));
+    }
+    if let Some(ty) = expected_type
+        && var.value_type != ty
+    {
+        return Err(EmueraError::code(format!(
+            "変数{}の型が一致しません",
+            var.name
+        )));
+    }
+    fold_var_indices(&mut var, ctx)?;
+    Ok(var)
+}
+
+fn parse_and_fold_args(
+    wc: &mut WordCollection,
+    end_with: ArgsEndWith,
+    allow_null: bool,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Vec<Option<Expr>>, EmueraError> {
+    let args = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        // `is_define` in `parse_arguments` must always be `false` here; `allow_null`
+        // governs whether omitted `, ,` slots are permitted.
+        parse_arguments(wc, end_with, false, &mut pctx)?
+    };
+    let mut out = Vec::with_capacity(args.len());
+    for (idx, opt) in args.into_iter().enumerate() {
+        match opt {
+            Some(Expr::Var(mut v)) => {
+                fold_var_indices(&mut v, ctx)?;
+                out.push(Some(Expr::Var(v)));
+            }
+            Some(e) => out.push(Some(restructure(e, ctx)?)),
+            None => {
+                if !allow_null {
+                    return Err(EmueraError::code(format!(
+                        "第{}引数は省略できません",
+                        idx + 1
+                    )));
+                }
+                out.push(None);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_single_int(
+    raw_arg: &str,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<Expr, EmueraError> {
+    let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+    if wc.eol() {
+        return Err(EmueraError::code("引数が指定されていません"));
+    }
+    let expr = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        parse_integer_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+    };
+    if !wc.eol() {
+        return Err(EmueraError::code("余分な引数が指定されています"));
+    }
+    restructure(expr, ctx)
+}
+
+fn parse_opt_int(
+    raw_arg: &str,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<Option<Expr>, EmueraError> {
+    let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+    if wc.eol() {
+        return Ok(None);
+    }
+    let expr = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        parse_integer_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+    };
+    if !wc.eol() {
+        return Err(EmueraError::code("余分な引数が指定されています"));
+    }
+    Ok(Some(restructure(expr, ctx)?))
+}
+
+fn parse_single_str(
+    raw_arg: &str,
+    nullable: bool,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<Option<Expr>, EmueraError> {
+    let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+    if wc.eol() {
+        if nullable {
+            return Ok(None);
+        }
+        return Err(EmueraError::code("文字列引数が指定されていません"));
+    }
+    let expr = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+            .ok_or_else(|| EmueraError::code("文字列引数が指定されていません"))?
+    };
+    if !wc.eol() {
+        return Err(EmueraError::code("余分な引数が指定されています"));
+    }
+    if expr.value_type() != ValueType::Str {
+        return Err(EmueraError::code("引数が文字列型ではありません"));
+    }
+    Ok(Some(restructure(expr, ctx)?))
+}
+
+fn parse_form_str_stream(
+    st: &mut StringStream,
+    end_with: FormStrEndWith,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<StrFormExpr, EmueraError> {
+    let opts = lex_opts(ctx, debug_mode);
+    let word = LexicalAnalyzer::analyse_formatted_string(
+        st,
+        end_with,
+        false,
+        &opts,
+        ctx.idents,
+        Some((ctx.diag, ctx.position.as_ref())),
+    )?;
+    let sf = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        parse_str_form_word(&word, &mut pctx)?
+    };
+    fold_str_form(sf, ctx)
+}
+
+fn fold_str_form(mut sf: StrFormExpr, ctx: &mut EvalContext<'_>) -> Result<StrFormExpr, EmueraError> {
+    for part in &mut sf.parts {
+        match part {
+            StrFormPart::IntExpr { expr, width, .. } => {
+                let taken = std::mem::replace(&mut **expr, Expr::Null);
+                **expr = restructure(taken, ctx)?;
+                if let Some(w) = width {
+                    let wt = std::mem::replace(&mut **w, Expr::Null);
+                    **w = restructure(wt, ctx)?;
+                }
+            }
+            StrFormPart::StrExpr { expr, width, .. } => {
+                let taken = std::mem::replace(&mut **expr, Expr::Null);
+                **expr = restructure(taken, ctx)?;
+                if let Some(w) = width {
+                    let wt = std::mem::replace(&mut **w, Expr::Null);
+                    **w = restructure(wt, ctx)?;
+                }
+            }
+            StrFormPart::Ternary { cond, left, right } => {
+                let taken = std::mem::replace(&mut **cond, Expr::Null);
+                **cond = restructure(taken, ctx)?;
+                let empty = StrFormExpr {
+                    literals: Vec::new(),
+                    parts: Vec::new(),
+                };
+                let l = std::mem::replace(left, empty.clone());
+                *left = fold_str_form(l, ctx)?;
+                let r = std::mem::replace(right, empty);
+                *right = fold_str_form(r, ctx)?;
+            }
+            StrFormPart::TripleSymbol(_) => {}
+        }
+    }
+    Ok(sf)
+}
+
+fn require_arg_at(args: &[Option<Expr>], idx: usize, name: &str) -> Result<Expr, EmueraError> {
+    args.get(idx)
+        .and_then(|a| a.as_ref())
+        .cloned()
+        .ok_or_else(|| {
+            EmueraError::code(format!("{name}の第{}引数が指定されていません", idx + 1))
+        })
+}
+
+fn require_int_at(args: &[Option<Expr>], idx: usize, name: &str) -> Result<Expr, EmueraError> {
+    let expr = require_arg_at(args, idx, name)?;
+    if expr.value_type() != ValueType::Int {
+        return Err(EmueraError::code(format!(
+            "{name}の第{}引数が整数型ではありません",
+            idx + 1
+        )));
+    }
+    Ok(expr)
+}
+
+fn require_str_at(args: &[Option<Expr>], idx: usize, name: &str) -> Result<Expr, EmueraError> {
+    let expr = require_arg_at(args, idx, name)?;
+    if expr.value_type() != ValueType::Str {
+        return Err(EmueraError::code(format!(
+            "{name}の第{}引数が文字列型ではありません",
+            idx + 1
+        )));
+    }
+    Ok(expr)
+}
+
+fn opt_int_at(
+    args: &[Option<Expr>],
+    idx: usize,
+    name: &str,
+) -> Result<Option<Expr>, EmueraError> {
+    match args.get(idx).and_then(|a| a.as_ref()) {
+        Some(e) => {
+            if e.value_type() != ValueType::Int {
+                return Err(EmueraError::code(format!(
+                    "{name}の第{}引数が整数型ではありません",
+                    idx + 1
+                )));
+            }
+            Ok(Some(e.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn opt_str_at(
+    args: &[Option<Expr>],
+    idx: usize,
+    name: &str,
+) -> Result<Option<Expr>, EmueraError> {
+    match args.get(idx).and_then(|a| a.as_ref()) {
+        Some(e) => {
+            if e.value_type() != ValueType::Str {
+                return Err(EmueraError::code(format!(
+                    "{name}の第{}引数が文字列型ではありません",
+                    idx + 1
+                )));
+            }
+            Ok(Some(e.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn check_len_range(args: &[Option<Expr>], min: usize, max: usize, name: &str) -> Result<(), EmueraError> {
+    if args.len() < min {
+        return Err(EmueraError::code(format!("{name}の引数が不足しています")));
+    }
+    if args.len() > max {
+        return Err(EmueraError::code(format!("{name}の引数が多すぎます")));
+    }
+    Ok(())
+}
+
+/// Parses and validates arguments for a single ERB instruction (`ArgumentBuilder.cs`).
+pub fn build_instruction_arg(
+    code: FunctionCode,
+    raw_arg: &str,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<InstructionArg, EmueraError> {
+    let fn_name = code.canonical_name();
+    match code.arg_kind() {
+        ArgKind::Void => {
+            let wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if !wc.eol() {
+                return Err(EmueraError::code(format!(
+                    "{fn_name}に余分な引数が指定されています"
+                )));
+            }
+            Ok(InstructionArg::Void)
+        }
+        ArgKind::IntExpression => Ok(InstructionArg::Int(parse_single_int(
+            raw_arg,
+            ctx,
+            debug_mode,
+        )?)),
+        ArgKind::IntExpressionNullable => Ok(InstructionArg::OptInt(parse_opt_int(
+            raw_arg,
+            ctx,
+            debug_mode,
+        )?)),
+        ArgKind::IntAny => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            if args.is_empty() {
+                return Err(EmueraError::code(format!("{fn_name}に引数が指定されていません")));
+            }
+            let mut ints = Vec::with_capacity(args.len());
+            for (i, a) in args.into_iter().enumerate() {
+                let expr = a.unwrap();
+                if expr.value_type() != ValueType::Int {
+                    return Err(EmueraError::code(format!(
+                        "{fn_name}の第{}引数が整数型ではありません",
+                        i + 1
+                    )));
+                }
+                ints.push(expr);
+            }
+            Ok(InstructionArg::IntVec(ints))
+        }
+        ArgKind::StrExpression => Ok(InstructionArg::Str(
+            parse_single_str(raw_arg, false, ctx, debug_mode)?.unwrap(),
+        )),
+        ArgKind::StrExpressionNullable => Ok(InstructionArg::OptStr(parse_single_str(
+            raw_arg,
+            true,
+            ctx,
+            debug_mode,
+        )?)),
+        ArgKind::StrRaw => {
+            if code == FunctionCode::CUSTOMDRAWLINE && raw_arg.is_empty() {
+                return Err(EmueraError::code("CUSTOMDRAWLINEに文字が指定されていません"));
+            }
+            if code == FunctionCode::BEGIN {
+                let mut st = StringStream::new(raw_arg);
+                let opts = lex_opts(ctx, debug_mode);
+                LexicalAnalyzer::skip_white_space(&mut st, &opts);
+                let kw = LexicalAnalyzer::read_first_identifier(&mut st, &opts)?;
+                if kw.is_empty() {
+                    return Err(EmueraError::code("BEGINにキーワードが指定されていません"));
+                }
+                LexicalAnalyzer::skip_white_space(&mut st, &opts);
+                if !st.eos() && st.current() != ';' {
+                    return Err(EmueraError::code("BEGINの後に余分な文字があります"));
+                }
+                return Ok(InstructionArg::RawStr(kw));
+            }
+            Ok(InstructionArg::RawStr(raw_arg.to_string()))
+        }
+        ArgKind::FormStr => {
+            let mut st = StringStream::new(raw_arg);
+            Ok(InstructionArg::StrForm(parse_form_str_stream(
+                &mut st,
+                FormStrEndWith::EoL,
+                ctx,
+                debug_mode,
+            )?))
+        }
+        ArgKind::FormStrNullable => {
+            if raw_arg.is_empty() {
+                return Ok(InstructionArg::StrForm(StrFormExpr {
+                    literals: vec![String::new()],
+                    parts: Vec::new(),
+                }));
+            }
+            let mut st = StringStream::new(raw_arg);
+            Ok(InstructionArg::StrForm(parse_form_str_stream(
+                &mut st,
+                FormStrEndWith::EoL,
+                ctx,
+                debug_mode,
+            )?))
+        }
+        ArgKind::SelectCase => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Err(EmueraError::code("SELECTCASEに比較対象式がありません"));
+            }
+            let expr = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("SELECTCASEに比較対象式がありません"))?
+            };
+            if !wc.eol() {
+                return Err(EmueraError::code("SELECTCASEに余分な引数があります"));
+            }
+            Ok(InstructionArg::SelectCase(restructure(expr, ctx)?))
+        }
+        ArgKind::Case => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Err(EmueraError::code("CASEに条件がありません"));
+            }
+            let cases = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_case_expressions(&mut wc, &mut pctx)?
+            };
+            Ok(InstructionArg::Case(cases))
+        }
+        ArgKind::SpForNext => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 3, 4, fn_name)?;
+            let raw_var = {
+                // Re-parse without folding Var itself out; parse_arguments folded ints inside Var indices already if we avoided folding Expr::Var.
+                // Note: parse_and_fold_args intentionally preserves `Expr::Var` unless we didn't want folding; look above: `Some(Expr::Var(mut v))` kept `Expr::Var`!
+                require_arg_at(&args, 0, fn_name)?
+            };
+            let var = expect_writable_var(raw_var, false, Some(ValueType::Int), "FORのカウンタ変数", ctx)?;
+            let start = require_int_at(&args, 1, fn_name)?;
+            let end = require_int_at(&args, 2, fn_name)?;
+            let step = opt_int_at(&args, 3, fn_name)?;
+            Ok(InstructionArg::For {
+                var,
+                start,
+                end,
+                step,
+            })
+        }
+        ArgKind::SpPrintV => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::ANALYZE_PRINT_V, ctx, debug_mode)?;
+            if wc.eol() {
+                return Ok(InstructionArg::PrintV(Vec::new()));
+            }
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            let items = args
+                .into_iter()
+                .filter_map(|opt| opt.map(PrintVItem::Expr))
+                .collect();
+            Ok(InstructionArg::PrintV(items))
+        }
+        ArgKind::SpPrintButton => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            let text = require_str_at(&args, 0, fn_name)?;
+            let val = require_arg_at(&args, 1, fn_name)?;
+            Ok(InstructionArg::PrintButton { text, val })
+        }
+        ArgKind::SpColor => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            if args.len() != 1 && args.len() != 3 {
+                return Err(EmueraError::code(format!(
+                    "{fn_name}の引数は1個または3個でなければなりません"
+                )));
+            }
+            let mut out = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                out.push(require_int_at(&args, i, fn_name)?);
+            }
+            Ok(InstructionArg::Color { args: out })
+        }
+        ArgKind::SpColorByName => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let color_name = if st.current() == '"' {
+                let expr = parse_single_str(raw_arg, false, ctx, debug_mode)?.unwrap();
+                match expr {
+                    Expr::Str(s) => s,
+                    _ => {
+                        return Err(EmueraError::code(format!(
+                            "{fn_name}には色名の定数文字列を指定してください"
+                        )));
+                    }
+                }
+            } else {
+                let id = LexicalAnalyzer::read_first_identifier(&mut st, &opts)?;
+                if id.is_empty() {
+                    return Err(EmueraError::code(format!("{fn_name}に色名が指定されていません")));
+                }
+                LexicalAnalyzer::skip_white_space(&mut st, &opts);
+                if !st.eos() && st.current() != ';' {
+                    return Err(EmueraError::code(format!("{fn_name}に余分な引数があります")));
+                }
+                id
+            };
+            Ok(InstructionArg::ColorByName(color_name))
+        }
+        ArgKind::SpTooltipColor => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            Ok(InstructionArg::TooltipColor {
+                fg: require_int_at(&args, 0, fn_name)?,
+                bg: require_int_at(&args, 1, fn_name)?,
+            })
+        }
+        ArgKind::SpTimes => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            let mut wc = LexicalAnalyzer::analyse(
+                &mut st,
+                LexEndWith::Comma,
+                LexAnalyzeFlag::NONE,
+                &opts,
+                ctx.idents,
+                Some((ctx.diag, ctx.position.as_ref())),
+            )?;
+            let lhs_expr = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("TIMESの第1引数がありません"))?
+            };
+            if !wc.eol() {
+                return Err(EmueraError::code("TIMESの第1引数が不正です"));
+            }
+            let var = expect_writable_var(lhs_expr, false, Some(ValueType::Int), "TIMESの対象変数", ctx)?;
+            if st.current() != ',' {
+                return Err(EmueraError::code("TIMESに','がありません"));
+            }
+            st.shift_next();
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let coeff = LexicalAnalyzer::read_double(&mut st)?;
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            if !st.eos() && st.current() != ';' {
+                return Err(EmueraError::code("TIMESの後に余分な文字があります"));
+            }
+            Ok(InstructionArg::Times { var, coeff })
+        }
+        ArgKind::SpBar => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 3, 3, fn_name)?;
+            Ok(InstructionArg::Bar {
+                val: require_int_at(&args, 0, fn_name)?,
+                max: require_int_at(&args, 1, fn_name)?,
+                width: require_int_at(&args, 2, fn_name)?,
+            })
+        }
+        ArgKind::SpSwap => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            let lhs = expect_writable_var(require_arg_at(&args, 0, fn_name)?, false, None, "SWAPの第1引数", ctx)?;
+            let rhs = expect_writable_var(
+                require_arg_at(&args, 1, fn_name)?,
+                false,
+                Some(lhs.value_type),
+                "SWAPの第2引数",
+                ctx,
+            )?;
+            Ok(InstructionArg::Swap { lhs, rhs })
+        }
+        ArgKind::SpBit => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, usize::MAX, fn_name)?;
+            let var = expect_writable_var(require_arg_at(&args, 0, fn_name)?, false, Some(ValueType::Int), fn_name, ctx)?;
+            let mut bits = Vec::with_capacity(args.len() - 1);
+            for i in 1..args.len() {
+                bits.push(require_int_at(&args, i, fn_name)?);
+            }
+            Ok(InstructionArg::BitOp { var, bits })
+        }
+        ArgKind::SpVarSet => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 1, 4, fn_name)?;
+            let var = expect_writable_var(require_arg_at(&args, 0, fn_name)?, true, None, fn_name, ctx)?;
+            let val = match args.get(1).and_then(|a| a.as_ref()) {
+                Some(e) => {
+                    if e.value_type() != var.value_type {
+                        return Err(EmueraError::code("VARSETの第2引数の型が変数と一致しません"));
+                    }
+                    Some(e.clone())
+                }
+                None => None,
+            };
+            let start = opt_int_at(&args, 2, fn_name)?;
+            let end = opt_int_at(&args, 3, fn_name)?;
+            Ok(InstructionArg::VarSet {
+                var,
+                val,
+                start,
+                end,
+            })
+        }
+        ArgKind::SpCVarSet => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 1, 5, fn_name)?;
+            let var = expect_writable_var(require_arg_at(&args, 0, fn_name)?, true, None, fn_name, ctx)?;
+            if !var.is_chara {
+                return Err(EmueraError::code(format!(
+                    "CVARSETの第1引数{}がキャラクタ変数ではありません",
+                    var.name
+                )));
+            }
+            let index = match args.get(1).and_then(|a| a.as_ref()) {
+                Some(e) => {
+                    if e.value_type() == ValueType::Str {
+                        let parent_code = match var.target {
+                            VarTarget::Builtin(c) | VarTarget::Local { code: c, .. } => Some(c),
+                            _ => None,
+                        };
+                        if let Some(parent_code) = parent_code {
+                            Some(restructure(
+                                Expr::VarStrArg {
+                                    parent_code,
+                                    arg_index: 1,
+                                    str_expr: Box::new(e.clone()),
+                                },
+                                ctx,
+                            )?)
+                        } else {
+                            return Err(EmueraError::code(format!(
+                                "変数{}の要素を文字列で指定することはできません",
+                                var.name
+                            )));
+                        }
+                    } else {
+                        Some(e.clone())
+                    }
+                }
+                None => None,
+            };
+            let val = match args.get(2).and_then(|a| a.as_ref()) {
+                Some(e) => {
+                    if e.value_type() != var.value_type {
+                        return Err(EmueraError::code("CVARSETの第3引数の型が変数と一致しません"));
+                    }
+                    Some(e.clone())
+                }
+                None => None,
+            };
+            let start = opt_int_at(&args, 3, fn_name)?;
+            let end = opt_int_at(&args, 4, fn_name)?;
+            Ok(InstructionArg::CVarSet {
+                var,
+                index,
+                val,
+                start,
+                end,
+            })
+        }
+        ArgKind::SpArrayShift => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 3, 5, fn_name)?;
+            let var = expect_writable_var(require_arg_at(&args, 0, fn_name)?, true, None, fn_name, ctx)?;
+            if var.dimensions == 0 {
+                return Err(EmueraError::code("ARRAYSHIFTの第1引数が配列ではありません"));
+            }
+            let shift = require_int_at(&args, 1, fn_name)?;
+            let fill = require_arg_at(&args, 2, fn_name)?;
+            if fill.value_type() != var.value_type {
+                return Err(EmueraError::code("ARRAYSHIFTの第3引数の型が配列と一致しません"));
+            }
+            let start = opt_int_at(&args, 3, fn_name)?;
+            let count = opt_int_at(&args, 4, fn_name)?;
+            Ok(InstructionArg::ArrayShift {
+                var,
+                shift,
+                fill,
+                start,
+                count,
+            })
+        }
+        ArgKind::SpArrayRemove => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 3, 3, fn_name)?;
+            let var = expect_writable_var(require_arg_at(&args, 0, fn_name)?, true, None, fn_name, ctx)?;
+            if var.dimensions == 0 {
+                return Err(EmueraError::code("ARRAYREMOVEの第1引数が配列ではありません"));
+            }
+            let start = require_int_at(&args, 1, fn_name)?;
+            let count = require_int_at(&args, 2, fn_name)?;
+            Ok(InstructionArg::ArrayRemove { var, start, count })
+        }
+        ArgKind::SpArraySort => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            let mut wc = LexicalAnalyzer::analyse(
+                &mut st,
+                LexEndWith::EoL,
+                LexAnalyzeFlag::NONE,
+                &opts,
+                ctx.idents,
+                Some((ctx.diag, ctx.position.as_ref())),
+            )?;
+            let first = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::COMMA, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("ARRAYSORTの第1引数がありません"))?
+            };
+            let var = expect_writable_var(first, true, None, fn_name, ctx)?;
+            if var.dimensions == 0 {
+                return Err(EmueraError::code("ARRAYSORTの第1引数が配列ではありません"));
+            }
+            let mut order = SortOrder::Ascending;
+            let mut start = None;
+            let mut count = None;
+            if wc.current_word().word_type() == ',' {
+                wc.shift_next();
+                if let emuera_core::Word::Identifier(id) = wc.current_word() {
+                    let up = id.to_ascii_uppercase();
+                    if up == "FORWARD" || up == "ASC" {
+                        order = SortOrder::Ascending;
+                        wc.shift_next();
+                        if wc.current_word().word_type() == ',' {
+                            wc.shift_next();
+                        }
+                    } else if up == "BACK" || up == "DESC" {
+                        order = SortOrder::Descending;
+                        wc.shift_next();
+                        if wc.current_word().word_type() == ',' {
+                            wc.shift_next();
+                        }
+                    }
+                }
+                if !wc.eol() {
+                    let rest = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+                    if rest.len() > 2 {
+                        return Err(EmueraError::code("ARRAYSORTの引数が多すぎます"));
+                    }
+                    start = opt_int_at(&rest, 0, fn_name)?;
+                    count = opt_int_at(&rest, 1, fn_name)?;
+                }
+            }
+            Ok(InstructionArg::ArraySort {
+                var,
+                order,
+                start,
+                count,
+            })
+        }
+        ArgKind::SpArrayCopy => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            Ok(InstructionArg::ArrayCopy {
+                src: require_str_at(&args, 0, fn_name)?,
+                dst: require_str_at(&args, 1, fn_name)?,
+            })
+        }
+        ArgKind::SpSplit => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 3, 4, fn_name)?;
+            let src = require_str_at(&args, 0, fn_name)?;
+            let sep = require_str_at(&args, 1, fn_name)?;
+            let dst = expect_writable_var(
+                require_arg_at(&args, 2, fn_name)?,
+                true,
+                Some(ValueType::Str),
+                "SPLITの出力先変数",
+                ctx,
+            )?;
+            let count_var = match args.get(3).and_then(|a| a.as_ref()) {
+                Some(e) => Some(expect_writable_var(
+                    e.clone(),
+                    false,
+                    Some(ValueType::Int),
+                    "SPLITの個数変数",
+                    ctx,
+                )?),
+                None => None,
+            };
+            Ok(InstructionArg::Split {
+                src,
+                sep,
+                dst,
+                count_var,
+            })
+        }
+        ArgKind::SpHtmlTagSplit => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 2, 3, fn_name)?;
+            let src = require_str_at(&args, 0, fn_name)?;
+            let dst = expect_writable_var(
+                require_arg_at(&args, 1, fn_name)?,
+                true,
+                Some(ValueType::Str),
+                "HTML_TAGSPLITの出力先変数",
+                ctx,
+            )?;
+            let count_var = match args.get(2).and_then(|a| a.as_ref()) {
+                Some(e) => Some(expect_writable_var(
+                    e.clone(),
+                    false,
+                    Some(ValueType::Int),
+                    "HTML_TAGSPLITの個数変数",
+                    ctx,
+                )?),
+                None => None,
+            };
+            Ok(InstructionArg::HtmlTagSplit {
+                src,
+                dst,
+                count_var,
+            })
+        }
+        ArgKind::SpHtmlPrint => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 1, 2, fn_name)?;
+            Ok(InstructionArg::HtmlPrint {
+                html: require_str_at(&args, 0, fn_name)?,
+                no_newline: opt_int_at(&args, 1, fn_name)?,
+            })
+        }
+        ArgKind::SpSortChara => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Ok(InstructionArg::SortChara {
+                    sort_key: None,
+                    order: SortOrder::Ascending,
+                });
+            }
+            if let emuera_core::Word::Identifier(id) = wc.current_word() {
+                let up = id.to_ascii_uppercase();
+                if up == "FORWARD" || up == "ASC" || up == "BACK" || up == "DESC" {
+                    let order = if up == "BACK" || up == "DESC" {
+                        SortOrder::Descending
+                    } else {
+                        SortOrder::Ascending
+                    };
+                    wc.shift_next();
+                    if !wc.eol() {
+                        return Err(EmueraError::code("SORTCHARAに余分な引数があります"));
+                    }
+                    return Ok(InstructionArg::SortChara {
+                        sort_key: None,
+                        order,
+                    });
+                }
+            }
+            let key_expr = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::COMMA, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("SORTCHARAのキー変数が不正です"))?
+            };
+            let mut key_var = expect_var(key_expr, "SORTCHARAの第1引数")?;
+            if !key_var.is_chara {
+                return Err(EmueraError::code(format!(
+                    "SORTCHARAの第1引数{}がキャラクタ変数ではありません",
+                    key_var.name
+                )));
+            }
+            fold_var_indices(&mut key_var, ctx)?;
+            let is_str = key_var.value_type == ValueType::Str;
+            let mut order = SortOrder::Ascending;
+            if wc.current_word().word_type() == ',' {
+                wc.shift_next();
+                if let emuera_core::Word::Identifier(id) = wc.current_word() {
+                    let up = id.to_ascii_uppercase();
+                    if up == "BACK" || up == "DESC" {
+                        order = SortOrder::Descending;
+                    } else if up != "FORWARD" && up != "ASC" {
+                        return Err(EmueraError::code(format!(
+                            "SORTCHARAの第2引数\"{id}\"が解釈できません"
+                        )));
+                    }
+                    wc.shift_next();
+                } else {
+                    return Err(EmueraError::code("SORTCHARAの第2引数が不正です"));
+                }
+            }
+            if !wc.eol() {
+                return Err(EmueraError::code("SORTCHARAに余分な引数があります"));
+            }
+            Ok(InstructionArg::SortChara {
+                sort_key: Some((key_var, is_str)),
+                order,
+            })
+        }
+        ArgKind::SpPrintData => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Ok(InstructionArg::PrintData(None));
+            }
+            let expr = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("PRINTDATAの引数が不正です"))?
+            };
+            if !wc.eol() {
+                return Err(EmueraError::code("PRINTDATAに余分な引数があります"));
+            }
+            let var = expect_writable_var(expr, false, Some(ValueType::Int), fn_name, ctx)?;
+            Ok(InstructionArg::PrintData(Some(var)))
+        }
+        ArgKind::SpStrData => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Ok(InstructionArg::StrData(VariableRef {
+                    name: "RESULTS".to_string(),
+                    target: VarTarget::Builtin(emuera_data::VariableCode::RESULTS),
+                    args: vec![Expr::Int(0)],
+                    is_no_arg: false,
+                    value_type: ValueType::Str,
+                    is_const: false,
+                    is_calc: false,
+                    is_chara: false,
+                    is_ref: false,
+                    dimensions: 1,
+                }));
+            }
+            let expr = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("STRDATAの引数が不正です"))?
+            };
+            if !wc.eol() {
+                return Err(EmueraError::code("STRDATAに余分な引数があります"));
+            }
+            let var = expect_writable_var(expr, false, Some(ValueType::Str), fn_name, ctx)?;
+            Ok(InstructionArg::StrData(var))
+        }
+        ArgKind::SpReturn => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Ok(InstructionArg::Return(Vec::new()));
+            }
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            let mut out = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                out.push(require_int_at(&args, i, fn_name)?);
+            }
+            Ok(InstructionArg::Return(out))
+        }
+        ArgKind::SpReturnForm => {
+            if raw_arg.is_empty() {
+                return Ok(InstructionArg::ReturnForm(Vec::new()));
+            }
+            let mut st = StringStream::new(raw_arg);
+            let mut forms = Vec::new();
+            loop {
+                let sf = parse_form_str_stream(&mut st, FormStrEndWith::Comma, ctx, debug_mode)?;
+                forms.push(sf);
+                if st.current() == ',' {
+                    st.shift_next();
+                    continue;
+                }
+                break;
+            }
+            Ok(InstructionArg::ReturnForm(forms))
+        }
+        ArgKind::SpReturnF => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            if wc.eol() {
+                return Ok(InstructionArg::ReturnF(None));
+            }
+            let expr = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: ctx.private_var_defs,
+                    position: ctx.position.clone(),
+                };
+                parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                    .ok_or_else(|| EmueraError::code("RETURNFの引数が不正です"))?
+            };
+            if !wc.eol() {
+                return Err(EmueraError::code("RETURNFに余分な引数があります"));
+            }
+            let expr = match expr {
+                Expr::Var(mut v) => {
+                    fold_var_indices(&mut v, ctx)?;
+                    Expr::Var(v)
+                }
+                other => restructure(other, ctx)?,
+            };
+            Ok(InstructionArg::ReturnF(Some(expr)))
+        }
+        ArgKind::SpCall | ArgKind::SpJump | ArgKind::SpCallF => {
+            parse_call_like_arg(raw_arg, false, false, ctx, debug_mode)
+        }
+        ArgKind::SpCallForm | ArgKind::SpJumpForm | ArgKind::SpCallFormF | ArgKind::SpFunc => {
+            parse_call_like_arg(raw_arg, true, code == FunctionCode::FUNC, ctx, debug_mode)
+        }
+        ArgKind::SpGoto => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let id = read_target_ident(&mut st, &opts);
+            if id.is_empty() {
+                return Err(EmueraError::code(format!(
+                    "{fn_name}にジャンプ先ラベル名が指定されていません"
+                )));
+            }
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            if !st.eos() && st.current() != ';' {
+                return Err(EmueraError::code(format!(
+                    "{fn_name}の後に余分な文字があります"
+                )));
+            }
+            Ok(InstructionArg::Goto {
+                label: Expr::Str(id),
+                is_form: false,
+            })
+        }
+        ArgKind::SpGotoForm => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let sf = parse_form_str_stream(
+                &mut st,
+                FormStrEndWith::LeftParenthesisBracketCommaSemicolon,
+                ctx,
+                debug_mode,
+            )?;
+            if sf.literals.iter().all(|s| s.is_empty()) && sf.parts.is_empty() {
+                return Err(EmueraError::code(format!(
+                    "{fn_name}にジャンプ先ラベルが指定されていません"
+                )));
+            }
+            if !st.eos() && st.current() != ';' {
+                return Err(EmueraError::code(format!(
+                    "{fn_name}の後に不正な文字があります"
+                )));
+            }
+            Ok(InstructionArg::Goto {
+                label: Expr::StrForm(sf),
+                is_form: true,
+            })
+        }
+        ArgKind::SpCallEvent => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let id = read_target_ident(&mut st, &opts);
+            if id.is_empty() {
+                return Err(EmueraError::code("CALLEVENTにイベント名が指定されていません"));
+            }
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            if !st.eos() && st.current() != ';' {
+                return Err(EmueraError::code("CALLEVENTの後に余分な文字があります"));
+            }
+            Ok(InstructionArg::CallEvent { sub_name: id })
+        }
+        ArgKind::SpInput => Ok(InstructionArg::Input {
+            default_val: parse_opt_int(raw_arg, ctx, debug_mode)?,
+            is_str: false,
+        }),
+        ArgKind::SpInputS => Ok(InstructionArg::Input {
+            default_val: parse_single_str(raw_arg, true, ctx, debug_mode)?,
+            is_str: true,
+        }),
+        ArgKind::SpTInput => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 2, 4, fn_name)?;
+            let timeout = require_int_at(&args, 0, fn_name)?;
+            let default_val = require_int_at(&args, 1, fn_name)?;
+            let disp_time = opt_int_at(&args, 2, fn_name)?.unwrap_or(Expr::Int(1));
+            let timeout_msg = opt_str_at(&args, 3, fn_name)?;
+            Ok(InstructionArg::TInput {
+                timeout,
+                default_val,
+                disp_time,
+                timeout_msg,
+                is_str: false,
+            })
+        }
+        ArgKind::SpTInputS => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 2, 4, fn_name)?;
+            let timeout = require_int_at(&args, 0, fn_name)?;
+            let default_val = require_str_at(&args, 1, fn_name)?;
+            let disp_time = opt_int_at(&args, 2, fn_name)?.unwrap_or(Expr::Int(1));
+            let timeout_msg = opt_str_at(&args, 3, fn_name)?;
+            Ok(InstructionArg::TInput {
+                timeout,
+                default_val,
+                disp_time,
+                timeout_msg,
+                is_str: true,
+            })
+        }
+        ArgKind::SpTWait => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            Ok(InstructionArg::TWait {
+                time: require_int_at(&args, 0, fn_name)?,
+                force: require_int_at(&args, 1, fn_name)?,
+            })
+        }
+        ArgKind::SpSaveData => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            Ok(InstructionArg::SaveData {
+                slot: require_int_at(&args, 0, fn_name)?,
+                desc: require_str_at(&args, 1, fn_name)?,
+            })
+        }
+        ArgKind::SpSaveChara => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 3, usize::MAX, fn_name)?;
+            let filename = require_str_at(&args, 0, fn_name)?;
+            let desc = require_str_at(&args, 1, fn_name)?;
+            let mut charas = Vec::with_capacity(args.len() - 2);
+            for i in 2..args.len() {
+                charas.push(require_int_at(&args, i, fn_name)?);
+            }
+            Ok(InstructionArg::SaveChara {
+                filename,
+                desc,
+                charas,
+            })
+        }
+        ArgKind::SpSaveVar => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 3, usize::MAX, fn_name)?;
+            let filename = require_str_at(&args, 0, fn_name)?;
+            let desc = require_str_at(&args, 1, fn_name)?;
+            let mut vars = Vec::with_capacity(args.len() - 2);
+            for i in 2..args.len() {
+                vars.push(expect_writable_var(
+                    require_arg_at(&args, i, fn_name)?,
+                    true,
+                    None,
+                    fn_name,
+                    ctx,
+                )?);
+            }
+            Ok(InstructionArg::SaveVar {
+                filename,
+                desc,
+                vars,
+            })
+        }
+        ArgKind::SpRef => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            let dst = expect_var(require_arg_at(&args, 0, fn_name)?, "REFの第1引数")?;
+            if !dst.is_ref {
+                return Err(EmueraError::code(format!(
+                    "REFの第1引数{}は参照型変数(REF)でなければなりません",
+                    dst.name
+                )));
+            }
+            let src = expect_var(require_arg_at(&args, 1, fn_name)?, "REFの第2引数")?;
+            match_ref_type(dst.value_type, dst.dimensions, dst.is_chara, &src)?;
+            Ok(InstructionArg::Ref {
+                dst,
+                src: RefSource::Var(src),
+            })
+        }
+        ArgKind::SpRefByName => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 2, 2, fn_name)?;
+            let dst = expect_var(require_arg_at(&args, 0, fn_name)?, "REFBYNAMEの第1引数")?;
+            if !dst.is_ref {
+                return Err(EmueraError::code(format!(
+                    "REFBYNAMEの第1引数{}は参照型変数(REF)でなければなりません",
+                    dst.name
+                )));
+            }
+            let name = require_str_at(&args, 1, fn_name)?;
+            Ok(InstructionArg::Ref {
+                dst,
+                src: RefSource::Name(name),
+            })
+        }
+        ArgKind::SpAlignment => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let kw = LexicalAnalyzer::read_first_identifier(&mut st, &opts)?;
+            let align = match kw.to_ascii_uppercase().as_str() {
+                "LEFT" => TextAlignment::Left,
+                "CENTER" => TextAlignment::Center,
+                "RIGHT" => TextAlignment::Right,
+                _ => {
+                    return Err(EmueraError::code(format!(
+                        "ALIGNMENTの引数\"{kw}\"はLEFT/CENTER/RIGHTのいずれかでなければなりません"
+                    )));
+                }
+            };
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            if !st.eos() && st.current() != ';' {
+                return Err(EmueraError::code("ALIGNMENTの後に余分な文字があります"));
+            }
+            Ok(InstructionArg::Alignment(align))
+        }
+        ArgKind::SpPrintRect => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 1, 4, fn_name)?;
+            let mut ints = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                ints.push(require_int_at(&args, i, fn_name)?);
+            }
+            Ok(InstructionArg::IntVec(ints))
+        }
+        ArgKind::SpVarSize => Ok(InstructionArg::Str(
+            parse_single_str(raw_arg, false, ctx, debug_mode)?.unwrap(),
+        )),
+        ArgKind::SpPower => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 3, 3, fn_name)?;
+            let dst = expect_writable_var(
+                require_arg_at(&args, 0, fn_name)?,
+                false,
+                Some(ValueType::Int),
+                "POWERの第1引数",
+                ctx,
+            )?;
+            let base = require_int_at(&args, 1, fn_name)?;
+            let exp = require_int_at(&args, 2, fn_name)?;
+            Ok(InstructionArg::Power { dst, base, exp })
+        }
+        ArgKind::SpSet => build_set_arg(raw_arg, ctx, debug_mode),
+        ArgKind::SpMethod => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let method_name = LexicalAnalyzer::read_first_identifier(&mut st, &opts)?;
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            if st.current() == '(' {
+                let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+                let expr = {
+                    let mut pctx = ParseContext {
+                        config: ctx.config,
+                        constant: ctx.constant,
+                        idents: ctx.idents,
+                        diag: ctx.diag,
+                        allow_private_vars: ctx.private_var_defs,
+                        position: ctx.position.clone(),
+                    };
+                    parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                        .ok_or_else(|| EmueraError::code("メソッド呼び出し式が不正です"))?
+                };
+                if !wc.eol() {
+                    return Err(EmueraError::code("メソッド呼び出しの後に余分な文字があります"));
+                }
+                let expr = restructure(expr, ctx)?;
+                Ok(InstructionArg::MethodExpr(expr))
+            } else {
+                let Some(method_id) = ctx.idents.get_builtin_method(&method_name) else {
+                    return Err(EmueraError::code(format!(
+                        "\"{method_name}\"は定義された関数ではありません"
+                    )));
+                };
+                let mut wc = LexicalAnalyzer::analyse(
+                    &mut st,
+                    LexEndWith::EoL,
+                    LexAnalyzeFlag::NONE,
+                    &opts,
+                    ctx.idents,
+                    Some((ctx.diag, ctx.position.as_ref())),
+                )?;
+                let args = if wc.eol() {
+                    Vec::new()
+                } else {
+                    parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?
+                };
+                crate::methods::check_builtin_args(method_id, &method_name, &args, ctx.idents)?;
+                let call = Expr::BuiltinCall {
+                    id: method_id,
+                    name: method_id.canonical_name().to_string(),
+                    args,
+                    return_type: method_id.return_type(),
+                };
+                let expr = restructure(call, ctx)?;
+                Ok(InstructionArg::MethodExpr(expr))
+            }
+        }
+    }
+}
+
+fn read_target_ident(st: &mut StringStream, opts: &LexOptions) -> String {
+    let mut out = String::new();
+    while !st.eos() {
+        let c = st.current();
+        if matches!(c, '(' | '[' | ',' | ';' | ' ' | '\t' | '\n' | '\0')
+            || (c == '　' && opts.system_allow_full_space)
+        {
+            break;
+        }
+        out.push(c);
+        st.shift_next();
+    }
+    out
+}
+
+fn parse_call_like_arg(
+    raw_arg: &str,
+    is_form: bool,
+    is_func_item: bool,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<InstructionArg, EmueraError> {
+    let mut st = StringStream::new(raw_arg);
+    let opts = lex_opts(ctx, debug_mode);
+    LexicalAnalyzer::skip_white_space(&mut st, &opts);
+    if st.eos() || st.current() == ';' {
+        return Err(EmueraError::code(if is_func_item {
+            "FUNCに呼び出し先関数名が指定されていません"
+        } else {
+            "呼び出し先関数名が指定されていません"
+        }));
+    }
+
+    let name_expr = if is_form {
+        let sf = parse_form_str_stream(
+            &mut st,
+            FormStrEndWith::LeftParenthesisBracketCommaSemicolon,
+            ctx,
+            debug_mode,
+        )?;
+        // Trim trailing whitespace before '(' / ',' when no '%' or '{' preceded?
+        // In Emuera `CALLFORM FOO (1)`: trailing literal whitespace before '(' is trimmed only if needed,
+        // wait - only trim right on the last literal if args follow with '('? Keeping exact or trimming?
+        // Wait: in `CALLFORM BAR , 1`, the space before ',' MUST be ignored! Wait: in C# `SP_CALLFORM`:
+        // Check `last literal`: if st ends at '(' or ',', Wait - let's check if trailing whitespace on last literal is empty if followed by `(` or `,`.
+        // Note `CALLFORM BAR(1)` has no space before `(`. Only trim trailing ASCII spaces/tabs if empty-looking or if args start? Wait: some names could never end in spaces anyway (`check_user_label_name`). Trimming trailing half-space on the last literal (when `sf.parts` is empty or last literal ends with whitespace before `(`/`,`) matches C# `SP_CALLFORM`!
+        let mut sf = sf;
+        if matches!(st.current(), '(' | ',')
+            && let Some(last) = sf.literals.last_mut()
+        {
+            *last = last.trim_end_matches([' ', '\t']).to_string();
+        }
+        if sf.parts.is_empty() && sf.literals.iter().all(|s| s.is_empty()) {
+            return Err(EmueraError::code("呼び出し先関数名が空です"));
+        }
+        Expr::StrForm(sf)
+    } else {
+        let id = read_target_ident(&mut st, &opts);
+        if id.is_empty() {
+            return Err(EmueraError::code("呼び出し先関数名が指定されていません"));
+        }
+        Expr::Str(id)
+    };
+
+    LexicalAnalyzer::skip_white_space(&mut st, &opts);
+    let mut args = Vec::new();
+    match st.current() {
+        '\0' | '\n' | ';' => {}
+        '(' => {
+            let mut wc = LexicalAnalyzer::analyse(
+                &mut st,
+                LexEndWith::EoL,
+                LexAnalyzeFlag::NONE,
+                &opts,
+                ctx.idents,
+                Some((ctx.diag, ctx.position.as_ref())),
+            )?;
+            wc.shift_next();
+            args = parse_and_fold_args(&mut wc, ArgsEndWith::RightParenthesis, true, ctx)?;
+            if !wc.eol() {
+                return Err(EmueraError::code("')'の後に余分な文字があります"));
+            }
+        }
+        ',' => {
+            st.shift_next();
+            let mut wc = LexicalAnalyzer::analyse(
+                &mut st,
+                LexEndWith::EoL,
+                LexAnalyzeFlag::NONE,
+                &opts,
+                ctx.idents,
+                Some((ctx.diag, ctx.position.as_ref())),
+            )?;
+            if !wc.eol() {
+                args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            }
+        }
+        other => {
+            return Err(EmueraError::code(format!(
+                "引数の前に予期しない文字'{other}'があります"
+            )));
+        }
+    }
+
+    Ok(InstructionArg::Call {
+        name: name_expr,
+        args,
+        is_form,
+        converted: None,
+    })
+}
+
+fn build_set_arg(
+    raw_arg: &str,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<InstructionArg, EmueraError> {
+    let mut st = StringStream::new(raw_arg);
+    let opts = lex_opts(ctx, debug_mode);
+    LexicalAnalyzer::skip_white_space(&mut st, &opts);
+
+    if st.current_equal_to("++") || st.current_equal_to("--") {
+        let op = if st.current() == '+' {
+            OperatorCode::Increment
+        } else {
+            OperatorCode::Decrement
+        };
+        st.jump(2);
+        let mut wc = LexicalAnalyzer::analyse(
+            &mut st,
+            LexEndWith::EoL,
+            LexAnalyzeFlag::NONE,
+            &opts,
+            ctx.idents,
+            Some((ctx.diag, ctx.position.as_ref())),
+        )?;
+        let lhs_expr = {
+            let mut pctx = ParseContext {
+                config: ctx.config,
+                constant: ctx.constant,
+                idents: ctx.idents,
+                diag: ctx.diag,
+                allow_private_vars: ctx.private_var_defs,
+                position: ctx.position.clone(),
+            };
+            parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+                .ok_or_else(|| EmueraError::code("インクリメント・デクリメント対象の変数がありません"))?
+        };
+        if !wc.eol() {
+            return Err(EmueraError::code("式が異常です"));
+        }
+        let lhs = expect_writable_var(
+            lhs_expr,
+            false,
+            Some(ValueType::Int),
+            "インクリメント・デクリメント対象変数",
+            ctx,
+        )?;
+        return Ok(InstructionArg::Set {
+            lhs,
+            op,
+            rhs: Vec::new(),
+            raw_str: None,
+            is_array_set: false,
+        });
+    }
+
+    let mut lhs_wc = LexicalAnalyzer::analyse(
+        &mut st,
+        LexEndWith::Operator,
+        LexAnalyzeFlag::NONE,
+        &opts,
+        ctx.idents,
+        Some((ctx.diag, ctx.position.as_ref())),
+    )?;
+    if lhs_wc.eol() {
+        return Err(EmueraError::code("左辺の変数が指定されていません"));
+    }
+
+    // Notice if the line had no assignment operator (e.g. a bare unknown command `FOOBAR`),
+    // `analyse(LexEndWith::Operator)` stops at EOL after lexing `FOOBAR`.
+    // Checking assignment operator FIRST gives a clearer diagnostic on typos/unknown instructions
+    // before variable resolution if `FOOBAR` isn't a variable!
+    if st.eos() || st.current() == ';' {
+        if let Word::Identifier(ident) = lhs_wc.current_word() {
+            return Err(EmueraError::code(format!(
+                "\"{ident}\"は解釈できない命令または識別子です"
+            )));
+        }
+        return Err(EmueraError::code("代入演算子が見つかりません"));
+    }
+
+    let mut op = LexicalAnalyzer::read_assignment_operator(&mut st)?;
+    if op == OperatorCode::Equal {
+        ctx.diag.warn(
+            "代入文で比較演算子\"==\"が使われています(\"=\"として扱います)",
+            ctx.position.clone(),
+            WarningLevel::Info,
+        );
+        op = OperatorCode::Assignment;
+    }
+
+    let lhs_expr = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        parse_expression(&mut lhs_wc, TermEndWith::EOL, &mut pctx)?
+            .ok_or_else(|| EmueraError::code("左辺の式が不正です"))?
+    };
+    if !lhs_wc.eol() {
+        return Err(EmueraError::code("左辺が単一の変数ではありません"));
+    }
+    let lhs = expect_writable_var(lhs_expr, true, None, "代入文の左辺", ctx)?;
+
+    LexicalAnalyzer::skip_white_space(&mut st, &opts);
+
+    if matches!(op, OperatorCode::Increment | OperatorCode::Decrement) {
+        if lhs.value_type != ValueType::Int {
+            return Err(EmueraError::code(format!(
+                "文字列型変数{}に演算子\"{}\"は使用できません",
+                lhs.name,
+                op.as_str()
+            )));
+        }
+        if lhs.is_no_arg && (lhs.dimensions > 1 || lhs.is_chara) {
+            return Err(EmueraError::code(format!(
+                "配列変数{}の引数が省略されています",
+                lhs.name
+            )));
+        }
+        if !st.eos() && st.current() != ';' {
+            return Err(EmueraError::code("後置演算子の後に余分な文字があります"));
+        }
+        return Ok(InstructionArg::Set {
+            lhs,
+            op,
+            rhs: Vec::new(),
+            raw_str: None,
+            is_array_set: false,
+        });
+    }
+
+    if op == OperatorCode::AssignmentStr {
+        if lhs.value_type != ValueType::Str {
+            return Err(EmueraError::code(format!(
+                "整数型変数{}に'=演算子は使用できません",
+                lhs.name
+            )));
+        }
+        let mut rhs_wc = LexicalAnalyzer::analyse(
+            &mut st,
+            LexEndWith::EoL,
+            LexAnalyzeFlag::NONE,
+            &opts,
+            ctx.idents,
+            Some((ctx.diag, ctx.position.as_ref())),
+        )?;
+        let raw_rhs = parse_and_fold_args(&mut rhs_wc, ArgsEndWith::EoL, false, ctx)?;
+        if raw_rhs.is_empty() {
+            return Err(EmueraError::code("代入文の右辺がありません"));
+        }
+        let mut rhs = Vec::with_capacity(raw_rhs.len());
+        for (i, opt) in raw_rhs.into_iter().enumerate() {
+            let e = opt.unwrap();
+            if e.value_type() != ValueType::Str {
+                return Err(EmueraError::code(format!(
+                    "文字列変数{}への代入の第{}値が文字列式ではありません",
+                    lhs.name,
+                    i + 1
+                )));
+            }
+            rhs.push(e);
+        }
+        let is_array_set = rhs.len() > 1;
+        if !is_array_set && lhs.is_no_arg && (lhs.dimensions > 1 || lhs.is_chara) {
+            return Err(EmueraError::code(format!(
+                "配列変数{}の引数が省略されています",
+                lhs.name
+            )));
+        }
+        if is_array_set && lhs.dimensions == 0 {
+            return Err(EmueraError::code(format!(
+                "配列でない変数{}に複数値を代入しようとしました",
+                lhs.name
+            )));
+        }
+        return Ok(InstructionArg::Set {
+            lhs,
+            op,
+            rhs,
+            raw_str: None,
+            is_array_set,
+        });
+    }
+
+    if op == OperatorCode::Assignment && lhs.value_type == ValueType::Str && !ctx.config.system_ignore_string_set {
+        if lhs.is_no_arg && (lhs.dimensions > 1 || lhs.is_chara) {
+            return Err(EmueraError::code(format!(
+                "配列変数{}の引数が省略されています",
+                lhs.name
+            )));
+        }
+        let sf = parse_form_str_stream(&mut st, FormStrEndWith::EoL, ctx, debug_mode)?;
+        return Ok(InstructionArg::Set {
+            lhs,
+            op,
+            rhs: Vec::new(),
+            raw_str: Some(sf),
+            is_array_set: false,
+        });
+    }
+
+    // Standard `=` (int, or str with SystemIgnoreStringSet=true) or compound assignment (`+=`, `-=`, etc.)
+    if op == OperatorCode::Assignment {
+        let mut rhs_wc = LexicalAnalyzer::analyse(
+            &mut st,
+            LexEndWith::EoL,
+            LexAnalyzeFlag::NONE,
+            &opts,
+            ctx.idents,
+            Some((ctx.diag, ctx.position.as_ref())),
+        )?;
+        let raw_rhs = parse_and_fold_args(&mut rhs_wc, ArgsEndWith::EoL, false, ctx)?;
+        if raw_rhs.is_empty() {
+            return Err(EmueraError::code("代入文の右辺がありません"));
+        }
+        let mut rhs = Vec::with_capacity(raw_rhs.len());
+        for (i, opt) in raw_rhs.into_iter().enumerate() {
+            let e = opt.unwrap();
+            if e.value_type() != lhs.value_type {
+                return Err(EmueraError::code(format!(
+                    "変数{}への代入の第{}値の型が一致しません",
+                    lhs.name,
+                    i + 1
+                )));
+            }
+            rhs.push(e);
+        }
+        let is_array_set = rhs.len() > 1;
+        if !is_array_set && lhs.is_no_arg && (lhs.dimensions > 1 || lhs.is_chara) {
+            return Err(EmueraError::code(format!(
+                "配列変数{}の引数が省略されています",
+                lhs.name
+            )));
+        }
+        if is_array_set && lhs.dimensions == 0 {
+            return Err(EmueraError::code(format!(
+                "配列でない変数{}に複数値を代入しようとしました",
+                lhs.name
+            )));
+        }
+        return Ok(InstructionArg::Set {
+            lhs,
+            op,
+            rhs,
+            raw_str: None,
+            is_array_set,
+        });
+    }
+
+    // Compound assignment (`+=`, `-=`, etc.)
+    if lhs.value_type == ValueType::Str && op != OperatorCode::Plus {
+        return Err(EmueraError::code(format!(
+            "文字列変数{}に演算子\"{}\"は使用できません",
+            lhs.name,
+            op.as_str()
+        )));
+    }
+    if lhs.is_no_arg && (lhs.dimensions > 1 || lhs.is_chara) {
+        return Err(EmueraError::code(format!(
+            "配列変数{}の引数が省略されています",
+            lhs.name
+        )));
+    }
+    let mut rhs_wc = LexicalAnalyzer::analyse(
+        &mut st,
+        LexEndWith::EoL,
+        LexAnalyzeFlag::NONE,
+        &opts,
+        ctx.idents,
+        Some((ctx.diag, ctx.position.as_ref())),
+    )?;
+    let expr = {
+        let mut pctx = ParseContext {
+            config: ctx.config,
+            constant: ctx.constant,
+            idents: ctx.idents,
+            diag: ctx.diag,
+            allow_private_vars: ctx.private_var_defs,
+            position: ctx.position.clone(),
+        };
+        parse_expression(&mut rhs_wc, TermEndWith::EOL, &mut pctx)?
+            .ok_or_else(|| EmueraError::code("代入文の右辺がありません"))?
+    };
+    if !rhs_wc.eol() {
+        return Err(EmueraError::code("代入文の右辺に余分な引数があります"));
+    }
+    if expr.value_type() != lhs.value_type {
+        return Err(EmueraError::code(format!(
+            "変数{}への複合代入の型が一致しません",
+            lhs.name
+        )));
+    }
+    let rhs_folded = restructure(expr, ctx)?;
+    Ok(InstructionArg::Set {
+        lhs,
+        op,
+        rhs: vec![rhs_folded],
+        raw_str: None,
+        is_array_set: false,
+    })
+}

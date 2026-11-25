@@ -345,7 +345,7 @@ pub fn parse_dim_line(
                     constant: ctx.constant,
                     idents: ctx.idents,
                     diag: ctx.diag,
-                    allow_private_vars: None,
+                    allow_private_vars: ctx.private_var_defs,
                     position: position.clone(),
                 };
                 parse_integer_expression(wc, TermEndWith::COMMA_ASSIGNMENT, &mut pctx)?
@@ -404,7 +404,7 @@ pub fn parse_dim_line(
                 constant: ctx.constant,
                 idents: ctx.idents,
                 diag: ctx.diag,
-                allow_private_vars: None,
+                allow_private_vars: ctx.private_var_defs,
                 position: position.clone(),
             };
             parse_arguments(wc, ArgsEndWith::EoL, false, &mut pctx)?

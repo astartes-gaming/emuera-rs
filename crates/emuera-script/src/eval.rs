@@ -368,6 +368,7 @@ fn eval_triple_symbol(
         is_const: false,
         is_calc: false,
         is_chara: true,
+        is_ref: false,
         dimensions: 0,
     };
     var_eval::get_var_str(&vref, ctx)
@@ -447,7 +448,7 @@ pub fn restructure(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, Emuera
                 }
                 v.args[i] = folded;
             }
-            if v.is_const && all_const && !v.is_no_arg {
+            if v.is_const && !v.is_calc && all_const && !v.is_no_arg {
                 return Ok(value_to_literal(var_eval::get_var_value(&v, ctx)?));
             }
             Ok(Expr::Var(v))

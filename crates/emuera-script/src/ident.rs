@@ -1,5 +1,5 @@
 use crate::methods::id::{BUILTIN_METHODS, BuiltinMethodId};
-use crate::value::ValueType;
+use crate::value::{Value, ValueType};
 use emuera_core::{Config, DefineMacro, EmueraError, MacroProvider, ScriptPosition};
 use emuera_data::{ConstantData, UserDefinedVarDef, UserDefinedVarStorage, VariableCode, VariableData};
 use std::collections::{HashMap, HashSet};
@@ -318,6 +318,22 @@ pub enum ResolvedVariable {
     UserPrivate(UserDefinedVarDef),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMethodParam {
+    pub value_type: ValueType,
+    pub is_ref: bool,
+    pub ref_dims: u8,
+    pub ref_is_chara: bool,
+    pub default_val: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMethodSignature {
+    pub ret_type: ValueType,
+    pub params: Vec<UserMethodParam>,
+    pub unchecked_args: bool,
+}
+
 /// Non-global identifier, macro, and user-defined variable dictionary (`IdentifierDictionary.cs`).
 #[derive(Debug, Clone)]
 pub struct IdentifierDictionary {
@@ -328,7 +344,7 @@ pub struct IdentifierDictionary {
     macros: HashMap<String, DefineMacro>,
     user_global_vars: HashMap<String, UserDefinedVarDef>,
     user_chara_vars: HashMap<String, (usize, UserDefinedVarDef)>,
-    user_methods: HashMap<String, ValueType>,
+    user_methods: HashMap<String, UserMethodSignature>,
     private_dim_names: HashSet<String>,
     disabled_names: HashSet<String>,
     forbidden_vars: HashSet<VariableCode>,
@@ -429,12 +445,136 @@ impl IdentifierDictionary {
 
     pub fn get_user_method_type(&self, name: &str) -> Option<ValueType> {
         let key = self.norm_func(name);
-        self.user_methods.get(&key).copied()
+        self.user_methods.get(&key).map(|sig| sig.ret_type)
+    }
+
+    pub fn get_user_method_sig(&self, name: &str) -> Option<&UserMethodSignature> {
+        let key = self.norm_func(name);
+        self.user_methods.get(&key)
     }
 
     pub fn register_user_method(&mut self, name: &str, ret_type: ValueType) {
         let key = self.norm_func(name);
-        self.user_methods.insert(key, ret_type);
+        self.user_methods.insert(
+            key,
+            UserMethodSignature {
+                ret_type,
+                params: Vec::new(),
+                unchecked_args: true,
+            },
+        );
+    }
+
+    pub fn register_user_method_sig(&mut self, name: &str, sig: UserMethodSignature) {
+        let key = self.norm_func(name);
+        self.user_methods.insert(key, sig);
+    }
+
+    pub fn is_event_label_name(&self, name: &str) -> bool {
+        matches!(
+            name.to_ascii_uppercase().as_str(),
+            "EVENTFIRST"
+                | "EVENTTRAIN"
+                | "EVENTSHOP"
+                | "EVENTBUY"
+                | "EVENTCOM"
+                | "EVENTTURNEND"
+                | "EVENTCOMEND"
+                | "EVENTEND"
+                | "EVENTLOAD"
+        )
+    }
+
+    pub fn is_system_label_name(&self, name: &str) -> bool {
+        let upper = name.to_ascii_uppercase();
+        if self.is_event_label_name(&upper) {
+            return true;
+        }
+        if matches!(
+            upper.as_str(),
+            "SHOW_SHOP"
+                | "BUY"
+                | "SHOW_STATUS"
+                | "SHOW_USERCOM"
+                | "USERCOM"
+                | "SOURCE_CHECK"
+                | "SHOW_JUEL"
+                | "SHOW_ABLUP_SELECT"
+                | "USERABLUP"
+                | "TURNEND"
+                | "USERSHOP"
+                | "CALLTRAINEND"
+                | "SYSTEM_TITLE"
+                | "SYSTEM_AUTOSAVE"
+                | "SYSTEM_LOADEND"
+                | "TITLE_LOADGAME"
+        ) {
+            return true;
+        }
+        if let Some(rest) = upper.strip_prefix("COM")
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        if let Some(rest) = upper.strip_prefix("ABLUP")
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Validates an ERB `@` or `$` label name (`IdentifierDictionary.CheckUserLabelName`).
+    /// Returns `(warning_or_error_message, is_fatal_error)`.
+    pub fn check_user_label_name(&self, name: &str, is_dollar: bool) -> (Option<String>, bool) {
+        let kind = if is_dollar { "ジャンプ先ラベル" } else { "関数" };
+        if name.is_empty() {
+            return (Some(format!("{kind}名が指定されていません")), true);
+        }
+        if has_bad_identifier_char(name) {
+            return (
+                Some(format!("{kind}名{name}に\"_\"以外の記号が含まれています")),
+                true,
+            );
+        }
+        let lookup = self.norm_func(name);
+        if let Some(ty) = self.name_dic.get(&lookup) {
+            let msg = match ty {
+                DefinedNameType::Reserved => format!("{kind}名{name}はEmueraの予約語です"),
+                DefinedNameType::SystemInstruction | DefinedNameType::SystemMethod => {
+                    format!("{kind}名{name}はEmueraの命令名として使われています")
+                }
+                DefinedNameType::SystemVariable => {
+                    format!("{kind}名{name}はEmueraの変数名として使われています")
+                }
+                DefinedNameType::UserMacro => {
+                    format!("{kind}名{name}はマクロに使用されています")
+                }
+                DefinedNameType::UserGlobalVariable => {
+                    format!("{kind}名{name}はユーザー定義の広域変数名に使用されています")
+                }
+                DefinedNameType::UserRefMethod => {
+                    format!("{kind}名{name}は参照型関数名に使用されています")
+                }
+            };
+            return (Some(msg), false);
+        }
+        (None, false)
+    }
+
+    pub fn get_defined_name_type(&self, name: &str) -> Option<DefinedNameType> {
+        let key = if self.ic_variable == self.ic_function {
+            self.norm_var(name)
+        } else {
+            // Try variable normalization first, then function normalization.
+            if let Some(&ty) = self.name_dic.get(&self.norm_var(name)) {
+                return Some(ty);
+            }
+            self.norm_func(name)
+        };
+        self.name_dic.get(&key).copied()
     }
 
     pub fn check_user_var_name(&self, name: &str) -> Result<(), EmueraError> {
