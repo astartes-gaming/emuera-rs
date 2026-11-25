@@ -1,0 +1,978 @@
+use crate::ast::Expr;
+use crate::eval::{eval_int, eval_str, eval_str_form};
+use crate::methods::id::BuiltinMethodId;
+use crate::methods::math::eval_prefix_for_array;
+use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
+use crate::parser::{ParseContext, parse_str_form_str};
+use crate::value::{EvalContext, Value, ValueType};
+use crate::var_eval;
+use emuera_core::{
+    EmueraError, LexicalAnalyzer, StringStream, WarningLevel, strlen_lang, substring_lang,
+    to_full_width, to_half_width, utf_index_from_lang,
+};
+use regex::Regex;
+use std::borrow::Cow;
+
+pub fn check_args(
+    id: BuiltinMethodId,
+    name: &str,
+    args: &[Option<Expr>],
+) -> Result<(), EmueraError> {
+    match id {
+        BuiltinMethodId::StrLenS
+        | BuiltinMethodId::StrLenSU
+        | BuiltinMethodId::ToInt
+        | BuiltinMethodId::ToUpper
+        | BuiltinMethodId::ToLower
+        | BuiltinMethodId::ToHalf
+        | BuiltinMethodId::ToFull
+        | BuiltinMethodId::IsNumeric
+        | BuiltinMethodId::Escape
+        | BuiltinMethodId::StrForm
+        | BuiltinMethodId::HtmlToPlainText
+        | BuiltinMethodId::HtmlEscape => check_fixed_types(name, args, &[ValueType::Str]),
+
+        BuiltinMethodId::Unicode => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::UnicodeByte => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::Convert => {
+            check_fixed_types(name, args, &[ValueType::Int, ValueType::Int])
+        }
+        BuiltinMethodId::BarStr => {
+            check_fixed_types(name, args, &[ValueType::Int, ValueType::Int, ValueType::Int])
+        }
+        BuiltinMethodId::StrCount => check_fixed_types(name, args, &[ValueType::Str, ValueType::Str]),
+        BuiltinMethodId::Replace => {
+            check_fixed_types(name, args, &[ValueType::Str, ValueType::Str, ValueType::Str])
+        }
+
+        BuiltinMethodId::SubString | BuiltinMethodId::SubStringU => {
+            check_min_max(name, args, 1, 3)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            optional_arg(name, args, 1, ValueType::Int)?;
+            optional_arg(name, args, 2, ValueType::Int)
+        }
+        BuiltinMethodId::StrFind | BuiltinMethodId::StrFindU => {
+            check_min_max(name, args, 2, 3)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            optional_arg(name, args, 2, ValueType::Int)
+        }
+        BuiltinMethodId::ToStr | BuiltinMethodId::MoneyStr => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            optional_arg(name, args, 1, ValueType::Str)
+        }
+        BuiltinMethodId::EncodeToUni | BuiltinMethodId::CharAtU => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            optional_arg(name, args, 1, ValueType::Int)
+        }
+        BuiltinMethodId::StrJoin => {
+            check_min_max(name, args, 1, 4)?;
+            let Some(Some(Expr::Var(v))) = args.first() else {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の引数が変数ではありません"
+                )));
+            };
+            if v.is_calc {
+                return Err(EmueraError::code(format!(
+                    "{name}関数に擬似変数{}は使用できません",
+                    v.name
+                )));
+            }
+            if v.dimensions == 0 {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の引数が配列変数ではありません"
+                )));
+            }
+            optional_arg(name, args, 1, ValueType::Str)?;
+            optional_arg(name, args, 2, ValueType::Int)?;
+            optional_arg(name, args, 3, ValueType::Int)
+        }
+        _ => Err(EmueraError::exe(format!(
+            "string::check_args called with non-string method {name}"
+        ))),
+    }
+}
+
+pub fn eval(
+    id: BuiltinMethodId,
+    args: &[Option<Expr>],
+    ctx: &mut EvalContext<'_>,
+) -> Result<Value, EmueraError> {
+    match id {
+        BuiltinMethodId::StrLenS => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Int(strlen_lang(&s, ctx.config.use_language) as i64))
+        }
+        BuiltinMethodId::StrLenSU => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Int(s.encode_utf16().count() as i64))
+        }
+        BuiltinMethodId::SubString => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            let start = opt_int(args, 1, ctx)?.unwrap_or(0);
+            let len = opt_int(args, 2, ctx)?.unwrap_or(-1);
+            Ok(Value::Str(substring_lang(
+                &s,
+                start,
+                len,
+                ctx.config.use_language,
+            )))
+        }
+        BuiltinMethodId::SubStringU => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            let start = opt_int(args, 1, ctx)?.unwrap_or(0);
+            let len = opt_int(args, 2, ctx)?.unwrap_or(-1);
+            Ok(Value::Str(substring_utf16(&s, start, len)))
+        }
+        BuiltinMethodId::StrFind => {
+            let hay = eval_str_arg(args, 0, ctx)?;
+            let needle = eval_str_arg(args, 1, ctx)?;
+            let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            if start < 0 {
+                return Err(EmueraError::code("STRFIND関数の3番目の引数に負の値が指定されました"));
+            }
+            let total_cols = strlen_lang(&hay, ctx.config.use_language) as i64;
+            if start > total_cols {
+                return Ok(Value::Int(-1));
+            }
+            let utf_start = utf_index_from_lang(&hay, start, ctx.config.use_language);
+            let byte_offset = hay
+                .char_indices()
+                .nth(utf_start)
+                .map(|(b, _)| b)
+                .unwrap_or(hay.len());
+            if needle.is_empty() {
+                return Ok(Value::Int(strlen_lang(
+                    &hay[..byte_offset],
+                    ctx.config.use_language,
+                ) as i64));
+            }
+            match hay[byte_offset..].find(&needle) {
+                Some(rel) => Ok(Value::Int(strlen_lang(
+                    &hay[..byte_offset + rel],
+                    ctx.config.use_language,
+                ) as i64)),
+                None => Ok(Value::Int(-1)),
+            }
+        }
+        BuiltinMethodId::StrFindU => {
+            let hay = eval_str_arg(args, 0, ctx)?;
+            let needle = eval_str_arg(args, 1, ctx)?;
+            let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            if start < 0 {
+                return Err(EmueraError::code("STRFINDU関数の3番目の引数に負の値が指定されました"));
+            }
+            Ok(Value::Int(strfind_utf16(&hay, &needle, start as usize)))
+        }
+        BuiltinMethodId::StrCount => {
+            let target = eval_str_arg(args, 0, ctx)?;
+            let pattern = eval_str_arg(args, 1, ctx)?;
+            let re = Regex::new(&pattern)
+                .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+            Ok(Value::Int(re.find_iter(&target).count() as i64))
+        }
+        BuiltinMethodId::ToStr => {
+            let val = eval_int_arg(args, 0, ctx)?;
+            if let Some(fmt) = opt_str(args, 1, ctx)? {
+                Ok(Value::Str(format_int_dotnet(val, &fmt)?))
+            } else {
+                Ok(Value::Str(val.to_string()))
+            }
+        }
+        BuiltinMethodId::ToInt => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Int(s.trim().parse::<i64>().unwrap_or(0)))
+        }
+        BuiltinMethodId::ToUpper => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(s.to_uppercase()))
+        }
+        BuiltinMethodId::ToLower => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(s.to_lowercase()))
+        }
+        BuiltinMethodId::ToHalf => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(to_half_width(&s)))
+        }
+        BuiltinMethodId::ToFull => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(to_full_width(&s)))
+        }
+        BuiltinMethodId::Replace => {
+            let target = eval_str_arg(args, 0, ctx)?;
+            let pattern = eval_str_arg(args, 1, ctx)?;
+            let replacement = eval_str_arg(args, 2, ctx)?;
+            let re = Regex::new(&pattern)
+                .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+            let rust_rep = adapt_dotnet_replacement(&replacement);
+            Ok(Value::Str(re.replace_all(&target, rust_rep.as_ref()).into_owned()))
+        }
+        BuiltinMethodId::Unicode => {
+            let code = eval_int_arg(args, 0, ctx)?;
+            if !(0..=0xFFFF).contains(&code) {
+                return Err(EmueraError::code(format!(
+                    "UNICODE関数に範囲外の値({code})が渡されました"
+                )));
+            }
+            let u = code as u32;
+            // Private mod v6/v6.1/v6.2: reject control chars other than CR/LF with warning
+            if (u < 0x001F && u != 0x000A && u != 0x000D) || (0x007F..=0x009F).contains(&u) {
+                ctx.diag.warn(
+                    format!("UNICODE関数に制御文字(0x{u:04X})が指定されました"),
+                    ctx.position.clone(),
+                    WarningLevel::Warn,
+                );
+                return Ok(Value::Str(String::new()));
+            }
+            let Some(ch) = char::from_u32(u) else {
+                return Err(EmueraError::code(format!(
+                    "UNICODE関数に無効なコードポイント(0x{u:04X})が渡されました"
+                )));
+            };
+            Ok(Value::Str(ch.to_string()))
+        }
+        BuiltinMethodId::UnicodeByte => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            let cp = s.chars().next().map(|c| c as u32 as i64).unwrap_or(0);
+            Ok(Value::Int(cp))
+        }
+        BuiltinMethodId::Convert => {
+            let val = eval_int_arg(args, 0, ctx)?;
+            let radix = eval_int_arg(args, 1, ctx)?;
+            let u = val as u64;
+            let out = match radix {
+                2 => format!("{u:b}"),
+                8 => format!("{u:o}"),
+                10 => val.to_string(),
+                16 => format!("{u:x}"),
+                _ => {
+                    return Err(EmueraError::code(
+                        "CONVERT関数の2番目の引数は2, 8, 10, 16のいずれかでなければなりません",
+                    ));
+                }
+            };
+            Ok(Value::Str(out))
+        }
+        BuiltinMethodId::IsNumeric => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            if s.is_empty()
+                || s.encode_utf16().count() < strlen_lang(&s, ctx.config.use_language)
+            {
+                return Ok(Value::Int(0));
+            }
+            let mut st = StringStream::new(&s);
+            let ok = match LexicalAnalyzer::numeric_check(&mut st) {
+                Ok(true) => {
+                    if st.eos() {
+                        true
+                    } else if st.current() == '.' {
+                        st.shift_next();
+                        let mut has_frac = false;
+                        while !st.eos() && st.current().is_ascii_digit() {
+                            has_frac = true;
+                            st.shift_next();
+                        }
+                        has_frac && st.eos()
+                    } else {
+                        false
+                    }
+                }
+                Ok(false) | Err(_) => false,
+            };
+            Ok(Value::Int(i64::from(ok)))
+        }
+        BuiltinMethodId::Escape => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(regex_escape_dotnet(&s)))
+        }
+        BuiltinMethodId::EncodeToUni => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            let pos = opt_int(args, 1, ctx)?.unwrap_or(0);
+            if pos < 0 {
+                return Ok(Value::Int(-1));
+            }
+            let unit = s.encode_utf16().nth(pos as usize);
+            Ok(Value::Int(unit.map(i64::from).unwrap_or(-1)))
+        }
+        BuiltinMethodId::CharAtU => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            let pos = opt_int(args, 1, ctx)?.unwrap_or(0);
+            if pos < 0 {
+                return Ok(Value::Str(String::new()));
+            }
+            match s.encode_utf16().nth(pos as usize) {
+                Some(u) => Ok(Value::Str(String::from_utf16_lossy(&[u]))),
+                None => Ok(Value::Str(String::new())),
+            }
+        }
+        BuiltinMethodId::StrForm => {
+            let template = eval_str_arg(args, 0, ctx)?;
+            let sf = {
+                let mut pctx = ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: None,
+                    position: ctx.position.clone(),
+                };
+                parse_str_form_str(&template, &mut pctx)?
+            };
+            Ok(Value::Str(eval_str_form(&sf, ctx)?))
+        }
+        BuiltinMethodId::StrJoin => {
+            let Some(Some(Expr::Var(vref))) = args.first() else {
+                return Err(EmueraError::exe("STRJOINの変数引数が不正です"));
+            };
+            let prefix = eval_prefix_for_array(vref, ctx)?;
+            let delimiter = opt_str(args, 1, ctx)?.unwrap_or_else(|| ",".to_string());
+            let last_len = var_eval::var_last_length(vref, ctx)? as i64;
+            let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            let default_count = last_len - start;
+            let count = opt_int(args, 3, ctx)?.unwrap_or(default_count);
+            if count < 0 {
+                return Err(EmueraError::code(format!(
+                    "STRJOIN関数の4番目の引数({count})に負の値が指定されました"
+                )));
+            }
+            let end = start + count;
+            var_eval::check_array_range(vref, &prefix, start, end, "STRJOIN", 3, 4, ctx)?;
+            let joined = var_eval::get_joined_str(vref, &prefix, &delimiter, start, count, ctx)?;
+            Ok(Value::Str(joined))
+        }
+        BuiltinMethodId::BarStr => {
+            let val = eval_int_arg(args, 0, ctx)?;
+            let max = eval_int_arg(args, 1, ctx)?;
+            let len = eval_int_arg(args, 2, ctx)?;
+            if max <= 0 {
+                return Err(EmueraError::code("BARの最大値に0以下の値が指定されました"));
+            }
+            if len <= 0 {
+                return Err(EmueraError::code("BARの長さに0以下の値が指定されました"));
+            }
+            let len_u = len as usize;
+            let filled = if val <= 0 {
+                0
+            } else if val >= max {
+                len_u
+            } else {
+                ((val as i128 * len as i128) / max as i128) as usize
+            };
+            let empty = len_u.saturating_sub(filled);
+            let mut bar = String::with_capacity(len_u + 2);
+            bar.push('[');
+            for _ in 0..filled {
+                bar.push(ctx.replace.bar_char1);
+            }
+            for _ in 0..empty {
+                bar.push(ctx.replace.bar_char2);
+            }
+            bar.push(']');
+            Ok(Value::Str(bar))
+        }
+        BuiltinMethodId::MoneyStr => {
+            let money = eval_int_arg(args, 0, ctx)?;
+            let num_str = if let Some(fmt) = opt_str(args, 1, ctx)? {
+                format_int_dotnet(money, &fmt)?
+            } else {
+                money.to_string()
+            };
+            let out = if ctx.replace.money_first {
+                format!("{}{num_str}", ctx.replace.money_label)
+            } else {
+                format!("{num_str}{}", ctx.replace.money_label)
+            };
+            Ok(Value::Str(out))
+        }
+        BuiltinMethodId::HtmlEscape => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(html_escape(&s)))
+        }
+        BuiltinMethodId::HtmlToPlainText => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Str(html_to_plain_text(&s)))
+        }
+        _ => Err(EmueraError::exe("string::eval called with non-string method")),
+    }
+}
+
+fn eval_int_arg(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<i64, EmueraError> {
+    eval_int(args[idx].as_ref().unwrap(), ctx)
+}
+
+fn eval_str_arg(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<String, EmueraError> {
+    eval_str(args[idx].as_ref().unwrap(), ctx)
+}
+
+fn opt_int(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Option<i64>, EmueraError> {
+    match args.get(idx).and_then(|a| a.as_ref()) {
+        Some(e) => Ok(Some(eval_int(e, ctx)?)),
+        None => Ok(None),
+    }
+}
+
+fn opt_str(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Option<String>, EmueraError> {
+    match args.get(idx).and_then(|a| a.as_ref()) {
+        Some(e) => Ok(Some(eval_str(e, ctx)?)),
+        None => Ok(None),
+    }
+}
+
+fn substring_utf16(s: &str, start: i64, len: i64) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if start >= units.len() as i64 || len == 0 {
+        return String::new();
+    }
+    let start_u = start.max(0) as usize;
+    let end_u = if len < 0 {
+        units.len()
+    } else {
+        start_u.saturating_add(len as usize).min(units.len())
+    };
+    String::from_utf16_lossy(&units[start_u..end_u])
+}
+
+fn strfind_utf16(hay: &str, needle: &str, start_u16: usize) -> i64 {
+    let hay_units: Vec<u16> = hay.encode_utf16().collect();
+    if start_u16 > hay_units.len() {
+        return -1;
+    }
+    if needle.is_empty() {
+        return start_u16 as i64;
+    }
+    let needle_units: Vec<u16> = needle.encode_utf16().collect();
+    if start_u16 + needle_units.len() > hay_units.len() {
+        return -1;
+    }
+    for pos in start_u16..=hay_units.len() - needle_units.len() {
+        if hay_units[pos..pos + needle_units.len()] == needle_units[..] {
+            return pos as i64;
+        }
+    }
+    -1
+}
+
+fn adapt_dotnet_replacement(rep: &str) -> Cow<'_, str> {
+    if !rep.contains('$') {
+        return Cow::Borrowed(rep);
+    }
+    let mut out = String::with_capacity(rep.len());
+    let mut chars = rep.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            match chars.peek().copied() {
+                Some('$') => {
+                    chars.next();
+                    out.push_str("$$");
+                }
+                Some('&') => {
+                    chars.next();
+                    out.push_str("$0");
+                }
+                _ => out.push('$'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn regex_escape_dotnet(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '*' | '+' | '?' | '|' | '{' | '[' | '(' | ')' | '^' | '$' | '.' | '#' | ' ' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn html_to_plain_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if c == '<' {
+            let tag_start = idx + 1;
+            let mut quote: Option<char> = None;
+            let mut tag_end = None;
+            for (j, tc) in chars.by_ref() {
+                if let Some(q) = quote {
+                    if tc == q {
+                        quote = None;
+                    }
+                } else if tc == '\'' || tc == '"' {
+                    quote = Some(tc);
+                } else if tc == '>' {
+                    tag_end = Some(j);
+                    break;
+                }
+            }
+            if let Some(end) = tag_end {
+                let inner = s[tag_start..end].trim();
+                let name = inner
+                    .trim_start_matches('/')
+                    .split(|ch: char| ch.is_whitespace() || ch == '/')
+                    .next()
+                    .unwrap_or("");
+                if name.eq_ignore_ascii_case("br") {
+                    out.push('\n');
+                }
+            } else {
+                out.push('<');
+                out.push_str(&s[tag_start..]);
+                break;
+            }
+        } else if c == '&' {
+            let rest = &s[idx..];
+            if let Some(semi) = rest.find(';') {
+                let entity = &rest[1..semi];
+                if let Some(decoded) = decode_html_entity(entity) {
+                    out.push(decoded);
+                    for _ in 0..semi {
+                        chars.next();
+                    }
+                    continue;
+                }
+            }
+            out.push('&');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn decode_html_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{00A0}'),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+        }
+        _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_int_dotnet(val: i64, fmt: &str) -> Result<String, EmueraError> {
+    if fmt.is_empty() {
+        return Ok(val.to_string());
+    }
+    // Standard single-letter + optional precision format specifiers (e.g. D4, X8, N0, F2, G)
+    let first = fmt.as_bytes()[0] as char;
+    let rest = &fmt[first.len_utf8()..];
+    if first.is_ascii_alphabetic()
+        && (rest.is_empty() || (rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit())))
+    {
+        let prec: Option<usize> = if rest.is_empty() {
+            None
+        } else {
+            Some(
+                rest.parse::<usize>()
+                    .map_err(|_| EmueraError::code(format!("不正な書式指定子です: {fmt}")))?,
+            )
+        };
+        let abs_u = val.unsigned_abs();
+        let sign = if val < 0 { "-" } else { "" };
+        return match first {
+            'd' | 'D' => {
+                let width = prec.unwrap_or(1);
+                Ok(format!("{sign}{abs_u:0width$}"))
+            }
+            'x' => {
+                let width = prec.unwrap_or(1);
+                Ok(format!("{:0width$x}", val as u64))
+            }
+            'X' => {
+                let width = prec.unwrap_or(1);
+                Ok(format!("{:0width$X}", val as u64))
+            }
+            'g' | 'G' => Ok(val.to_string()),
+            'f' | 'F' => {
+                let p = prec.unwrap_or(2);
+                if p == 0 {
+                    Ok(val.to_string())
+                } else {
+                    Ok(format!("{val}.{}", "0".repeat(p)))
+                }
+            }
+            'n' | 'N' => {
+                let p = prec.unwrap_or(2);
+                let grouped = group_digits(&abs_u.to_string());
+                if p == 0 {
+                    Ok(format!("{sign}{grouped}"))
+                } else {
+                    Ok(format!("{sign}{grouped}.{}", "0".repeat(p)))
+                }
+            }
+            'e' | 'E' => {
+                let p = prec.unwrap_or(6);
+                let f = val as f64;
+                if first == 'e' {
+                    Ok(format!("{f:.p$e}"))
+                } else {
+                    Ok(format!("{f:.p$E}"))
+                }
+            }
+            'p' | 'P' => {
+                let p = prec.unwrap_or(2);
+                let pct = val.saturating_mul(100);
+                let grouped = group_digits(&pct.unsigned_abs().to_string());
+                let psign = if pct < 0 { "-" } else { "" };
+                if p == 0 {
+                    Ok(format!("{psign}{grouped} %"))
+                } else {
+                    Ok(format!("{psign}{grouped}.{} %", "0".repeat(p)))
+                }
+            }
+            'c' | 'C' => {
+                let p = prec.unwrap_or(0);
+                let grouped = group_digits(&abs_u.to_string());
+                if p == 0 {
+                    Ok(format!("{sign}{grouped}"))
+                } else {
+                    Ok(format!("{sign}{grouped}.{}", "0".repeat(p)))
+                }
+            }
+            _ => Err(EmueraError::code(format!("不正な標準数値書式文字列です: {fmt}"))),
+        };
+    }
+
+    Ok(format_custom_dotnet(val, fmt))
+}
+
+fn group_digits(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn split_format_sections(fmt: &str) -> Vec<&str> {
+    let mut sections = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, c) in fmt.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if c == ';' {
+            sections.push(&fmt[start..idx]);
+            start = idx + 1;
+            if sections.len() == 2 {
+                break;
+            }
+        }
+    }
+    sections.push(&fmt[start..]);
+    sections
+}
+
+#[derive(Clone)]
+enum FmtTok {
+    DigitZero,
+    DigitSharp,
+    Comma,
+    Literal(char),
+}
+
+fn format_custom_dotnet(val: i64, fmt: &str) -> String {
+    let sections = split_format_sections(fmt);
+    let (section, emit_minus) = match sections.len() {
+        1 => (sections[0], val < 0),
+        2 => {
+            if val < 0 {
+                (sections[1], false)
+            } else {
+                (sections[0], false)
+            }
+        }
+        _ => {
+            if val > 0 {
+                (sections[0], false)
+            } else if val < 0 {
+                (sections[1], false)
+            } else {
+                (sections[2], false)
+            }
+        }
+    };
+    if section.is_empty() && sections.len() > 1 {
+        return String::new();
+    }
+
+    let mut scale_div = 1i128;
+    let mut scale_mul = 1i128;
+    let mut int_tokens: Vec<FmtTok> = Vec::new();
+    let mut frac_tokens: Vec<FmtTok> = Vec::new();
+    let mut in_frac = false;
+    let mut seen_dot = false;
+    let mut chars = section.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next_c) = chars.next() {
+                    let t = FmtTok::Literal(next_c);
+                    if in_frac {
+                        frac_tokens.push(t);
+                    } else {
+                        int_tokens.push(t);
+                    }
+                }
+            }
+            '\'' | '"' => {
+                for qc in chars.by_ref() {
+                    if qc == c {
+                        break;
+                    }
+                    let t = FmtTok::Literal(qc);
+                    if in_frac {
+                        frac_tokens.push(t);
+                    } else {
+                        int_tokens.push(t);
+                    }
+                }
+            }
+            '.' if !seen_dot => {
+                seen_dot = true;
+                in_frac = true;
+            }
+            '0' => {
+                if in_frac {
+                    frac_tokens.push(FmtTok::DigitZero);
+                } else {
+                    int_tokens.push(FmtTok::DigitZero);
+                }
+            }
+            '#' => {
+                if in_frac {
+                    frac_tokens.push(FmtTok::DigitSharp);
+                } else {
+                    int_tokens.push(FmtTok::DigitSharp);
+                }
+            }
+            ',' if !in_frac => int_tokens.push(FmtTok::Comma),
+            '%' => {
+                scale_mul = scale_mul.saturating_mul(100);
+                let t = FmtTok::Literal('%');
+                if in_frac {
+                    frac_tokens.push(t);
+                } else {
+                    int_tokens.push(t);
+                }
+            }
+            '‰' => {
+                scale_mul = scale_mul.saturating_mul(1000);
+                let t = FmtTok::Literal('‰');
+                if in_frac {
+                    frac_tokens.push(t);
+                } else {
+                    int_tokens.push(t);
+                }
+            }
+            _ => {
+                let t = FmtTok::Literal(c);
+                if in_frac {
+                    frac_tokens.push(t);
+                } else {
+                    int_tokens.push(t);
+                }
+            }
+        }
+    }
+
+    // Trailing commas immediately after the last integer digit placeholder divide by 1000 each
+    let last_digit_idx = int_tokens
+        .iter()
+        .rposition(|t| matches!(t, FmtTok::DigitZero | FmtTok::DigitSharp));
+    let mut use_grouping = false;
+    if let Some(last_d) = last_digit_idx {
+        let mut i = int_tokens.len();
+        while i > 0 {
+            i -= 1;
+            if matches!(int_tokens[i], FmtTok::Comma) {
+                if i > last_d {
+                    scale_div = scale_div.saturating_mul(1000);
+                    int_tokens.remove(i);
+                } else if int_tokens[..i]
+                    .iter()
+                    .any(|t| matches!(t, FmtTok::DigitZero | FmtTok::DigitSharp))
+                {
+                    use_grouping = true;
+                    int_tokens.remove(i);
+                }
+            }
+        }
+    }
+
+    let scaled = ((val.abs() as i128).saturating_mul(scale_mul)) / scale_div;
+    let total_int_slots = int_tokens
+        .iter()
+        .filter(|t| matches!(t, FmtTok::DigitZero | FmtTok::DigitSharp))
+        .count();
+    let has_any_digit_slot = total_int_slots > 0
+        || frac_tokens
+            .iter()
+            .any(|t| matches!(t, FmtTok::DigitZero | FmtTok::DigitSharp));
+
+    let digit_chars: Vec<char> = if scaled == 0
+        && !int_tokens.iter().any(|t| matches!(t, FmtTok::DigitZero))
+    {
+        Vec::new()
+    } else {
+        scaled.to_string().chars().collect()
+    };
+
+    let mut out = String::new();
+    if emit_minus {
+        out.push('-');
+    }
+
+    if !has_any_digit_slot {
+        for t in &int_tokens {
+            if let FmtTok::Literal(ch) = t {
+                out.push(*ch);
+            }
+        }
+        return out;
+    }
+
+    // Overflow prefix when digits exceed slot count
+    let extra_digits = digit_chars.len().saturating_sub(total_int_slots);
+    let mut int_rev_buf: Vec<char> = Vec::new();
+    let mut group_counter = 0usize;
+    let mut d_pos = digit_chars.len();
+    let mut slot_remaining = total_int_slots;
+
+    let push_grouped = |buf: &mut Vec<char>, ch: char, count: &mut usize| {
+        if use_grouping && *count > 0 && (*count).is_multiple_of(3) {
+            buf.push(',');
+        }
+        buf.push(ch);
+        *count += 1;
+    };
+
+    for t in int_tokens.iter().rev() {
+        match t {
+            FmtTok::DigitZero => {
+                let ch = if d_pos > extra_digits {
+                    d_pos -= 1;
+                    digit_chars[d_pos]
+                } else {
+                    '0'
+                };
+                push_grouped(&mut int_rev_buf, ch, &mut group_counter);
+                slot_remaining -= 1;
+                if slot_remaining == 0 && extra_digits > 0 {
+                    for &ed in digit_chars[..extra_digits].iter().rev() {
+                        push_grouped(&mut int_rev_buf, ed, &mut group_counter);
+                    }
+                }
+            }
+            FmtTok::DigitSharp => {
+                if d_pos > extra_digits {
+                    d_pos -= 1;
+                    push_grouped(&mut int_rev_buf, digit_chars[d_pos], &mut group_counter);
+                }
+                slot_remaining -= 1;
+                if slot_remaining == 0 && extra_digits > 0 {
+                    for &ed in digit_chars[..extra_digits].iter().rev() {
+                        push_grouped(&mut int_rev_buf, ed, &mut group_counter);
+                    }
+                }
+            }
+            FmtTok::Comma => {
+                int_rev_buf.push(',');
+            }
+            FmtTok::Literal(ch) => {
+                int_rev_buf.push(*ch);
+            }
+        }
+    }
+    for ch in int_rev_buf.into_iter().rev() {
+        out.push(ch);
+    }
+
+    if seen_dot {
+        let has_frac_zero = frac_tokens
+            .iter()
+            .any(|t| matches!(t, FmtTok::DigitZero));
+        if has_frac_zero {
+            out.push('.');
+        }
+        for t in &frac_tokens {
+            match t {
+                FmtTok::DigitZero => out.push('0'),
+                FmtTok::DigitSharp => {}
+                FmtTok::Literal(ch) => out.push(*ch),
+                FmtTok::Comma => {}
+            }
+        }
+    }
+
+    out
+}

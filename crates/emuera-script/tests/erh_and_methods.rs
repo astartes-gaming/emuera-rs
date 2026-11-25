@@ -1,0 +1,654 @@
+use emuera_core::{
+    Config, DiagnosticSink, EmueraError, LexAnalyzeFlag, LexEndWith, LexOptions,
+    LexicalAnalyzer, RenameMap, ReplaceConfig, Sfmt19937, StringStream, UseLanguage,
+    Warning, WarningLevel, encode_era_str,
+};
+use emuera_data::{ConstantData, GameBase, VariableCode, VariableData};
+use emuera_script::{
+    ConsoleQuery, EvalContext, HeaderFileLoader, HeaderLoadResult, HeadlessConsoleQuery,
+    IdentifierDictionary, ParseContext, Value, eval_case_match, eval_expr, eval_str_form,
+    parse_case_expressions, parse_expression_str, parse_str_form_str, restructure,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestEnv {
+    dir: PathBuf,
+    config: Config,
+    replace: ReplaceConfig,
+    constant: ConstantData,
+    var_data: VariableData,
+    idents: IdentifierDictionary,
+    rng: Sfmt19937,
+    diag: DiagnosticSink,
+    header_res: HeaderLoadResult,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl TestEnv {
+    fn new(name: &str, extra_erh: Option<(&str, &str)>) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("emuera_script_{name}_{nanos}_{seq}"));
+        let csv = dir.join("csv");
+        let erb = dir.join("erb");
+        std::fs::create_dir_all(&csv).unwrap();
+        std::fs::create_dir_all(&erb).unwrap();
+
+        std::fs::write(
+            csv.join("_fixed.config"),
+            encode_era_str(
+                "大文字小文字の違いを無視する:YES\r\n全角スペースをホワイトスペースに含める:YES\r\nセーブフォルダを使う:YES\r\n",
+                false,
+                UseLanguage::Japanese,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("_Replace.csv"),
+            encode_era_str(
+                "お金の単位,円\r\n単位の位置,後\r\nBARの文字1,*\r\nBARの文字2,.\r\nEXPLVの初期値,0/10/50/200\r\nPALAMLVの初期値,0/100/500/3000\r\n",
+                false,
+                UseLanguage::Japanese,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("GAMEBASE.CSV"),
+            encode_era_str(
+                "コード,777\r\nバージョン,2400\r\nタイトル,ScriptTest\r\n",
+                false,
+                UseLanguage::Japanese,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("ABL.CSV"),
+            encode_era_str("0,技巧\r\n1,感覚\r\n2,会話\r\n", false, UseLanguage::Japanese),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("BASE.CSV"),
+            encode_era_str("0,体力\r\n1,気力\r\n", false, UseLanguage::Japanese),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("TALENT.CSV"),
+            encode_era_str("0,処女\r\n10,勇敢\r\n", false, UseLanguage::Japanese),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("EXP.CSV"),
+            encode_era_str("0,戦闘経験\r\n", false, UseLanguage::Japanese),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("MARK.CSV"),
+            encode_era_str("0,屈服刻印\r\n", false, UseLanguage::Japanese),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("CFLAG.CSV"),
+            encode_era_str("0,SPフラグ\r\n1,好感度\r\n", false, UseLanguage::Japanese),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("Chara0.csv"),
+            encode_era_str(
+                "番号,0\r\n名前,博麗 霊夢\r\n呼び名,れいむ\r\n基礎,0,1500\r\n基礎,1,1000\r\n能力,0,3\r\n能力,1,5\r\n素質,10,1\r\n経験,0,60\r\nCFLAG,1,500\r\nCSTR,0,巫女\r\n",
+                false,
+                UseLanguage::Japanese,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("Chara1.csv"),
+            encode_era_str(
+                "番号,1\r\n名前,十六夜 咲夜\r\n呼び名,咲夜\r\nあだ名,メイド長\r\n主人の呼び方,お嬢様\r\n基礎,0,1200\r\n能力,0,7\r\n能力,1,2\r\nCFLAG,1,900\r\n",
+                false,
+                UseLanguage::Japanese,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            csv.join("Chara2.csv"),
+            encode_era_str(
+                "番号,2\r\n名前,SP咲夜\r\n呼び名,SP咲夜\r\nCFLAG,0,1\r\nCFLAG,1,999\r\n",
+                false,
+                UseLanguage::Japanese,
+            ),
+        )
+        .unwrap();
+
+        if let Some((erh_name, erh_src)) = extra_erh {
+            std::fs::write(
+                erb.join(erh_name),
+                encode_era_str(erh_src, true, UseLanguage::Japanese),
+            )
+            .unwrap();
+        }
+
+        let mut diag = DiagnosticSink::new(1, false);
+        let config = Config::load_from_dir(&dir, &csv, false, &mut diag).unwrap();
+        diag.min_level = config.display_warning_level;
+        let mut replace = ReplaceConfig::default();
+        replace
+            .load_from_file(&csv.join("_Replace.csv"), config.use_language, &mut diag)
+            .unwrap();
+        let rename = RenameMap::default();
+        let game_base = GameBase::load_from_csv(&csv.join("GAMEBASE.CSV"), &config, &mut diag).unwrap();
+        let constant = ConstantData::load_data(&csv, &config, &mut diag).unwrap();
+        let mut var_data = VariableData::new(game_base, &constant, &replace);
+        let mut idents = IdentifierDictionary::new(&config, &constant);
+        let header_res = HeaderFileLoader::load_header_files(
+            &erb,
+            &config,
+            &replace,
+            &rename,
+            &constant,
+            &mut var_data,
+            &mut idents,
+            &mut diag,
+        )
+        .unwrap();
+
+        // Chara 0 = 霊夢 (idx 0), Chara 1 = 咲夜 (idx 1)
+        var_data
+            .add_character_from_template(0, &constant, &replace)
+            .unwrap();
+        var_data
+            .add_character_from_template(1, &constant, &replace)
+            .unwrap();
+
+        Self {
+            dir,
+            config,
+            replace,
+            constant,
+            var_data,
+            idents,
+            rng: Sfmt19937::from_seed(12345),
+            diag,
+            header_res,
+        }
+    }
+
+    fn eval(&mut self, src: &str) -> Result<Value, EmueraError> {
+        let mut console = HeadlessConsoleQuery::default();
+        self.eval_with_console(src, &mut console)
+    }
+
+    fn eval_with_console(
+        &mut self,
+        src: &str,
+        console: &mut dyn ConsoleQuery,
+    ) -> Result<Value, EmueraError> {
+        let ast = {
+            let mut pctx = ParseContext {
+                config: &self.config,
+                constant: &self.constant,
+                idents: &self.idents,
+                diag: &mut self.diag,
+                allow_private_vars: None,
+                position: None,
+            };
+            parse_expression_str(src, &mut pctx)?
+        };
+        let mut ectx = EvalContext {
+            config: &self.config,
+            replace: &self.replace,
+            constant: &self.constant,
+            vars: &mut self.var_data,
+            rng: &mut self.rng,
+            idents: &self.idents,
+            diag: &mut self.diag,
+            console,
+            user_methods: None,
+            current_function_key: None,
+            game_dir: Some(&self.dir),
+            position: None,
+        };
+        let folded = restructure(ast, &mut ectx)?;
+        eval_expr(&folded, &mut ectx)
+    }
+
+    fn eval_int(&mut self, src: &str) -> i64 {
+        self.eval(src).unwrap().as_int().unwrap()
+    }
+
+    fn eval_str(&mut self, src: &str) -> String {
+        self.eval(src).unwrap().into_str().unwrap()
+    }
+
+    fn eval_strform(&mut self, src: &str) -> String {
+        let sf = {
+            let mut pctx = ParseContext {
+                config: &self.config,
+                constant: &self.constant,
+                idents: &self.idents,
+                diag: &mut self.diag,
+                allow_private_vars: None,
+                position: None,
+            };
+            parse_str_form_str(src, &mut pctx).unwrap()
+        };
+        let mut console = HeadlessConsoleQuery::default();
+        let mut ectx = EvalContext {
+            config: &self.config,
+            replace: &self.replace,
+            constant: &self.constant,
+            vars: &mut self.var_data,
+            rng: &mut self.rng,
+            idents: &self.idents,
+            diag: &mut self.diag,
+            console: &mut console,
+            user_methods: None,
+            current_function_key: None,
+            game_dir: Some(&self.dir),
+            position: None,
+        };
+        eval_str_form(&sf, &mut ectx).unwrap()
+    }
+
+    fn drain_warnings(&mut self) -> Vec<Warning> {
+        self.diag.drain()
+    }
+}
+
+struct MockConsole;
+impl ConsoleQuery for MockConsole {
+    fn font(&self, _config: &Config) -> String {
+        "Test Gothic".to_string()
+    }
+    fn chk_font(&self, name: &str) -> i64 {
+        i64::from(name == "Test Gothic")
+    }
+    fn current_align(&self) -> &'static str {
+        "CENTER"
+    }
+    fn current_redraw(&self) -> i64 {
+        0
+    }
+    fn mouse_skip(&self) -> bool {
+        true
+    }
+    fn client_width(&self, _config: &Config) -> i64 {
+        1280
+    }
+}
+
+#[test]
+fn operators_precedence_short_circuit_inc_dec_and_min_neg() {
+    let mut env = TestEnv::new("ops", None);
+    assert_eq!(env.eval_int("1 + 2 * 3 - (4 << 1)"), -1);
+    assert_eq!(env.eval_int("(10 > 3 && 5 <= 5) ? 42 # 99"), 42);
+    assert_eq!(env.eval_str("\"abc\" + \"def\""), "abcdef");
+    assert_eq!(env.eval_str("\"ha\" * 3"), "hahaha");
+    // Fixed v24 string comparison (>= and <=)
+    assert_eq!(env.eval_int("\"b\" >= \"b\""), 1);
+    assert_eq!(env.eval_int("\"a\" <= \"b\""), 1);
+    assert_eq!(env.eval_int("\"c\" <= \"b\""), 0);
+
+    // Pre/post ++/-- and short-circuit on FLAG:0
+    env.var_data.int_1d_mut(VariableCode::FLAG)[0] = 5;
+    assert_eq!(env.eval_int("0 && (++FLAG:0)"), 0);
+    assert_eq!(env.var_data.int_1d(VariableCode::FLAG)[0], 5);
+    assert_eq!(env.eval_int("1 || (++FLAG:0)"), 1);
+    assert_eq!(env.var_data.int_1d(VariableCode::FLAG)[0], 5);
+    assert_eq!(env.eval_int("1 ? 7 # (++FLAG:0)"), 7);
+    assert_eq!(env.var_data.int_1d(VariableCode::FLAG)[0], 5);
+    assert_eq!(env.eval_int("FLAG:0++"), 5);
+    assert_eq!(env.eval_int("++FLAG:0"), 7);
+    assert_eq!(env.eval_int("FLAG:0--"), 7);
+    assert_eq!(env.eval_int("--FLAG:0"), 5);
+
+    // v16: negating i64::MIN wraps and emits warning
+    env.var_data.int_1d_mut(VariableCode::FLAG)[1] = i64::MIN;
+    let neg_min = env.eval_int("-FLAG:1");
+    assert_eq!(neg_min, i64::MIN);
+    assert!(env.drain_warnings().iter().any(|w| w.level == WarningLevel::Warn));
+}
+
+#[test]
+fn strform_width_ternary_and_triple_symbols() {
+    let mut env = TestEnv::new("strform", None);
+    // TARGET = 1 (咲夜), MASTER = 0 (れいむ), PLAYER = 0, ASSI = 1 (十六夜 咲夜)
+    env.var_data.int_1d_mut(VariableCode::TARGET)[0] = 1;
+    env.var_data.int_1d_mut(VariableCode::MASTER)[0] = 0;
+    env.var_data.int_1d_mut(VariableCode::PLAYER)[0] = 0;
+    env.var_data.int_1d_mut(VariableCode::ASSI)[0] = 1;
+    env.var_data.int_1d_mut(VariableCode::FLAG)[0] = 12;
+
+    assert_eq!(env.eval_strform("[{FLAG:0, 4, RIGHT}]"), "[  12]");
+    assert_eq!(env.eval_strform("[{FLAG:0, 4, LEFT}]"), "[12  ]");
+    // "咲夜" has Shift_JIS width 4 -> width 8 RIGHT = 4 spaces + "咲夜"
+    assert_eq!(env.eval_strform("[%CALLNAME:TARGET, 8, RIGHT%]"), "[    咲夜]");
+    assert_eq!(env.eval_strform("[%CALLNAME:TARGET, 8, LEFT%]"), "[咲夜    ]");
+    assert_eq!(
+        env.eval_strform("\\@ FLAG:0 > 10 ? 多い # 少ない \\@"),
+        "多い"
+    );
+    assert_eq!(
+        env.eval_strform("\\@ FLAG:0 < 10 ? 多い # 少ない \\@"),
+        "少ない"
+    );
+    assert_eq!(
+        env.eval_strform("*** / +++ / === / /// / $$$"),
+        "十六夜 咲夜 / れいむ / れいむ / 十六夜 咲夜 / 咲夜"
+    );
+}
+
+#[test]
+fn case_expressions_and_variable_str_arg_term() {
+    let mut env = TestEnv::new("case_and_strarg", None);
+    let opts = LexOptions {
+        system_allow_full_space: true,
+        system_ignore_triple_symbol: false,
+        debug_mode: false,
+        use_macro: env.idents.use_macro(),
+        has_rename_dic: false,
+    };
+
+    let parse_cases = |env: &mut TestEnv, line: &str| {
+        let mut st = StringStream::new(line);
+        let mut wc = LexicalAnalyzer::analyse(
+            &mut st,
+            LexEndWith::EoL,
+            LexAnalyzeFlag::ALLOW_SINGLE_QUOTATION_STR,
+            &opts,
+            &env.idents,
+            Some((&mut env.diag, None)),
+        )
+        .unwrap();
+        let mut pctx = ParseContext {
+            config: &env.config,
+            constant: &env.constant,
+            idents: &env.idents,
+            diag: &mut env.diag,
+            allow_private_vars: None,
+            position: None,
+        };
+        parse_case_expressions(&mut wc, &mut pctx).unwrap()
+    };
+
+    let int_cases = parse_cases(&mut env, "1, 3 TO 5, IS >= 10");
+    let str_cases = parse_cases(&mut env, "\"apple\", \"c\" TO \"f\", IS >= \"x\"");
+
+    let mut console = HeadlessConsoleQuery::default();
+    let mut ectx = EvalContext {
+        config: &env.config,
+        replace: &env.replace,
+        constant: &env.constant,
+        vars: &mut env.var_data,
+        rng: &mut env.rng,
+        idents: &env.idents,
+        diag: &mut env.diag,
+        console: &mut console,
+        user_methods: None,
+        current_function_key: None,
+        game_dir: Some(&env.dir),
+        position: None,
+    };
+
+    assert!(eval_case_match(&Value::Int(4), &int_cases[1], &mut ectx).unwrap());
+    assert!(eval_case_match(&Value::Int(12), &int_cases[2], &mut ectx).unwrap());
+    assert!(!eval_case_match(&Value::Int(2), &int_cases[0], &mut ectx).unwrap());
+    assert!(eval_case_match(&Value::Str("dog".into()), &str_cases[1], &mut ectx).unwrap());
+    assert!(eval_case_match(&Value::Str("zoo".into()), &str_cases[2], &mut ectx).unwrap());
+
+    // VariableStrArgTerm: static keyword `ABL:0:技巧` and dynamic `ABL:0:(RESULTS:0)`
+    drop(ectx);
+    assert_eq!(env.eval_int("ABL:0:技巧"), 3);
+    env.var_data.str_1d_mut(VariableCode::RESULTS)[0] = Some("感覚".to_string());
+    assert_eq!(env.eval_int("ABL:0:(RESULTS:0)"), 5);
+}
+
+#[test]
+fn erh_loader_macros_chaining_forward_dim_and_v7_error() {
+    let erh = concat!(
+        "#DIM SAVEDATA FORWARD_ARR, SIZE_CONST\r\n",
+        "#DIM CONST SIZE_CONST = 4\r\n",
+        "#DIM CHARADATA CHARA_SCORE, 3\r\n",
+        "#DIMS GLOBAL GLOBAL_TAG = \"alpha\", \"beta\"\r\n",
+        "#DIM GRID, 2, 3\r\n",
+        "#DEFINE GRID_ROW0 GRID:0\r\n",
+    );
+    let mut env = TestEnv::new("erh_ok", Some(("test.erh", erh)));
+    assert!(!env.header_res.had_error);
+    assert_eq!(env.header_res.files_loaded, 1);
+    assert_eq!(env.eval_int("VARSIZE(\"FORWARD_ARR\", 0)"), 4);
+    assert_eq!(env.eval_int("SIZE_CONST"), 4);
+    assert_eq!(env.eval_str("GLOBAL_TAG:1"), "beta");
+    // Macro chaining: GRID_ROW0:2 -> GRID:0:2
+    assert_eq!(env.eval_int("++GRID_ROW0:2"), 1);
+    assert_eq!(env.eval_int("GRID:0:2"), 1);
+    // Chara user var expanded for already-loaded characters
+    assert_eq!(env.eval_int("CHARA_SCORE:1:2"), 0);
+
+    // v7 error propagation: deferred #DIM fails on undefined constant -> had_error == true
+    let bad_erh = "#DIM BAD_ARR, NO_SUCH_CONST\r\n";
+    let env_bad = TestEnv::new("erh_bad", Some(("bad.erh", bad_erh)));
+    assert!(env_bad.header_res.had_error);
+}
+
+#[test]
+fn math_array_and_getnum_methods() {
+    let mut env = TestEnv::new(
+        "math",
+        Some((
+            "defs.erh",
+            "#DIM MY_ARR = 5, 10, 15, 10, 25\r\n#DIM BASE_NUM\r\n",
+        )),
+    );
+    assert_eq!(env.eval_int("ABS(-42)"), 42);
+    assert_eq!(env.eval_int("POWER(2, 10)"), 1024);
+    assert_eq!(env.eval_int("SQRT(81)"), 9);
+    assert_eq!(env.eval_int("CBRT(27)"), 3);
+    assert_eq!(env.eval_int("LOG10(1000)"), 3);
+    assert_eq!(env.eval_int("LOG(1)"), 0);
+    assert_eq!(env.eval_int("EXPONENT(0)"), 1);
+    assert_eq!(env.eval_int("SIGN(-99)"), -1);
+    assert_eq!(env.eval_int("LIMIT(120, 0, 100)"), 100);
+    assert_eq!(env.eval_int("MIN(9, 3, 7)"), 3);
+    assert_eq!(env.eval_int("MAX(9, 3, 7)"), 9);
+    assert_eq!(env.eval_int("GETBIT(0b1010, 3)"), 1);
+    assert_eq!(env.eval_int("INRANGE(5, 1, 5)"), 1);
+    assert_eq!(env.eval_int("SUMARRAY(MY_ARR, 1, 4)"), 35);
+    assert_eq!(env.eval_int("MATCH(MY_ARR, 10)"), 2);
+    assert_eq!(env.eval_int("MAXARRAY(MY_ARR)"), 25);
+    assert_eq!(env.eval_int("MINARRAY(MY_ARR)"), 5);
+    // INRANGEARRAY is half-open [min, max) in Emuera 1.824 (unlike closed INRANGE)
+    assert_eq!(env.eval_int("INRANGEARRAY(MY_ARR, 10, 15)"), 2);
+    assert_eq!(env.eval_int("INRANGEARRAY(MY_ARR, 10, 16)"), 3);
+    assert_eq!(env.eval_int("SUMCARRAY(ABL:1)"), 7);
+    assert_eq!(env.eval_int("SUMCARRAY(ABL:1, 0, 1)"), 5);
+    assert_eq!(env.eval_int("CMATCH(CFLAG:1, 900)"), 1);
+    assert_eq!(env.eval_int("GROUPMATCH(10, 1, 10, 2, 10)"), 2);
+    assert_eq!(env.eval_int("NOSAMES(1, 2, 3, 4)"), 1);
+    assert_eq!(env.eval_int("NOSAMES(1, 2, 1)"), 0);
+    assert_eq!(env.eval_int("ALLSAMES(7, 7, 7)"), 1);
+    assert_eq!(env.eval_int("GETPALAMLV(500, 3)"), 2);
+    assert_eq!(env.eval_int("GETEXPLV(50, 3)"), 2);
+    // v22/v23 GETNUM & GETNUMB including NAME -> -1
+    assert_eq!(env.eval_int("GETNUM(ABL, \"感覚\")"), 1);
+    assert_eq!(env.eval_int("GETNUMB(\"TALENT\", \"勇敢\")"), 10);
+    assert_eq!(env.eval_int("GETNUM(ABL, \"存在しない\")"), -1);
+    assert_eq!(env.eval_int("GETNUMB(\"FLAG\", \"NAME\")"), -1);
+}
+
+#[test]
+fn string_html_and_private_mod_string_methods() {
+    let mut env = TestEnv::new(
+        "str",
+        Some((
+            "s.erh",
+            "#DIM NUMS = 10, 20, 30\r\n#DIMS TAGS = \"a\", \"b\", \"c\"\r\n",
+        )),
+    );
+    assert_eq!(env.eval_int("STRLENS(\"あいA\")"), 5);
+    assert_eq!(env.eval_int("STRLENSU(\"あいA\")"), 3);
+    assert_eq!(env.eval_str("SUBSTRING(\"あいうえ\", 2, 4)"), "いう");
+    assert_eq!(env.eval_str("SUBSTRINGU(\"あいうえ\", 1, 2)"), "いう");
+    assert_eq!(env.eval_int("STRFIND(\"あいうあい\", \"い\", 3)"), 8);
+    assert_eq!(env.eval_int("STRFINDU(\"あいうあい\", \"い\", 2)"), 4);
+    assert_eq!(env.eval_int("STRCOUNT(\"a1b23c4\", \"\\\\d+\")"), 3);
+
+    // TOSTR standard + custom formats
+    assert_eq!(env.eval_str("TOSTR(42, \"D4\")"), "0042");
+    assert_eq!(env.eval_str("TOSTR(255, \"X4\")"), "00FF");
+    assert_eq!(env.eval_str("TOSTR(12345, \"N0\")"), "12,345");
+    assert_eq!(env.eval_str("TOSTR(7, \"000\")"), "007");
+    assert_eq!(env.eval_str("TOSTR(1234567, \"#,##0\")"), "1,234,567");
+    assert_eq!(env.eval_str("TOSTR(-5, \"+0;(-0);zero\")"), "(-5)");
+
+    assert_eq!(env.eval_int("TOINT(\"  -42 \")"), -42);
+    assert_eq!(env.eval_int("TOINT(\"abc\")"), 0);
+    assert_eq!(env.eval_str("TOUPPER(\"aBc\")"), "ABC");
+    assert_eq!(env.eval_str("TOLOWER(\"AbC\")"), "abc");
+    assert_eq!(env.eval_str("TOHALF(\"ＡＢ１２ガ\")"), "AB12ｶﾞ");
+    assert_eq!(env.eval_str("TOFULL(\"AB12ｶﾞ\")"), "ＡＢ１２ガ");
+    assert_eq!(env.eval_str("REPLACE(\"a12b\", \"(\\\\d+)\", \"[$&]\")"), "a[12]b");
+
+    // UNICODE (v6: control chars warn and return "")
+    assert_eq!(env.eval_str("UNICODE(0x3042)"), "あ");
+    assert_eq!(env.eval_str("UNICODE(1)"), "");
+    assert!(env.drain_warnings().iter().any(|w| w.level == WarningLevel::Warn));
+    assert_eq!(env.eval_int("UNICODEBYTE(\"あ\")"), 0x3042);
+    assert_eq!(env.eval_str("CONVERT(255, 16)"), "ff");
+
+    // ISNUMERIC v24 rejects fullwidth digits
+    assert_eq!(env.eval_int("ISNUMERIC(\"-123.45\")"), 1);
+    assert_eq!(env.eval_int("ISNUMERIC(\"１２３\")"), 0);
+    assert_eq!(env.eval_int("ISNUMERIC(\"abc\")"), 0);
+
+    assert_eq!(env.eval_str("ESCAPE(\"a+b?\")"), "a\\+b\\?");
+    assert_eq!(env.eval_int("ENCODETOUNI(\"あいう\", 1)"), 0x3044);
+    assert_eq!(env.eval_str("CHARATU(\"あいう\", 1)"), "い");
+
+    // STRFORM (v5/v5.1): evaluates non-const variable template dynamically
+    env.var_data.int_1d_mut(VariableCode::FLAG)[0] = 77;
+    env.var_data.str_1d_mut(VariableCode::RESULTS)[0] = Some("値={FLAG:0}".to_string());
+    assert_eq!(env.eval_str("STRFORM(RESULTS:0)"), "値=77");
+
+    // STRJOIN (v1/v5/v7.2/v10): user str/int arrays and CSV *NAME array
+    assert_eq!(env.eval_str("STRJOIN(TAGS, \"-\")"), "a-b-c");
+    assert_eq!(env.eval_str("STRJOIN(NUMS, \",\", 1, 2)"), "20,30");
+    assert_eq!(env.eval_str("STRJOIN(ABLNAME, \"/\", 0, 3)"), "技巧/感覚/会話");
+
+    assert_eq!(env.eval_str("BARSTR(3, 10, 5)"), "[*....]");
+    assert_eq!(env.eval_str("MONEYSTR(500, \"#,##0\")"), "500円");
+    assert_eq!(env.eval_str("HTML_ESCAPE(\"<a b='c'>&\")"), "&lt;a b=&apos;c&apos;&gt;&amp;");
+    assert_eq!(
+        env.eval_str("HTML_TOPLAINTEXT(\"<font color='#fff'>A&amp;B</font><br>C\")"),
+        "A&B\nC"
+    );
+}
+
+#[test]
+fn chara_csv_search_msort_system_and_console_methods() {
+    let erh = concat!(
+        "#DIM KEYS = 5000000000, 1000000000, 3000000000, 0\r\n",
+        "#DIMS VALS = \"fifty\", \"ten\", \"thirty\", \"unused\"\r\n",
+        "#DIMS WORDS = \"alpha\", \"beta_1\", \"beta_2\", \"gamma\"\r\n",
+    );
+    let mut env = TestEnv::new("chara_sys", Some(("m.erh", erh)));
+
+    // CSV & Chara
+    assert_eq!(env.eval_int("EXISTCSV(1)"), 1);
+    assert_eq!(env.eval_int("EXISTCSV(2)"), 1);
+    assert_eq!(env.eval_int("EXISTCSV(99)"), 0);
+    assert_eq!(env.eval_str("CSVNAME(1)"), "十六夜 咲夜");
+    assert_eq!(env.eval_str("CSVCALLNAME(1)"), "咲夜");
+    assert_eq!(env.eval_str("CSVNICKNAME(1)"), "メイド長");
+    assert_eq!(env.eval_str("CSVMASTERNAME(1)"), "お嬢様");
+    assert_eq!(env.eval_str("CSVCSTR(0, 0)"), "巫女");
+    assert_eq!(env.eval_int("CSVBASE(1, 0)"), 1200);
+    assert_eq!(env.eval_int("CSVABL(1, 0)"), 7);
+    assert_eq!(env.eval_int("GETCHARA(1)"), 1);
+    assert_eq!(env.eval_int("GETSPCHARA(1)"), -1);
+    assert_eq!(env.eval_int("FINDCHARA(ABL:0, 7)"), 1);
+    assert_eq!(env.eval_int("FINDLASTCHARA(CFLAG:1, 500)"), 0);
+    assert_eq!(env.eval_int("VARSIZE(\"KEYS\", 0)"), 4);
+    assert_eq!(env.eval_int("FINDELEMENT(WORDS, \"beta_.*\")"), 1);
+    assert_eq!(env.eval_int("FINDLASTELEMENT(WORDS, \"beta_.*\")"), 2);
+    assert_eq!(env.eval_int("FINDELEMENT(WORDS, \"beta\", 0, 4, 1)"), -1);
+
+    // ARRAYMSORT v9 (64-bit safe + lockstep reorder)
+    assert_eq!(env.eval_int("ARRAYMSORT(KEYS, VALS)"), 1);
+    assert_eq!(env.eval_int("KEYS:0"), 1_000_000_000);
+    assert_eq!(env.eval_str("VALS:0"), "ten");
+    assert_eq!(env.eval_str("VALS:1"), "thirty");
+    assert_eq!(env.eval_str("VALS:2"), "fifty");
+
+    // System, Colors, SAVETEXT/LOADTEXT v15 (\r stripped)
+    assert!(env.eval_int("PRINTCPERLINE()") > 0);
+    assert!(env.eval_int("PRINTCLENGTH()") > 0);
+    assert!(env.eval_int("SAVENOS()") >= 20);
+    assert!(env.eval_int("GETTIME()") > 20_200_101_000_000_000);
+    assert_eq!(env.eval_str("GETTIMES()").len(), 19);
+    assert!(env.eval_int("GETMILLISECOND()") > 0);
+    assert!(env.eval_int("GETSECOND()") > 0);
+    assert_eq!(env.eval_int("GETCONFIG(\"PRINTCを並べる数\")"), 3);
+    assert_eq!(env.eval_str("GETCONFIGS(\"お金の単位\")"), "円");
+    assert_eq!(env.eval_int("COLOR_FROMRGB(0x12, 0x34, 0x56)"), 0x123456);
+    assert_eq!(env.eval_int("COLOR_FROMNAME(\"Crimson\")"), 0xDC143C);
+    assert!(env.eval("COLOR_FROMNAME(\"Transparent\")").is_err());
+
+    assert_eq!(
+        env.eval_int("SAVETEXT(\"L1\" + UNICODE(13) + UNICODE(10) + \"L2\", 7, 1, 1)"),
+        1
+    );
+    assert_eq!(env.eval_str("LOADTEXT(7)"), "L1\nL2");
+
+    // ConsoleQuery + MOUSESKIP deprecation warning + Phase 6/7 NotImpl
+    let mut mock = MockConsole;
+    assert_eq!(
+        env.eval_with_console("GETDEFCOLOR()", &mut mock).unwrap(),
+        Value::Int((192 << 16) | (192 << 8) | 192)
+    );
+    assert_eq!(
+        env.eval_with_console("GETDEFBGCOLOR()", &mut mock).unwrap(),
+        Value::Int(0)
+    );
+    assert_eq!(
+        env.eval_with_console("GETFONT()", &mut mock).unwrap(),
+        Value::Str("Test Gothic".into())
+    );
+    assert_eq!(
+        env.eval_with_console("CHKFONT(\"Test Gothic\")", &mut mock).unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        env.eval_with_console("CURRENTALIGN()", &mut mock).unwrap(),
+        Value::Str("CENTER".into())
+    );
+    assert_eq!(
+        env.eval_with_console("CURRENTREDRAW()", &mut mock).unwrap(),
+        Value::Int(0)
+    );
+    assert_eq!(
+        env.eval_with_console("CLIENTWIDTH()", &mut mock).unwrap(),
+        Value::Int(1280)
+    );
+    assert_eq!(
+        env.eval_with_console("MOUSESKIP()", &mut mock).unwrap(),
+        Value::Int(1)
+    );
+    assert!(!env.drain_warnings().is_empty());
+
+    assert!(matches!(
+        env.eval("GCREATE(0, 100, 100)"),
+        Err(EmueraError::NotImpl { .. })
+    ));
+}

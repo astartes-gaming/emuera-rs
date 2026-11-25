@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/emuera-core",
     "crates/emuera-data",
+    "crates/emuera-script",
     "crates/emuera-cli",
 ]
 
@@ -13,7 +14,9 @@ license = "Zlib"
 
 [workspace.dependencies]
 bitflags = { version = "2", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 encoding_rs = "0.8"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

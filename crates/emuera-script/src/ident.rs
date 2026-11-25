@@ -1,0 +1,775 @@
+use crate::methods::id::{BUILTIN_METHODS, BuiltinMethodId};
+use crate::value::ValueType;
+use emuera_core::{Config, DefineMacro, EmueraError, MacroProvider, ScriptPosition};
+use emuera_data::{ConstantData, UserDefinedVarDef, UserDefinedVarStorage, VariableCode, VariableData};
+use std::collections::{HashMap, HashSet};
+
+const BAD_SYMBOL_AS_IDENTIFIER: &[char] = &[
+    '+', '-', '*', '/', '%', '=', '!', '<', '>', '|', '&', '^', '~', ' ', '　', '\t', '"', '(',
+    ')', '{', '}', '[', ']', ',', '.', ':', '\\', '@', '$', '#', '?', ';', '\'',
+];
+
+const RESERVED_WORDS: &[&str] = &[
+    "IS",
+    "TO",
+    "INT",
+    "STR",
+    "REFFUNC",
+    "STATIC",
+    "DYNAMIC",
+    "GLOBAL",
+    "PRIVATE",
+    "SAVEDATA",
+    "CHARADATA",
+    "REF",
+    "__DEBUG__",
+    "__SKIP__",
+    "_",
+];
+
+/// Every built-in instruction name registered in `FunctionIdentifier.cs` + `BuiltInFunctionCode.cs`.
+const BUILTIN_INSTRUCTIONS: &[&str] = &[
+    "SET",
+    "PRINT",
+    "PRINTL",
+    "PRINTW",
+    "PRINTV",
+    "PRINTVL",
+    "PRINTVW",
+    "PRINTS",
+    "PRINTSL",
+    "PRINTSW",
+    "PRINTFORM",
+    "PRINTFORML",
+    "PRINTFORMW",
+    "PRINTFORMS",
+    "PRINTFORMSL",
+    "PRINTFORMSW",
+    "PRINTK",
+    "PRINTKL",
+    "PRINTKW",
+    "PRINTVK",
+    "PRINTVKL",
+    "PRINTVKW",
+    "PRINTSK",
+    "PRINTSKL",
+    "PRINTSKW",
+    "PRINTFORMK",
+    "PRINTFORMKL",
+    "PRINTFORMKW",
+    "PRINTFORMSK",
+    "PRINTFORMSKL",
+    "PRINTFORMSKW",
+    "PRINTD",
+    "PRINTDL",
+    "PRINTDW",
+    "PRINTVD",
+    "PRINTVDL",
+    "PRINTVDW",
+    "PRINTSD",
+    "PRINTSDL",
+    "PRINTSDW",
+    "PRINTFORMD",
+    "PRINTFORMDL",
+    "PRINTFORMDW",
+    "PRINTFORMSD",
+    "PRINTFORMSDL",
+    "PRINTFORMSDW",
+    "PRINTSINGLE",
+    "PRINTSINGLEV",
+    "PRINTSINGLES",
+    "PRINTSINGLEFORM",
+    "PRINTSINGLEFORMS",
+    "PRINTSINGLEK",
+    "PRINTSINGLEVK",
+    "PRINTSINGLESK",
+    "PRINTSINGLEFORMK",
+    "PRINTSINGLEFORMSK",
+    "PRINTSINGLED",
+    "PRINTSINGLEVD",
+    "PRINTSINGLESD",
+    "PRINTSINGLEFORMD",
+    "PRINTSINGLEFORMSD",
+    "PRINTC",
+    "PRINTLC",
+    "PRINTFORMC",
+    "PRINTFORMLC",
+    "PRINTCK",
+    "PRINTLCK",
+    "PRINTFORMCK",
+    "PRINTFORMLCK",
+    "PRINTCD",
+    "PRINTLCD",
+    "PRINTFORMCD",
+    "PRINTFORMLCD",
+    "PRINTDATA",
+    "PRINTDATAL",
+    "PRINTDATAW",
+    "PRINTDATAK",
+    "PRINTDATAKL",
+    "PRINTDATAKW",
+    "PRINTDATAD",
+    "PRINTDATADL",
+    "PRINTDATADW",
+    "PRINTBUTTON",
+    "PRINTBUTTONC",
+    "PRINTBUTTONLC",
+    "PRINTPLAIN",
+    "PRINTPLAINFORM",
+    "PRINT_ABL",
+    "PRINT_TALENT",
+    "PRINT_MARK",
+    "PRINT_EXP",
+    "PRINT_PALAM",
+    "PRINT_ITEM",
+    "PRINT_SHOPITEM",
+    "DRAWLINE",
+    "BAR",
+    "BARL",
+    "TIMES",
+    "WAIT",
+    "INPUT",
+    "INPUTS",
+    "TINPUT",
+    "TINPUTS",
+    "TONEINPUT",
+    "TONEINPUTS",
+    "TWAIT",
+    "WAITANYKEY",
+    "FORCEWAIT",
+    "ONEINPUT",
+    "ONEINPUTS",
+    "CLEARLINE",
+    "REUSELASTLINE",
+    "AWAIT",
+    "UPCHECK",
+    "CUPCHECK",
+    "ADDCHARA",
+    "ADDSPCHARA",
+    "ADDDEFCHARA",
+    "ADDVOIDCHARA",
+    "DELCHARA",
+    "PUTFORM",
+    "QUIT",
+    "OUTPUTLOG",
+    "BEGIN",
+    "SAVEGAME",
+    "LOADGAME",
+    "SAVEDATA",
+    "LOADDATA",
+    "DELDATA",
+    "SAVEGLOBAL",
+    "LOADGLOBAL",
+    "RESETDATA",
+    "RESETGLOBAL",
+    "SIF",
+    "IF",
+    "ELSE",
+    "ELSEIF",
+    "ENDIF",
+    "SELECTCASE",
+    "CASE",
+    "CASEELSE",
+    "ENDSELECT",
+    "REPEAT",
+    "REND",
+    "FOR",
+    "NEXT",
+    "WHILE",
+    "WEND",
+    "DO",
+    "LOOP",
+    "CONTINUE",
+    "BREAK",
+    "RETURN",
+    "RETURNFORM",
+    "RETURNF",
+    "STRLEN",
+    "STRLENFORM",
+    "STRLENU",
+    "STRLENFORMU",
+    "SWAPCHARA",
+    "COPYCHARA",
+    "ADDCOPYCHARA",
+    "SPLIT",
+    "SETCOLOR",
+    "SETCOLORBYNAME",
+    "RESETCOLOR",
+    "SETBGCOLOR",
+    "SETBGCOLORBYNAME",
+    "RESETBGCOLOR",
+    "FONTBOLD",
+    "FONTITALIC",
+    "FONTREGULAR",
+    "SORTCHARA",
+    "FONTSTYLE",
+    "ALIGNMENT",
+    "CUSTOMDRAWLINE",
+    "DRAWLINEFORM",
+    "CLEARTEXTBOX",
+    "SETFONT",
+    "SWAP",
+    "RANDOMIZE",
+    "DUMPRAND",
+    "INITRAND",
+    "REDRAW",
+    "CALLTRAIN",
+    "STOPCALLTRAIN",
+    "DOTRAIN",
+    "DATA",
+    "DATAFORM",
+    "ENDDATA",
+    "DATALIST",
+    "ENDLIST",
+    "STRDATA",
+    "SETBIT",
+    "CLEARBIT",
+    "INVERTBIT",
+    "DELALLCHARA",
+    "PICKUPCHARA",
+    "VARSET",
+    "CVARSET",
+    "RESET_STAIN",
+    "FORCEKANA",
+    "SKIPDISP",
+    "NOSKIP",
+    "ENDNOSKIP",
+    "ARRAYSHIFT",
+    "ARRAYREMOVE",
+    "ARRAYSORT",
+    "ARRAYCOPY",
+    "JUMP",
+    "CALL",
+    "TRYJUMP",
+    "TRYCALL",
+    "JUMPFORM",
+    "CALLFORM",
+    "TRYJUMPFORM",
+    "TRYCALLFORM",
+    "TRYCJUMP",
+    "TRYCCALL",
+    "TRYCJUMPFORM",
+    "TRYCCALLFORM",
+    "CALLEVENT",
+    "CALLF",
+    "CALLFORMF",
+    "RESTART",
+    "GOTO",
+    "TRYGOTO",
+    "GOTOFORM",
+    "TRYGOTOFORM",
+    "TRYCGOTO",
+    "TRYCGOTOFORM",
+    "CATCH",
+    "ENDCATCH",
+    "TRYCALLLIST",
+    "TRYJUMPLIST",
+    "TRYGOTOLIST",
+    "FUNC",
+    "ENDFUNC",
+    "DEBUGPRINT",
+    "DEBUGPRINTL",
+    "DEBUGPRINTFORM",
+    "DEBUGPRINTFORML",
+    "DEBUGCLEAR",
+    "ASSERT",
+    "THROW",
+    "SAVEVAR",
+    "LOADVAR",
+    "SAVECHARA",
+    "LOADCHARA",
+    "REF",
+    "REFBYNAME",
+    "HTML_PRINT",
+    "HTML_TAGSPLIT",
+    "PRINT_IMG",
+    "PRINT_RECT",
+    "PRINT_SPACE",
+    "TOOLTIP_SETCOLOR",
+    "TOOLTIP_SETDELAY",
+    "TOOLTIP_SETDURATION",
+    "INPUTMOUSEKEY",
+    "VARSIZE",
+    "GETTIME",
+    "POWER",
+    "PRINTCPERLINE",
+    "SAVENOS",
+    "ENCODETOUNI",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinedNameType {
+    Reserved,
+    SystemVariable,
+    SystemMethod,
+    SystemInstruction,
+    UserGlobalVariable,
+    UserMacro,
+    UserRefMethod,
+}
+
+/// Variable descriptor returned when resolving an identifier.
+#[derive(Debug, Clone)]
+pub enum ResolvedVariable {
+    Builtin(VariableCode),
+    Local(VariableCode),
+    UserGlobal(UserDefinedVarDef),
+    UserChara { slot: usize, def: UserDefinedVarDef },
+    UserPrivate(UserDefinedVarDef),
+}
+
+/// Non-global identifier, macro, and user-defined variable dictionary (`IdentifierDictionary.cs`).
+#[derive(Debug, Clone)]
+pub struct IdentifierDictionary {
+    ic_variable: bool,
+    ic_function: bool,
+    name_dic: HashMap<String, DefinedNameType>,
+    builtin_methods: HashMap<String, BuiltinMethodId>,
+    macros: HashMap<String, DefineMacro>,
+    user_global_vars: HashMap<String, UserDefinedVarDef>,
+    user_chara_vars: HashMap<String, (usize, UserDefinedVarDef)>,
+    user_methods: HashMap<String, ValueType>,
+    private_dim_names: HashSet<String>,
+    disabled_names: HashSet<String>,
+    forbidden_vars: HashSet<VariableCode>,
+}
+
+impl IdentifierDictionary {
+    pub fn new(config: &Config, constant: &ConstantData) -> Self {
+        let ic_variable = config.ignore_case;
+        let ic_function = config.ignore_case && !config.compati_function_noignore_case;
+
+        let mut name_dic = HashMap::new();
+        for &w in RESERVED_WORDS {
+            name_dic.insert(w.to_string(), DefinedNameType::Reserved);
+        }
+
+        let mut builtin_methods = HashMap::with_capacity(BUILTIN_METHODS.len());
+        for meta in BUILTIN_METHODS {
+            let key = normalize_key(meta.name, ic_function);
+            builtin_methods.insert(key.clone(), meta.id);
+            name_dic.insert(meta.name.to_string(), DefinedNameType::SystemMethod);
+        }
+
+        for code in VariableCode::all_defined() {
+            let name = code.canonical_name();
+            name_dic
+                .entry(name.to_string())
+                .or_insert(DefinedNameType::SystemVariable);
+        }
+
+        for &inst in BUILTIN_INSTRUCTIONS {
+            name_dic
+                .entry(inst.to_string())
+                .or_insert(DefinedNameType::SystemInstruction);
+        }
+
+        let mut forbidden_vars = HashSet::new();
+        for code in VariableCode::all_defined() {
+            if is_var_zero_length(code, constant) {
+                forbidden_vars.insert(code);
+            }
+        }
+
+        Self {
+            ic_variable,
+            ic_function,
+            name_dic,
+            builtin_methods,
+            macros: HashMap::new(),
+            user_global_vars: HashMap::new(),
+            user_chara_vars: HashMap::new(),
+            user_methods: HashMap::new(),
+            private_dim_names: HashSet::new(),
+            disabled_names: HashSet::new(),
+            forbidden_vars,
+        }
+    }
+
+    pub fn ic_variable(&self) -> bool {
+        self.ic_variable
+    }
+
+    pub fn ic_function(&self) -> bool {
+        self.ic_function
+    }
+
+    pub fn norm_var(&self, name: &str) -> String {
+        normalize_key(name, self.ic_variable)
+    }
+
+    pub fn norm_func(&self, name: &str) -> String {
+        normalize_key(name, self.ic_function)
+    }
+
+    pub fn use_macro(&self) -> bool {
+        !self.macros.is_empty()
+    }
+
+    pub fn macro_count(&self) -> usize {
+        self.macros.len()
+    }
+
+    pub fn user_global_var_count(&self) -> usize {
+        self.user_global_vars.len()
+    }
+
+    pub fn user_chara_var_count(&self) -> usize {
+        self.user_chara_vars.len()
+    }
+
+    pub fn is_forbidden_var(&self, code: VariableCode) -> bool {
+        self.forbidden_vars.contains(&code)
+    }
+
+    pub fn get_builtin_method(&self, name: &str) -> Option<BuiltinMethodId> {
+        let key = self.norm_func(name);
+        self.builtin_methods.get(&key).copied()
+    }
+
+    pub fn get_user_method_type(&self, name: &str) -> Option<ValueType> {
+        let key = self.norm_func(name);
+        self.user_methods.get(&key).copied()
+    }
+
+    pub fn register_user_method(&mut self, name: &str, ret_type: ValueType) {
+        let key = self.norm_func(name);
+        self.user_methods.insert(key, ret_type);
+    }
+
+    pub fn check_user_var_name(&self, name: &str) -> Result<(), EmueraError> {
+        if has_bad_identifier_char(name) {
+            return Err(EmueraError::code(format!(
+                "変数名{name}に\"_\"以外の記号が含まれています"
+            )));
+        }
+        let lookup = self.norm_var(name);
+        if let Some(ty) = self.name_dic.get(&lookup) {
+            return Err(EmueraError::code(match ty {
+                DefinedNameType::Reserved => format!("変数名{name}はEmueraの予約語です"),
+                DefinedNameType::SystemInstruction | DefinedNameType::SystemMethod => {
+                    format!("変数名{name}はEmueraの命令名として使われています")
+                }
+                DefinedNameType::SystemVariable => {
+                    format!("変数名{name}はEmueraの変数名として使われています")
+                }
+                DefinedNameType::UserMacro => {
+                    format!("変数名{name}は既にマクロ名に使用されています")
+                }
+                DefinedNameType::UserGlobalVariable => {
+                    format!("変数名{name}はユーザー定義の広域変数名に使用されています")
+                }
+                DefinedNameType::UserRefMethod => {
+                    format!("変数名{name}は参照型関数の名称に使用されています")
+                }
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn check_user_private_var_name(&mut self, name: &str) -> Result<(), EmueraError> {
+        if name.is_empty() {
+            return Err(EmueraError::code("変数名がありません"));
+        }
+        if has_bad_identifier_char(name) {
+            return Err(EmueraError::code(format!(
+                "変数名{name}に\"_\"以外の記号が含まれています"
+            )));
+        }
+        if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Err(EmueraError::code(format!(
+                "変数名{name}が半角数字から始まっています"
+            )));
+        }
+        let lookup = self.norm_var(name);
+        if let Some(ty) = self.name_dic.get(&lookup) {
+            return Err(EmueraError::code(match ty {
+                DefinedNameType::Reserved => format!("変数名{name}はEmueraの予約語です"),
+                DefinedNameType::SystemInstruction | DefinedNameType::SystemMethod => {
+                    format!("変数名{name}はEmueraの命令名として使われています")
+                }
+                DefinedNameType::SystemVariable => {
+                    format!("変数名{name}はEmueraの変数名として使われています")
+                }
+                DefinedNameType::UserMacro => {
+                    format!("変数名{name}はマクロに使用されています")
+                }
+                DefinedNameType::UserGlobalVariable => {
+                    format!("変数名{name}はユーザー定義の広域変数名に使用されています")
+                }
+                DefinedNameType::UserRefMethod => {
+                    format!("変数名{name}は参照型関数の名称に使用されています")
+                }
+            }));
+        }
+        self.private_dim_names.insert(lookup);
+        Ok(())
+    }
+
+    pub fn check_user_macro_name(&self, name: &str) -> Result<(), EmueraError> {
+        if has_bad_identifier_char(name) {
+            return Err(EmueraError::code(format!(
+                "マクロ名{name}に\"_\"以外の記号が含まれています"
+            )));
+        }
+        let lookup = self.norm_var(name);
+        if let Some(ty) = self.name_dic.get(&lookup) {
+            return Err(EmueraError::code(match ty {
+                DefinedNameType::Reserved => format!("マクロ名{name}はEmueraの予約語です"),
+                DefinedNameType::SystemInstruction | DefinedNameType::SystemMethod => {
+                    format!("マクロ名{name}はEmueraの命令名として使われています")
+                }
+                DefinedNameType::SystemVariable => {
+                    format!("マクロ名{name}はEmueraの変数名として使われています")
+                }
+                DefinedNameType::UserMacro => {
+                    format!("マクロ名{name}は既にマクロ名に使用されています")
+                }
+                DefinedNameType::UserGlobalVariable => {
+                    format!("マクロ名{name}はユーザー定義の広域変数名に使用されています")
+                }
+                DefinedNameType::UserRefMethod => {
+                    format!("マクロ名{name}は参照型関数の名称に使用されています")
+                }
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn add_macro(&mut self, mut def: DefineMacro) -> Result<(), EmueraError> {
+        self.check_user_macro_name(&def.keyword)?;
+        let key = self.norm_var(&def.keyword);
+        def.keyword = key.clone();
+        self.name_dic.insert(key.clone(), DefinedNameType::UserMacro);
+        self.macros.insert(key, def);
+        Ok(())
+    }
+
+    pub fn add_user_var(
+        &mut self,
+        mut def: UserDefinedVarDef,
+        vars: &mut VariableData,
+    ) -> Result<(), EmueraError> {
+        self.check_user_var_name(&def.name)?;
+        let key = self.norm_var(&def.name);
+        def.name = key.clone();
+        self.name_dic
+            .insert(key.clone(), DefinedNameType::UserGlobalVariable);
+
+        if def.chara_data {
+            let slot = vars.user_def_chara_defs.len();
+            vars.user_def_chara_defs.push(def.clone());
+            for ch in &mut vars.characters {
+                ch.user_def_vars
+                    .push(emuera_data::UserDefCharaArray::from_def(&def));
+            }
+            self.user_chara_vars.insert(key, (slot, def));
+        } else {
+            let storage = UserDefinedVarStorage::from_def(&def);
+            vars.user_def_defs.push(def.clone());
+            vars.user_def_storage.insert(key.clone(), storage);
+            self.user_global_vars.insert(key, def);
+        }
+        Ok(())
+    }
+
+    pub fn resolve_variable(
+        &self,
+        name: &str,
+        sub_key: Option<&str>,
+        allow_private: Option<&HashMap<String, UserDefinedVarDef>>,
+    ) -> Result<Option<ResolvedVariable>, EmueraError> {
+        let key = self.norm_var(name);
+        if let Some(priv_map) = allow_private
+            && let Some(def) = priv_map.get(&key)
+        {
+            if sub_key.is_some() {
+                return Err(EmueraError::code(format!(
+                    "プライベート変数{key}に対して@が使われました"
+                )));
+            }
+            return Ok(Some(ResolvedVariable::UserPrivate(def.clone())));
+        }
+
+        if let Some(code) = VariableCode::from_name(&key, self.ic_variable) {
+            if code.is_local() {
+                if self.is_forbidden_var(code) {
+                    return Err(EmueraError::code(format!(
+                        "呼び出された変数\"{key}\"は設定により使用が禁止されています"
+                    )));
+                }
+                return Ok(Some(ResolvedVariable::Local(code)));
+            }
+            if self.is_forbidden_var(code) {
+                return Err(EmueraError::code(format!(
+                    "呼び出された変数\"{}\"は設定により使用が禁止されています",
+                    code.canonical_name()
+                )));
+            }
+            if sub_key.is_some() {
+                return Err(EmueraError::code(format!(
+                    "ローカル変数でない変数{key}に対して@が使われました"
+                )));
+            }
+            return Ok(Some(ResolvedVariable::Builtin(code)));
+        }
+
+        if let Some((slot, def)) = self.user_chara_vars.get(&key) {
+            if sub_key.is_some() {
+                return Err(EmueraError::code(format!(
+                    "ローカル変数でない変数{key}に対して@が使われました"
+                )));
+            }
+            return Ok(Some(ResolvedVariable::UserChara {
+                slot: *slot,
+                def: def.clone(),
+            }));
+        }
+
+        if let Some(def) = self.user_global_vars.get(&key) {
+            if sub_key.is_some() {
+                return Err(EmueraError::code(format!(
+                    "ローカル変数でない変数{key}に対して@が使われました"
+                )));
+            }
+            return Ok(Some(ResolvedVariable::UserGlobal(def.clone())));
+        }
+
+        if sub_key.is_some() {
+            return Err(EmueraError::code("@の使い方が不正です"));
+        }
+        Ok(None)
+    }
+
+    pub fn throw_unknown_identifier(
+        &self,
+        raw: &str,
+        is_func: bool,
+        pos: Option<&ScriptPosition>,
+    ) -> EmueraError {
+        let lookup = self.norm_var(raw);
+        if self.disabled_names.contains(&lookup) {
+            return EmueraError::Code {
+                message: format!("\"{raw}\"は#DISABLEが宣言されています"),
+                position: pos.cloned(),
+            };
+        }
+        if !is_func && self.private_dim_names.contains(&lookup) {
+            return EmueraError::IdentifierNotFound {
+                name: raw.to_string(),
+                message: format!("変数\"{raw}\"はこの関数中では定義されていません"),
+                position: pos.cloned(),
+            };
+        }
+        if let Some(ty) = self.name_dic.get(&lookup) {
+            let msg = match ty {
+                DefinedNameType::Reserved => {
+                    Some(format!("Emueraの予約語\"{raw}\"が不正な使われ方をしています"))
+                }
+                DefinedNameType::SystemVariable | DefinedNameType::UserGlobalVariable => {
+                    if is_func {
+                        Some(format!("変数名\"{raw}\"が関数のように使われています"))
+                    } else {
+                        None
+                    }
+                }
+                DefinedNameType::SystemMethod | DefinedNameType::UserRefMethod => {
+                    if !is_func {
+                        Some(format!("関数名\"{raw}\"が変数のように使われています"))
+                    } else {
+                        None
+                    }
+                }
+                DefinedNameType::UserMacro => Some(format!("予期しないマクロ名\"{raw}\"です")),
+                DefinedNameType::SystemInstruction => Some(if is_func {
+                    format!("命令名\"{raw}\"が関数のように使われています")
+                } else {
+                    format!("命令名\"{raw}\"が変数のように使われています")
+                }),
+            };
+            if let Some(message) = msg {
+                return EmueraError::Code {
+                    message,
+                    position: pos.cloned(),
+                };
+            }
+        }
+        EmueraError::IdentifierNotFound {
+            name: lookup.clone(),
+            message: format!("\"{lookup}\"は解釈できない識別子です"),
+            position: pos.cloned(),
+        }
+    }
+}
+
+impl MacroProvider for IdentifierDictionary {
+    fn get_macro(&self, name: &str) -> Option<&DefineMacro> {
+        let key = self.norm_var(name);
+        self.macros.get(&key)
+    }
+}
+
+pub fn normalize_key(name: &str, ignore_case: bool) -> String {
+    if ignore_case {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn has_bad_identifier_char(name: &str) -> bool {
+    name.chars().any(|c| BAD_SYMBOL_AS_IDENTIFIER.contains(&c))
+}
+
+fn is_var_zero_length(code: VariableCode, constant: &ConstantData) -> bool {
+    if code.is_calc() {
+        return false;
+    }
+    if code.is_chara() {
+        if code.is_array_2d() {
+            let (d0, d1) = if code.is_int() {
+                constant.character_int_array_2d_length[code.slot_index()]
+            } else {
+                constant.character_str_array_2d_length[code.slot_index()]
+            };
+            return d0 == 0 || d1 == 0;
+        }
+        if code.is_array_1d() {
+            let len = if code.is_int() {
+                constant.character_int_array_length[code.slot_index()]
+            } else {
+                constant.character_str_array_length[code.slot_index()]
+            };
+            return len == 0;
+        }
+        return false;
+    }
+    if code.is_array_3d() {
+        let (d0, d1, d2) = if code.is_int() {
+            constant.variable_int_array_3d_length[code.slot_index()]
+        } else {
+            constant.variable_str_array_3d_length[code.slot_index()]
+        };
+        return d0 == 0 || d1 == 0 || d2 == 0;
+    }
+    if code.is_array_2d() {
+        let (d0, d1) = if code.is_int() {
+            constant.variable_int_array_2d_length[code.slot_index()]
+        } else {
+            constant.variable_str_array_2d_length[code.slot_index()]
+        };
+        return d0 == 0 || d1 == 0;
+    }
+    if code.is_array_1d() {
+        if let Some(table) = emuera_data::CsvNameTable::from_var_code(code) {
+            return constant.csv_name_list(table).is_empty();
+        }
+        let len = if code.is_int() {
+            constant.variable_int_array_length[code.slot_index()]
+        } else {
+            constant.variable_str_array_length[code.slot_index()]
+        };
+        return len == 0;
+    }
+    false
+}

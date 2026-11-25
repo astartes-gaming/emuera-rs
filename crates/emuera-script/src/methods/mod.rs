@@ -1,0 +1,458 @@
+pub mod chara;
+pub mod id;
+pub mod math;
+pub mod runtime_bridge;
+pub mod string;
+pub mod system;
+
+use crate::ast::Expr;
+use crate::eval::restructure;
+use crate::ident::IdentifierDictionary;
+use crate::value::{EvalContext, Value, ValueType};
+use emuera_core::EmueraError;
+use id::BuiltinMethodId;
+
+pub fn check_builtin_args(
+    id: BuiltinMethodId,
+    name: &str,
+    args: &[Option<Expr>],
+    idents: &IdentifierDictionary,
+) -> Result<(), EmueraError> {
+    match id {
+        BuiltinMethodId::GetChara
+        | BuiltinMethodId::GetSpChara
+        | BuiltinMethodId::CsvName
+        | BuiltinMethodId::CsvCallName
+        | BuiltinMethodId::CsvNickName
+        | BuiltinMethodId::CsvMasterName
+        | BuiltinMethodId::CsvCStr
+        | BuiltinMethodId::CsvBase
+        | BuiltinMethodId::CsvAbl
+        | BuiltinMethodId::CsvMark
+        | BuiltinMethodId::CsvExp
+        | BuiltinMethodId::CsvRelation
+        | BuiltinMethodId::CsvTalent
+        | BuiltinMethodId::CsvCFlag
+        | BuiltinMethodId::CsvEquip
+        | BuiltinMethodId::CsvJuel
+        | BuiltinMethodId::FindChara
+        | BuiltinMethodId::FindLastChara
+        | BuiltinMethodId::ExistCsv
+        | BuiltinMethodId::VarSize
+        | BuiltinMethodId::FindElement
+        | BuiltinMethodId::FindLastElement
+        | BuiltinMethodId::ArrayMSort => chara::check_args(id, name, args, idents),
+
+        BuiltinMethodId::Rand
+        | BuiltinMethodId::Min
+        | BuiltinMethodId::Max
+        | BuiltinMethodId::Abs
+        | BuiltinMethodId::Power
+        | BuiltinMethodId::Sqrt
+        | BuiltinMethodId::Cbrt
+        | BuiltinMethodId::Log
+        | BuiltinMethodId::Log10
+        | BuiltinMethodId::Exponent
+        | BuiltinMethodId::Sign
+        | BuiltinMethodId::Limit
+        | BuiltinMethodId::SumArray
+        | BuiltinMethodId::SumCArray
+        | BuiltinMethodId::Match
+        | BuiltinMethodId::CMatch
+        | BuiltinMethodId::GroupMatch
+        | BuiltinMethodId::NoSames
+        | BuiltinMethodId::AllSames
+        | BuiltinMethodId::MaxArray
+        | BuiltinMethodId::MaxCArray
+        | BuiltinMethodId::MinArray
+        | BuiltinMethodId::MinCArray
+        | BuiltinMethodId::GetBit
+        | BuiltinMethodId::GetNum
+        | BuiltinMethodId::GetNumB
+        | BuiltinMethodId::GetPalamLv
+        | BuiltinMethodId::GetExpLv
+        | BuiltinMethodId::InRange
+        | BuiltinMethodId::InRangeArray
+        | BuiltinMethodId::InRangeCArray => math::check_args(id, name, args, idents),
+
+        BuiltinMethodId::StrLenS
+        | BuiltinMethodId::StrLenSU
+        | BuiltinMethodId::SubString
+        | BuiltinMethodId::SubStringU
+        | BuiltinMethodId::StrFind
+        | BuiltinMethodId::StrFindU
+        | BuiltinMethodId::StrCount
+        | BuiltinMethodId::ToStr
+        | BuiltinMethodId::ToInt
+        | BuiltinMethodId::ToUpper
+        | BuiltinMethodId::ToLower
+        | BuiltinMethodId::ToHalf
+        | BuiltinMethodId::ToFull
+        | BuiltinMethodId::Replace
+        | BuiltinMethodId::Unicode
+        | BuiltinMethodId::UnicodeByte
+        | BuiltinMethodId::Convert
+        | BuiltinMethodId::IsNumeric
+        | BuiltinMethodId::Escape
+        | BuiltinMethodId::EncodeToUni
+        | BuiltinMethodId::CharAtU
+        | BuiltinMethodId::StrForm
+        | BuiltinMethodId::StrJoin
+        | BuiltinMethodId::BarStr
+        | BuiltinMethodId::MoneyStr
+        | BuiltinMethodId::HtmlToPlainText
+        | BuiltinMethodId::HtmlEscape => string::check_args(id, name, args),
+
+        BuiltinMethodId::PrintCPerLine
+        | BuiltinMethodId::PrintCLength
+        | BuiltinMethodId::SaveNos
+        | BuiltinMethodId::GetTime
+        | BuiltinMethodId::GetTimes
+        | BuiltinMethodId::GetMillisecond
+        | BuiltinMethodId::GetSecond
+        | BuiltinMethodId::GetConfig
+        | BuiltinMethodId::GetConfigS
+        | BuiltinMethodId::ColorFromName
+        | BuiltinMethodId::ColorFromRgb
+        | BuiltinMethodId::SaveText
+        | BuiltinMethodId::LoadText => system::check_args(id, name, args),
+
+        _ => runtime_bridge::check_args(id, name, args),
+    }
+}
+
+pub fn eval_builtin(
+    id: BuiltinMethodId,
+    args: &[Option<Expr>],
+    ctx: &mut EvalContext<'_>,
+) -> Result<Value, EmueraError> {
+    match id {
+        BuiltinMethodId::GetChara
+        | BuiltinMethodId::GetSpChara
+        | BuiltinMethodId::CsvName
+        | BuiltinMethodId::CsvCallName
+        | BuiltinMethodId::CsvNickName
+        | BuiltinMethodId::CsvMasterName
+        | BuiltinMethodId::CsvCStr
+        | BuiltinMethodId::CsvBase
+        | BuiltinMethodId::CsvAbl
+        | BuiltinMethodId::CsvMark
+        | BuiltinMethodId::CsvExp
+        | BuiltinMethodId::CsvRelation
+        | BuiltinMethodId::CsvTalent
+        | BuiltinMethodId::CsvCFlag
+        | BuiltinMethodId::CsvEquip
+        | BuiltinMethodId::CsvJuel
+        | BuiltinMethodId::FindChara
+        | BuiltinMethodId::FindLastChara
+        | BuiltinMethodId::ExistCsv
+        | BuiltinMethodId::VarSize
+        | BuiltinMethodId::FindElement
+        | BuiltinMethodId::FindLastElement
+        | BuiltinMethodId::ArrayMSort => chara::eval(id, args, ctx),
+
+        BuiltinMethodId::Rand
+        | BuiltinMethodId::Min
+        | BuiltinMethodId::Max
+        | BuiltinMethodId::Abs
+        | BuiltinMethodId::Power
+        | BuiltinMethodId::Sqrt
+        | BuiltinMethodId::Cbrt
+        | BuiltinMethodId::Log
+        | BuiltinMethodId::Log10
+        | BuiltinMethodId::Exponent
+        | BuiltinMethodId::Sign
+        | BuiltinMethodId::Limit
+        | BuiltinMethodId::SumArray
+        | BuiltinMethodId::SumCArray
+        | BuiltinMethodId::Match
+        | BuiltinMethodId::CMatch
+        | BuiltinMethodId::GroupMatch
+        | BuiltinMethodId::NoSames
+        | BuiltinMethodId::AllSames
+        | BuiltinMethodId::MaxArray
+        | BuiltinMethodId::MaxCArray
+        | BuiltinMethodId::MinArray
+        | BuiltinMethodId::MinCArray
+        | BuiltinMethodId::GetBit
+        | BuiltinMethodId::GetNum
+        | BuiltinMethodId::GetNumB
+        | BuiltinMethodId::GetPalamLv
+        | BuiltinMethodId::GetExpLv
+        | BuiltinMethodId::InRange
+        | BuiltinMethodId::InRangeArray
+        | BuiltinMethodId::InRangeCArray => math::eval(id, args, ctx),
+
+        BuiltinMethodId::StrLenS
+        | BuiltinMethodId::StrLenSU
+        | BuiltinMethodId::SubString
+        | BuiltinMethodId::SubStringU
+        | BuiltinMethodId::StrFind
+        | BuiltinMethodId::StrFindU
+        | BuiltinMethodId::StrCount
+        | BuiltinMethodId::ToStr
+        | BuiltinMethodId::ToInt
+        | BuiltinMethodId::ToUpper
+        | BuiltinMethodId::ToLower
+        | BuiltinMethodId::ToHalf
+        | BuiltinMethodId::ToFull
+        | BuiltinMethodId::Replace
+        | BuiltinMethodId::Unicode
+        | BuiltinMethodId::UnicodeByte
+        | BuiltinMethodId::Convert
+        | BuiltinMethodId::IsNumeric
+        | BuiltinMethodId::Escape
+        | BuiltinMethodId::EncodeToUni
+        | BuiltinMethodId::CharAtU
+        | BuiltinMethodId::StrForm
+        | BuiltinMethodId::StrJoin
+        | BuiltinMethodId::BarStr
+        | BuiltinMethodId::MoneyStr
+        | BuiltinMethodId::HtmlToPlainText
+        | BuiltinMethodId::HtmlEscape => string::eval(id, args, ctx),
+
+        BuiltinMethodId::PrintCPerLine
+        | BuiltinMethodId::PrintCLength
+        | BuiltinMethodId::SaveNos
+        | BuiltinMethodId::GetTime
+        | BuiltinMethodId::GetTimes
+        | BuiltinMethodId::GetMillisecond
+        | BuiltinMethodId::GetSecond
+        | BuiltinMethodId::GetConfig
+        | BuiltinMethodId::GetConfigS
+        | BuiltinMethodId::ColorFromName
+        | BuiltinMethodId::ColorFromRgb
+        | BuiltinMethodId::SaveText
+        | BuiltinMethodId::LoadText => system::eval(id, args, ctx),
+
+        _ => runtime_bridge::eval(id, args, ctx),
+    }
+}
+
+pub fn unique_restructure_builtin(
+    id: BuiltinMethodId,
+    args: &mut [Option<Expr>],
+    ctx: &mut EvalContext<'_>,
+) -> Result<bool, EmueraError> {
+    match id {
+        BuiltinMethodId::VarSize => {
+            for arg in args.iter_mut().flatten() {
+                let taken = std::mem::replace(arg, Expr::Null);
+                *arg = restructure(taken, ctx)?;
+            }
+            let arg0_const = matches!(args.first().and_then(|a| a.as_ref()), Some(Expr::Str(_)));
+            let arg1_const = args.len() < 2
+                || args[1].is_none()
+                || matches!(args[1], Some(Expr::Int(_)));
+            if arg0_const && arg1_const {
+                if let Some(Some(Expr::Str(name))) = args.first()
+                    && let Ok(Some(resolved)) = ctx.idents.resolve_variable(name, None, None)
+                    && matches!(resolved, crate::ident::ResolvedVariable::UserPrivate(_))
+                {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        BuiltinMethodId::GetNum => {
+            if let Some(Some(arg1)) = args.get_mut(1) {
+                let taken = std::mem::replace(arg1, Expr::Null);
+                *arg1 = restructure(taken, ctx)?;
+            }
+            Ok(matches!(args.get(1).and_then(|a| a.as_ref()), Some(Expr::Str(_))))
+        }
+        BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
+            let mut is_const = if let Some(Some(Expr::Var(v))) = args.first() {
+                v.is_const
+            } else {
+                false
+            };
+            if let Some(Some(arg0)) = args.first_mut() {
+                let taken = std::mem::replace(arg0, Expr::Null);
+                *arg0 = restructure_var_keeping_var(taken, ctx)?;
+            }
+            for arg in args.iter_mut().skip(1).flatten() {
+                let taken = std::mem::replace(arg, Expr::Null);
+                let folded = restructure(taken, ctx)?;
+                if is_const && !folded.is_const_literal() {
+                    is_const = false;
+                }
+                *arg = folded;
+            }
+            Ok(is_const)
+        }
+        BuiltinMethodId::StrJoin => {
+            let mut is_const = if let Some(Some(Expr::Var(v))) = args.first() {
+                v.is_const
+            } else {
+                false
+            };
+            if let Some(Some(arg0)) = args.first_mut() {
+                let taken = std::mem::replace(arg0, Expr::Null);
+                *arg0 = restructure_var_keeping_var(taken, ctx)?;
+            }
+            for arg in args.iter_mut().skip(1).flatten() {
+                let taken = std::mem::replace(arg, Expr::Null);
+                let folded = restructure(taken, ctx)?;
+                is_const &= folded.is_const_literal();
+                *arg = folded;
+            }
+            Ok(is_const)
+        }
+        BuiltinMethodId::StrForm => {
+            if let Some(Some(arg0)) = args.first_mut() {
+                // Only fold if arg0 was originally a constant literal or const var;
+                // Private mod v5/v5.1: NEVER fold non-const variable arguments.
+                let is_const_var = matches!(arg0, Expr::Var(v) if v.is_const);
+                let is_literal = matches!(arg0, Expr::Str(_));
+                if !is_literal && !is_const_var {
+                    let taken = std::mem::replace(arg0, Expr::Null);
+                    *arg0 = restructure(taken, ctx)?;
+                    return Ok(false);
+                }
+                let taken = std::mem::replace(arg0, Expr::Null);
+                *arg0 = restructure(taken, ctx)?;
+                let Some(Expr::Str(template)) = args[0].as_ref() else {
+                    return Ok(false);
+                };
+                let mut pctx = crate::parser::ParseContext {
+                    config: ctx.config,
+                    constant: ctx.constant,
+                    idents: ctx.idents,
+                    diag: ctx.diag,
+                    allow_private_vars: None,
+                    position: ctx.position.clone(),
+                };
+                if let Ok(sf) = crate::parser::parse_str_form_str(template, &mut pctx) {
+                    return Ok(sf.is_const());
+                }
+            }
+            Ok(false)
+        }
+        BuiltinMethodId::Match | BuiltinMethodId::CMatch | BuiltinMethodId::ArrayMSort => {
+            for arg in args.iter_mut().flatten() {
+                let taken = std::mem::replace(arg, Expr::Null);
+                *arg = restructure_var_keeping_var(taken, ctx)?;
+            }
+            Ok(false)
+        }
+        BuiltinMethodId::GDrawG => {
+            let len = args.len();
+            for (i, arg) in args.iter_mut().enumerate() {
+                if let Some(inner) = arg.take() {
+                    *arg = Some(if i == 10 && i < len {
+                        restructure_var_keeping_var(inner, ctx)?
+                    } else {
+                        restructure(inner, ctx)?
+                    });
+                }
+            }
+            Ok(false)
+        }
+        BuiltinMethodId::GDrawSprite => {
+            for (i, arg) in args.iter_mut().enumerate() {
+                if let Some(inner) = arg.take() {
+                    *arg = Some(if i == 6 {
+                        restructure_var_keeping_var(inner, ctx)?
+                    } else {
+                        restructure(inner, ctx)?
+                    });
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Restructures only the subscript arguments of a `Expr::Var` without collapsing a const variable into a literal.
+fn restructure_var_keeping_var(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, EmueraError> {
+    if let Expr::Var(mut v) = expr {
+        for arg in &mut v.args {
+            let taken = std::mem::replace(arg, Expr::Null);
+            *arg = restructure(taken, ctx)?;
+        }
+        return Ok(Expr::Var(v));
+    }
+    restructure(expr, ctx)
+}
+
+pub(crate) fn check_fixed_types(
+    name: &str,
+    args: &[Option<Expr>],
+    expected: &[ValueType],
+) -> Result<(), EmueraError> {
+    if args.len() != expected.len() {
+        return Err(EmueraError::code(format!(
+            "{name}関数の引数の数が正しくありません({}個必要ですが{}個指定されています)",
+            expected.len(),
+            args.len()
+        )));
+    }
+    for (i, (arg, &ty)) in args.iter().zip(expected.iter()).enumerate() {
+        let Some(expr) = arg else {
+            return Err(EmueraError::code(format!(
+                "{name}関数の{}番目の引数は省略できません",
+                i + 1
+            )));
+        };
+        if expr.value_type() != ty {
+            return Err(EmueraError::code(format!(
+                "{name}関数の{}番目の引数の型が正しくありません",
+                i + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_min_max(name: &str, args: &[Option<Expr>], min: usize, max: usize) -> Result<(), EmueraError> {
+    if args.len() < min {
+        return Err(EmueraError::code(format!(
+            "{name}関数には少なくとも{min}つの引数が必要です"
+        )));
+    }
+    if args.len() > max {
+        return Err(EmueraError::code(format!("{name}関数の引数が多すぎます")));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_arg(
+    name: &str,
+    args: &[Option<Expr>],
+    idx: usize,
+    ty: ValueType,
+) -> Result<(), EmueraError> {
+    let Some(expr) = args.get(idx).and_then(|a| a.as_ref()) else {
+        return Err(EmueraError::code(format!(
+            "{name}関数の{}番目の引数は省略できません",
+            idx + 1
+        )));
+    };
+    if expr.value_type() != ty {
+        return Err(EmueraError::code(format!(
+            "{name}関数の{}番目の引数の型が正しくありません",
+            idx + 1
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn optional_arg(
+    name: &str,
+    args: &[Option<Expr>],
+    idx: usize,
+    ty: ValueType,
+) -> Result<(), EmueraError> {
+    if let Some(Some(expr)) = args.get(idx)
+        && expr.value_type() != ty
+    {
+        return Err(EmueraError::code(format!(
+            "{name}関数の{}番目の引数の型が正しくありません",
+            idx + 1
+        )));
+    }
+    Ok(())
+}

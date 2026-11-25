@@ -1,0 +1,350 @@
+use crate::ast::{Expr, VariableRef};
+use crate::eval::{eval_int, eval_str};
+use crate::ident::{IdentifierDictionary, ResolvedVariable};
+use crate::methods::id::BuiltinMethodId;
+use crate::methods::math::{eval_elem_for_chara, eval_prefix_for_array};
+use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
+use crate::value::{EvalContext, Value, ValueType};
+use crate::var_eval::{self, CsvIntField, CsvStrField};
+use emuera_core::EmueraError;
+use regex::Regex;
+
+pub fn check_args(
+    id: BuiltinMethodId,
+    name: &str,
+    args: &[Option<Expr>],
+    _idents: &IdentifierDictionary,
+) -> Result<(), EmueraError> {
+    match id {
+        BuiltinMethodId::GetChara | BuiltinMethodId::ExistCsv => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            optional_arg(name, args, 1, ValueType::Int)
+        }
+        BuiltinMethodId::GetSpChara => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::CsvName
+        | BuiltinMethodId::CsvCallName
+        | BuiltinMethodId::CsvNickName
+        | BuiltinMethodId::CsvMasterName => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            optional_arg(name, args, 1, ValueType::Int)
+        }
+        BuiltinMethodId::CsvCStr
+        | BuiltinMethodId::CsvBase
+        | BuiltinMethodId::CsvAbl
+        | BuiltinMethodId::CsvMark
+        | BuiltinMethodId::CsvExp
+        | BuiltinMethodId::CsvRelation
+        | BuiltinMethodId::CsvTalent
+        | BuiltinMethodId::CsvCFlag
+        | BuiltinMethodId::CsvEquip
+        | BuiltinMethodId::CsvJuel => {
+            check_min_max(name, args, 2, 3)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            require_arg(name, args, 1, ValueType::Int)?;
+            optional_arg(name, args, 2, ValueType::Int)
+        }
+        BuiltinMethodId::FindChara | BuiltinMethodId::FindLastChara => {
+            check_min_max(name, args, 2, 4)?;
+            let Some(Some(Expr::Var(v))) = args.first() else {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の引数が変数ではありません"
+                )));
+            };
+            if v.is_calc {
+                return Err(EmueraError::code(format!(
+                    "{name}関数に擬似変数{}は使用できません",
+                    v.name
+                )));
+            }
+            if !v.is_chara {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の引数がキャラクタ変数ではありません"
+                )));
+            }
+            if v.dimensions > 0 && v.is_no_arg {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の配列変数{}に引数が指定されていません",
+                    v.name
+                )));
+            }
+            require_arg(name, args, 1, v.value_type)?;
+            optional_arg(name, args, 2, ValueType::Int)?;
+            optional_arg(name, args, 3, ValueType::Int)
+        }
+        BuiltinMethodId::VarSize => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            optional_arg(name, args, 1, ValueType::Int)
+        }
+        BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
+            check_min_max(name, args, 2, 5)?;
+            let Some(Some(Expr::Var(v))) = args.first() else {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の引数が変数ではありません"
+                )));
+            };
+            if v.is_calc {
+                return Err(EmueraError::code(format!(
+                    "{name}関数に擬似変数{}は使用できません",
+                    v.name
+                )));
+            }
+            if v.dimensions == 0 {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の1番目の引数が配列変数ではありません"
+                )));
+            }
+            if v.value_type == ValueType::Int && args.len() > 4 {
+                return Err(EmueraError::code(format!(
+                    "{name}関数の引数が多すぎます"
+                )));
+            }
+            require_arg(name, args, 1, v.value_type)?;
+            optional_arg(name, args, 2, ValueType::Int)?;
+            optional_arg(name, args, 3, ValueType::Int)?;
+            optional_arg(name, args, 4, ValueType::Int)
+        }
+        BuiltinMethodId::ArrayMSort => {
+            check_min_max(name, args, 1, usize::MAX)?;
+            for (i, arg) in args.iter().enumerate() {
+                let Some(Expr::Var(v)) = arg.as_ref() else {
+                    return Err(EmueraError::code(format!(
+                        "{name}関数の{}番目の引数が変数ではありません",
+                        i + 1
+                    )));
+                };
+                if v.is_calc || v.is_chara || v.dimensions == 0 || v.is_const {
+                    return Err(EmueraError::code(format!(
+                        "{name}関数の{}番目の引数にソートできない変数が指定されました",
+                        i + 1
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(EmueraError::exe(format!(
+            "chara::check_args called with non-chara method {name}"
+        ))),
+    }
+}
+
+pub fn eval(
+    id: BuiltinMethodId,
+    args: &[Option<Expr>],
+    ctx: &mut EvalContext<'_>,
+) -> Result<Value, EmueraError> {
+    match id {
+        BuiltinMethodId::GetChara => {
+            let no = eval_int_arg(args, 0, ctx)?;
+            let check_non_sp = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
+            let idx = if check_non_sp {
+                var_eval::get_chara_use_sp(no, false, ctx)
+            } else {
+                var_eval::get_chara(no, ctx)
+            };
+            Ok(Value::Int(idx))
+        }
+        BuiltinMethodId::GetSpChara => {
+            let no = eval_int_arg(args, 0, ctx)?;
+            Ok(Value::Int(var_eval::get_chara_use_sp(no, true, ctx)))
+        }
+        BuiltinMethodId::ExistCsv => {
+            let no = eval_int_arg(args, 0, ctx)?;
+            let sp = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
+            Ok(Value::Int(var_eval::exist_csv(no, sp, ctx)))
+        }
+        BuiltinMethodId::CsvName
+        | BuiltinMethodId::CsvCallName
+        | BuiltinMethodId::CsvNickName
+        | BuiltinMethodId::CsvMasterName => {
+            let field = match id {
+                BuiltinMethodId::CsvName => CsvStrField::Name,
+                BuiltinMethodId::CsvCallName => CsvStrField::CallName,
+                BuiltinMethodId::CsvNickName => CsvStrField::NickName,
+                BuiltinMethodId::CsvMasterName => CsvStrField::MasterName,
+                _ => unreachable!(),
+            };
+            let no = eval_int_arg(args, 0, ctx)?;
+            let sp = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
+            Ok(Value::Str(var_eval::csv_str(no, field, sp, 0, ctx)?))
+        }
+        BuiltinMethodId::CsvCStr => {
+            let no = eval_int_arg(args, 0, ctx)?;
+            let idx = eval_int_arg(args, 1, ctx)?;
+            let sp = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
+            Ok(Value::Str(var_eval::csv_str(
+                no,
+                CsvStrField::CStr,
+                sp,
+                idx,
+                ctx,
+            )?))
+        }
+        BuiltinMethodId::CsvBase
+        | BuiltinMethodId::CsvAbl
+        | BuiltinMethodId::CsvMark
+        | BuiltinMethodId::CsvExp
+        | BuiltinMethodId::CsvRelation
+        | BuiltinMethodId::CsvTalent
+        | BuiltinMethodId::CsvCFlag
+        | BuiltinMethodId::CsvEquip
+        | BuiltinMethodId::CsvJuel => {
+            let field = match id {
+                BuiltinMethodId::CsvBase => CsvIntField::Base,
+                BuiltinMethodId::CsvAbl => CsvIntField::Abl,
+                BuiltinMethodId::CsvMark => CsvIntField::Mark,
+                BuiltinMethodId::CsvExp => CsvIntField::Exp,
+                BuiltinMethodId::CsvRelation => CsvIntField::Relation,
+                BuiltinMethodId::CsvTalent => CsvIntField::Talent,
+                BuiltinMethodId::CsvCFlag => CsvIntField::CFlag,
+                BuiltinMethodId::CsvEquip => CsvIntField::Equip,
+                BuiltinMethodId::CsvJuel => CsvIntField::Juel,
+                _ => unreachable!(),
+            };
+            let no = eval_int_arg(args, 0, ctx)?;
+            let idx = eval_int_arg(args, 1, ctx)?;
+            let sp = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
+            Ok(Value::Int(var_eval::csv_int(no, field, sp, idx, ctx)?))
+        }
+        BuiltinMethodId::FindChara | BuiltinMethodId::FindLastChara => {
+            let Some(Some(Expr::Var(v))) = args.first() else {
+                return Err(EmueraError::exe("FINDCHARAの変数引数が不正です"));
+            };
+            let elem = eval_elem_for_chara(v, ctx)?;
+            let target = match v.value_type {
+                ValueType::Int => Value::Int(eval_int_arg(args, 1, ctx)?),
+                ValueType::Str => Value::Str(eval_str_arg(args, 1, ctx)?),
+            };
+            let chara_len = ctx.vars.characters.len() as i64;
+            let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            let end = opt_int(args, 3, ctx)?.unwrap_or(chara_len);
+            if start < 0 || start > chara_len {
+                return Err(EmueraError::code(format!(
+                    "{}関数の3番目の引数({start})がキャラ登録数の範囲外です",
+                    id.canonical_name()
+                )));
+            }
+            if end < 0 || end > chara_len {
+                return Err(EmueraError::code(format!(
+                    "{}関数の4番目の引数({end})がキャラ登録数の範囲外です",
+                    id.canonical_name()
+                )));
+            }
+            let is_last = id == BuiltinMethodId::FindLastChara;
+            let found = var_eval::find_chara(v, &elem, &target, start, end, is_last, ctx)?;
+            Ok(Value::Int(found))
+        }
+        BuiltinMethodId::VarSize => {
+            let var_name = eval_str_arg(args, 0, ctx)?;
+            let dim = opt_int(args, 1, ctx)?.unwrap_or(0);
+            let lens = resolve_var_lengths(&var_name, ctx)?;
+            if lens.is_empty() {
+                return Err(EmueraError::code(format!(
+                    "配列型でない変数{var_name}にVARSIZEを使用しました"
+                )));
+            }
+            if dim < 0 || (dim as usize) >= lens.len() {
+                return Err(EmueraError::code(format!(
+                    "VARSIZE関数の2番目の引数({dim})が変数{var_name}の次元数({})の範囲外です",
+                    lens.len()
+                )));
+            }
+            Ok(Value::Int(lens[dim as usize] as i64))
+        }
+        BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
+            let Some(Some(Expr::Var(v))) = args.first() else {
+                return Err(EmueraError::exe("FINDELEMENTの変数引数が不正です"));
+            };
+            let prefix = eval_prefix_for_array(v, ctx)?;
+            let last_len = var_eval::var_last_length(v, ctx)? as i64;
+            let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            let end = opt_int(args, 3, ctx)?.unwrap_or(last_len);
+            let fn_name = id.canonical_name();
+            var_eval::check_array_range(v, &prefix, start, end, fn_name, 3, 4, ctx)?;
+            let is_last = id == BuiltinMethodId::FindLastElement;
+            let found = match v.value_type {
+                ValueType::Int => {
+                    let target = eval_int_arg(args, 1, ctx)?;
+                    var_eval::find_element_int(v, &prefix, target, start, end, is_last, ctx)?
+                }
+                ValueType::Str => {
+                    let pattern = eval_str_arg(args, 1, ctx)?;
+                    let re = Regex::new(&pattern)
+                        .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+                    let is_exact = opt_int(args, 4, ctx)?.unwrap_or(0) != 0;
+                    var_eval::find_element_regex(
+                        v, &prefix, &re, start, end, is_exact, is_last, ctx,
+                    )?
+                }
+            };
+            Ok(Value::Int(found))
+        }
+        BuiltinMethodId::ArrayMSort => {
+            let mut vars: Vec<&VariableRef> = Vec::with_capacity(args.len());
+            for arg in args {
+                let Some(Expr::Var(v)) = arg.as_ref() else {
+                    return Err(EmueraError::exe("ARRAYMSORTの変数引数が不正です"));
+                };
+                vars.push(v);
+            }
+            Ok(Value::Int(var_eval::array_msort(&vars, ctx)?))
+        }
+        _ => Err(EmueraError::exe("chara::eval called with non-chara method")),
+    }
+}
+
+fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usize>, EmueraError> {
+    if let Some(resolved) = ctx.idents.resolve_variable(var_name, None, None)? {
+        return match resolved {
+            ResolvedVariable::Builtin(code) => var_eval::builtin_var_lengths(code, ctx),
+            ResolvedVariable::Local(code) => {
+                if code.is_int() {
+                    Ok(vec![ctx.constant.variable_int_array_length[code.slot_index()]])
+                } else {
+                    Ok(vec![ctx.constant.variable_str_array_length[code.slot_index()]])
+                }
+            }
+            ResolvedVariable::UserGlobal(def) | ResolvedVariable::UserChara { def, .. } => {
+                Ok(def.lengths)
+            }
+            ResolvedVariable::UserPrivate(def) => Ok(def.lengths),
+        };
+    }
+    if let Some(invoker) = ctx.user_methods.as_deref()
+        && let Ok(lens) = invoker.private_var_lengths(var_name)
+    {
+        return Ok(lens);
+    }
+    Err(EmueraError::code(format!(
+        "VARSIZE関数の1番目の引数(\"{var_name}\")が定義された変数名ではありません"
+    )))
+}
+
+fn eval_int_arg(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<i64, EmueraError> {
+    eval_int(args[idx].as_ref().unwrap(), ctx)
+}
+
+fn eval_str_arg(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<String, EmueraError> {
+    eval_str(args[idx].as_ref().unwrap(), ctx)
+}
+
+fn opt_int(
+    args: &[Option<Expr>],
+    idx: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Option<i64>, EmueraError> {
+    match args.get(idx).and_then(|a| a.as_ref()) {
+        Some(e) => Ok(Some(eval_int(e, ctx)?)),
+        None => Ok(None),
+    }
+}
