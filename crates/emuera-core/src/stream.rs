@@ -1,0 +1,476 @@
+use crate::config::UseLanguage;
+use crate::encoding::decode_era_bytes;
+use crate::error::{EmueraError, ScriptPosition};
+use crate::lexer::{LexOptions, LexicalAnalyzer};
+use crate::rename::RenameMap;
+use std::path::{Path, PathBuf};
+
+/// Split text on `\r\n`, `\n`, or standalone `\r`, matching .NET `StreamReader.ReadLine`.
+pub fn split_era_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(text[start..i].to_string());
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(text[start..i].to_string());
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(text[start..].to_string());
+    }
+    lines
+}
+
+/// Character-indexed cursor over a line, mirroring `MinorShift.Emuera.Sub.StringStream`.
+#[derive(Debug, Clone)]
+pub struct StringStream {
+    chars: Vec<char>,
+    pointer: usize,
+}
+
+impl StringStream {
+    pub fn new(s: &str) -> Self {
+        Self {
+            chars: s.chars().collect(),
+            pointer: 0,
+        }
+    }
+
+    pub fn row_string(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    pub fn position(&self) -> usize {
+        self.pointer
+    }
+
+    pub fn set_position(&mut self, pos: usize) {
+        self.pointer = pos;
+    }
+
+    pub fn current(&self) -> char {
+        self.chars.get(self.pointer).copied().unwrap_or('\0')
+    }
+
+    pub fn next(&self) -> char {
+        self.chars.get(self.pointer + 1).copied().unwrap_or('\0')
+    }
+
+    pub fn eos(&self) -> bool {
+        self.pointer >= self.chars.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    pub fn shift_next(&mut self) {
+        self.pointer += 1;
+    }
+
+    pub fn jump(&mut self, skip: usize) {
+        self.pointer += skip;
+    }
+
+    pub fn seek_end(&mut self) {
+        self.pointer = self.chars.len();
+    }
+
+    pub fn substring_from_current(&self) -> String {
+        if self.pointer >= self.chars.len() {
+            return String::new();
+        }
+        self.chars[self.pointer..].iter().collect()
+    }
+
+    pub fn substring(&self, start: usize, length: usize) -> String {
+        if start >= self.chars.len() || length == 0 {
+            return String::new();
+        }
+        let end = (start + length).min(self.chars.len());
+        self.chars[start..end].iter().collect()
+    }
+
+    /// Relative character offset of `needle` from current pointer, or `None`.
+    pub fn find_str(&self, needle: &str) -> Option<usize> {
+        let needle_chars: Vec<char> = needle.chars().collect();
+        if needle_chars.is_empty() {
+            return Some(0);
+        }
+        if self.pointer + needle_chars.len() > self.chars.len() {
+            return None;
+        }
+        self.chars[self.pointer..]
+            .windows(needle_chars.len())
+            .position(|w| w == needle_chars.as_slice())
+    }
+
+    pub fn find_char(&self, c: char) -> Option<usize> {
+        if self.pointer >= self.chars.len() {
+            return None;
+        }
+        self.chars[self.pointer..].iter().position(|&ch| ch == c)
+    }
+
+    pub fn current_equal_to(&self, other: &str) -> bool {
+        let other_chars: Vec<char> = other.chars().collect();
+        if self.pointer + other_chars.len() > self.chars.len() {
+            return false;
+        }
+        self.chars[self.pointer..self.pointer + other_chars.len()] == other_chars[..]
+    }
+
+    pub fn current_equal_to_ignore_case(&self, other: &str) -> bool {
+        let other_chars: Vec<char> = other.chars().collect();
+        if self.pointer + other_chars.len() > self.chars.len() {
+            return false;
+        }
+        self.chars[self.pointer..self.pointer + other_chars.len()]
+            .iter()
+            .zip(other_chars.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    pub fn triple_symbol(&self) -> bool {
+        if self.pointer + 3 > self.chars.len() {
+            return false;
+        }
+        let c0 = self.chars[self.pointer];
+        c0 == self.chars[self.pointer + 1] && c0 == self.chars[self.pointer + 2]
+    }
+}
+
+/// Line reader supporting `EraStreamReader` semantics: BOM/Shift_JIS decoding,
+/// `_Rename.csv` replacement, comment/whitespace skipping, and `{ ... }` line continuation.
+#[derive(Debug, Clone)]
+pub struct EraStreamReader {
+    filename: String,
+    use_rename: bool,
+    lines: Vec<String>,
+    cursor: usize,
+    cur_no: i32,
+    next_no: i32,
+}
+
+impl EraStreamReader {
+    pub fn open(
+        path: &Path,
+        display_name: Option<&str>,
+        lang: UseLanguage,
+        use_rename: bool,
+    ) -> Result<Self, EmueraError> {
+        let bytes = std::fs::read(path)?;
+        let text = decode_era_bytes(&bytes, lang);
+        let filename = display_name
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+        Ok(Self::from_str(&text, filename, use_rename))
+    }
+
+    pub fn from_str(content: &str, filename: impl Into<String>, use_rename: bool) -> Self {
+        Self {
+            filename: filename.into(),
+            use_rename,
+            lines: split_era_lines(content),
+            cursor: 0,
+            cur_no: 0,
+            next_no: 0,
+        }
+    }
+
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    pub fn line_no(&self) -> i32 {
+        self.cur_no
+    }
+
+    pub fn read_line(&mut self) -> Option<String> {
+        if self.cursor >= self.lines.len() {
+            return None;
+        }
+        self.next_no += 1;
+        self.cur_no = self.next_no;
+        let line = self.lines[self.cursor].clone();
+        self.cursor += 1;
+        Some(line)
+    }
+
+    pub fn read_enabled_line(
+        &mut self,
+        disabled: bool,
+        rename: Option<&RenameMap>,
+        lex_opts: &LexOptions,
+    ) -> Result<Option<StringStream>, EmueraError> {
+        self.cur_no = self.next_no;
+        loop {
+            let Some(mut line) = self.read_line_raw() else {
+                return Ok(None);
+            };
+            self.cur_no += 1;
+            self.next_no += 1;
+            if line.is_empty() {
+                continue;
+            }
+            if self.use_rename
+                && let Some(map) = rename
+            {
+                line = map.apply(&line);
+            }
+            let mut st = StringStream::new(&line);
+            LexicalAnalyzer::skip_white_space(&mut st, lex_opts);
+            if st.eos() {
+                continue;
+            }
+            // Private mod v13: ignore `{` / `}` inside [SKIPSTART]..[SKIPEND] (disabled = true).
+            if !disabled {
+                if st.current() == '}' {
+                    return Err(EmueraError::code_at(
+                        "予期しない行連結終端記号'}'が見つかりました",
+                        ScriptPosition::new(self.filename.clone(), self.cur_no),
+                    ));
+                }
+                if st.current() == '{' {
+                    if line.trim() != "{" {
+                        return Err(EmueraError::code_at(
+                            "行連結始端記号'{'の行に'{'以外の文字を含めることはできません",
+                            ScriptPosition::new(self.filename.clone(), self.cur_no),
+                        ));
+                    }
+                    break;
+                }
+            }
+            return Ok(Some(st));
+        }
+
+        // Line continuation block `{ ... }` keeping `cur_no` on the opening `{` line.
+        let mut buf = String::new();
+        loop {
+            let Some(mut line) = self.read_line_raw() else {
+                return Err(EmueraError::code_at(
+                    "行連結始端記号'{'が使われましたが終端記号'}'が見つかりません",
+                    ScriptPosition::new(self.filename.clone(), self.cur_no),
+                ));
+            };
+            self.next_no += 1;
+            if self.use_rename
+                && let Some(map) = rename
+            {
+                line = map.apply(&line);
+            }
+            let test = line.trim_start();
+            if let Some(first) = test.chars().next() {
+                if first == '}' {
+                    if test.trim() != "}" {
+                        return Err(EmueraError::code_at(
+                            "行連結終端記号'}'の行に'}'以外の文字を含めることはできません",
+                            ScriptPosition::new(self.filename.clone(), self.next_no),
+                        ));
+                    }
+                    break;
+                }
+                // Private mod v3: only a standalone `{` on its line is a nested opener, avoiding `{VAR}` false positives.
+                if first == '{' && test.chars().count() == 1 {
+                    return Err(EmueraError::code_at(
+                        "予期しない行連結始端記号'{'が見つかりました",
+                        ScriptPosition::new(self.filename.clone(), self.next_no),
+                    ));
+                }
+            }
+            buf.push_str(&line);
+            buf.push(' ');
+        }
+        let mut st = StringStream::new(&buf);
+        LexicalAnalyzer::skip_white_space(&mut st, lex_opts);
+        Ok(Some(st))
+    }
+
+    fn read_line_raw(&mut self) -> Option<String> {
+        if self.cursor >= self.lines.len() {
+            return None;
+        }
+        let line = self.lines[self.cursor].clone();
+        self.cursor += 1;
+        Some(line)
+    }
+}
+
+/// Discover files matching an extension (and optional filename prefix) mirroring `Config.GetFiles`.
+/// Excludes bogus extensions longer than 3 chars (`.` + 3 = 4 chars, private mod v14 fix for `.csvX`).
+pub fn discover_files(
+    root_dir: &Path,
+    ext: &str,
+    prefix: Option<&str>,
+    search_subdir: bool,
+    sort_with_filename: bool,
+) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let ext_upper = ext.trim_start_matches('.').to_ascii_uppercase();
+    let prefix_upper = prefix.map(|p| p.to_ascii_uppercase());
+    let mut out = Vec::new();
+    collect_files(
+        root_dir,
+        "",
+        &ext_upper,
+        prefix_upper.as_deref(),
+        search_subdir,
+        sort_with_filename,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn collect_files(
+    dir: &Path,
+    rel_prefix: &str,
+    ext_upper: &str,
+    prefix_upper: Option<&str>,
+    search_subdir: bool,
+    sort: bool,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut subdirs = Vec::new();
+    let mut files = Vec::new();
+
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if search_subdir {
+                subdirs.push((name, path));
+            }
+        } else if path.is_file() {
+            files.push((name, path));
+        }
+    }
+
+    if sort {
+        subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+        files.sort_by_key(|a| a.0.to_ascii_lowercase());
+    }
+
+    if search_subdir {
+        for (name, path) in subdirs {
+            let next_rel = if rel_prefix.is_empty() {
+                format!("{name}\\")
+            } else {
+                format!("{rel_prefix}{name}\\")
+            };
+            collect_files(
+                &path,
+                &next_rel,
+                ext_upper,
+                prefix_upper,
+                search_subdir,
+                sort,
+                out,
+            )?;
+        }
+    }
+
+    for (name, path) in files {
+        let Some(file_ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // Private mod v14: `.ext` total length <= 4 (i.e. ext <= 3 chars) and exact case-insensitive match.
+        if file_ext.len() > 3 || !file_ext.eq_ignore_ascii_case(ext_upper) {
+            continue;
+        }
+        if let Some(pref) = prefix_upper
+            && !name.to_ascii_uppercase().starts_with(pref)
+        {
+            continue;
+        }
+        out.push((format!("{rel_prefix}{name}"), path));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn line_continuation_and_v3_v13_fixes() {
+        let opts = LexOptions::default();
+        // v3: `{VAR}` inside continuation block must NOT trigger nested `{` error
+        let src = "{\n{HOGE} +\n1\n}\n";
+        let mut r = EraStreamReader::from_str(src, "test.erb", false);
+        let st = r.read_enabled_line(false, None, &opts).unwrap().unwrap();
+        assert_eq!(r.line_no(), 1);
+        assert_eq!(st.substring_from_current(), "{HOGE} + 1 ");
+
+        // v13: inside [SKIPSTART]..[SKIPEND] (`disabled = true`), `{` and `}` are ignored
+        let skip_src = "{\nfoo\n}\n";
+        let mut r2 = EraStreamReader::from_str(skip_src, "skip.erb", false);
+        assert_eq!(
+            r2.read_enabled_line(true, None, &opts)
+                .unwrap()
+                .unwrap()
+                .substring_from_current(),
+            "{"
+        );
+        assert_eq!(
+            r2.read_enabled_line(true, None, &opts)
+                .unwrap()
+                .unwrap()
+                .substring_from_current(),
+            "foo"
+        );
+        assert_eq!(
+            r2.read_enabled_line(true, None, &opts)
+                .unwrap()
+                .unwrap()
+                .substring_from_current(),
+            "}"
+        );
+    }
+
+    #[test]
+    fn discover_files_filters_extension_and_sorts() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("emuera_disc_{nanos}"));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("Chara2.csv"), b"").unwrap();
+        std::fs::write(dir.join("Chara1.csv"), b"").unwrap();
+        std::fs::write(dir.join("Chara3.csvX"), b"").unwrap();
+        std::fs::write(sub.join("Chara0.CSV"), b"").unwrap();
+
+        let found = discover_files(&dir, "CSV", Some("CHARA"), true, true).unwrap();
+        let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(rels, vec!["sub\\Chara0.CSV", "Chara1.csv", "Chara2.csv"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

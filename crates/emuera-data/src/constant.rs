@@ -1,0 +1,1496 @@
+use crate::var_code::{
+    COUNT_CHARACTER_INTEGER_ARRAY, COUNT_CHARACTER_INTEGER_ARRAY_2D, COUNT_CHARACTER_STRING_ARRAY,
+    COUNT_CHARACTER_STRING_ARRAY_2D, COUNT_CSV_STRING_ARRAY_1D, COUNT_INTEGER_ARRAY,
+    COUNT_INTEGER_ARRAY_2D, COUNT_INTEGER_ARRAY_3D, COUNT_STRING_ARRAY, COUNT_STRING_ARRAY_2D,
+    COUNT_STRING_ARRAY_3D, VariableCode,
+};
+use emuera_core::{
+    Config, DiagnosticSink, EmueraError, EraStreamReader, LexOptions, LexicalAnalyzer,
+    ScriptPosition, StringStream, WarningLevel, discover_files,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(usize)]
+pub enum CsvNameTable {
+    Abl = 0x00,
+    Exp = 0x01,
+    Talent = 0x02,
+    Palam = 0x03,
+    Train = 0x04,
+    Mark = 0x05,
+    Item = 0x06,
+    Base = 0x07,
+    Source = 0x08,
+    Ex = 0x09,
+    Str = 0x0A,
+    Equip = 0x0B,
+    Tequip = 0x0C,
+    Flag = 0x0D,
+    Tflag = 0x0E,
+    Cflag = 0x0F,
+    Tcvar = 0x10,
+    Cstr = 0x11,
+    Stain = 0x12,
+    Cdflag1 = 0x13,
+    Cdflag2 = 0x14,
+    StrName = 0x15,
+    TstrName = 0x16,
+    SaveStrName = 0x17,
+    Global = 0x18,
+    Globals = 0x19,
+}
+
+impl CsvNameTable {
+    pub fn from_var_code(code: VariableCode) -> Option<Self> {
+        match code {
+            VariableCode::ABLNAME => Some(Self::Abl),
+            VariableCode::EXPNAME => Some(Self::Exp),
+            VariableCode::TALENTNAME => Some(Self::Talent),
+            VariableCode::PALAMNAME => Some(Self::Palam),
+            VariableCode::TRAINNAME => Some(Self::Train),
+            VariableCode::MARKNAME => Some(Self::Mark),
+            VariableCode::ITEMNAME => Some(Self::Item),
+            VariableCode::BASENAME => Some(Self::Base),
+            VariableCode::SOURCENAME => Some(Self::Source),
+            VariableCode::EXNAME => Some(Self::Ex),
+            VariableCode::EQUIPNAME => Some(Self::Equip),
+            VariableCode::TEQUIPNAME => Some(Self::Tequip),
+            VariableCode::FLAGNAME => Some(Self::Flag),
+            VariableCode::TFLAGNAME => Some(Self::Tflag),
+            VariableCode::CFLAGNAME => Some(Self::Cflag),
+            VariableCode::TCVARNAME => Some(Self::Tcvar),
+            VariableCode::CSTRNAME => Some(Self::Cstr),
+            VariableCode::STAINNAME => Some(Self::Stain),
+            VariableCode::CDFLAGNAME1 => Some(Self::Cdflag1),
+            VariableCode::CDFLAGNAME2 => Some(Self::Cdflag2),
+            VariableCode::STRNAME => Some(Self::StrName),
+            VariableCode::TSTRNAME => Some(Self::TstrName),
+            VariableCode::SAVESTRNAME => Some(Self::SaveStrName),
+            VariableCode::GLOBALNAME => Some(Self::Global),
+            VariableCode::GLOBALSNAME => Some(Self::Globals),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterTemplate {
+    pub no: i64,
+    pub csv_no: i64,
+    pub is_sp_chara: bool,
+    pub name: Option<String>,
+    pub callname: Option<String>,
+    pub nickname: Option<String>,
+    pub mastername: Option<String>,
+    pub maxbase: HashMap<usize, i64>,
+    pub mark: HashMap<usize, i64>,
+    pub exp: HashMap<usize, i64>,
+    pub abl: HashMap<usize, i64>,
+    pub talent: HashMap<usize, i64>,
+    pub relation: HashMap<usize, i64>,
+    pub cflag: HashMap<usize, i64>,
+    pub equip: HashMap<usize, i64>,
+    pub juel: HashMap<usize, i64>,
+    pub cstr: HashMap<usize, String>,
+}
+
+impl CharacterTemplate {
+    pub fn new(no: i64) -> Self {
+        Self {
+            no,
+            csv_no: 0,
+            is_sp_chara: false,
+            name: None,
+            callname: None,
+            nickname: None,
+            mastername: None,
+            maxbase: HashMap::new(),
+            mark: HashMap::new(),
+            exp: HashMap::new(),
+            abl: HashMap::new(),
+            talent: HashMap::new(),
+            relation: HashMap::new(),
+            cflag: HashMap::new(),
+            equip: HashMap::new(),
+            juel: HashMap::new(),
+            cstr: HashMap::new(),
+        }
+    }
+
+    pub fn set_sp_flag(&mut self) {
+        if let Some(&v) = self.cflag.get(&0)
+            && v != 0
+        {
+            self.is_sp_chara = true;
+        }
+    }
+}
+
+/// Holds CSV constant tables, array sizes, and character templates (`ConstantData.cs`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConstantData {
+    pub max_data_list: [usize; COUNT_CSV_STRING_ARRAY_1D],
+    pub variable_int_array_length: Vec<usize>,
+    pub variable_str_array_length: Vec<usize>,
+    pub variable_int_array_2d_length: Vec<(usize, usize)>,
+    pub variable_str_array_2d_length: Vec<(usize, usize)>,
+    pub variable_int_array_3d_length: Vec<(usize, usize, usize)>,
+    pub variable_str_array_3d_length: Vec<(usize, usize, usize)>,
+    pub character_int_array_length: Vec<usize>,
+    pub character_str_array_length: Vec<usize>,
+    pub character_int_array_2d_length: Vec<(usize, usize)>,
+    pub character_str_array_2d_length: Vec<(usize, usize)>,
+
+    pub names: Vec<Vec<Option<String>>>,
+    pub name_to_int_dics: Vec<HashMap<String, usize>>,
+    pub relation_dic: HashMap<String, i64>,
+    pub item_price: Vec<i64>,
+    pub character_templates: Vec<CharacterTemplate>,
+}
+
+impl ConstantData {
+    pub fn new() -> Self {
+        let mut max_data_list = [0usize; COUNT_CSV_STRING_ARRAY_1D];
+        max_data_list[CsvNameTable::Abl as usize] = 100;
+        max_data_list[CsvNameTable::Talent as usize] = 1000;
+        max_data_list[CsvNameTable::Exp as usize] = 100;
+        max_data_list[CsvNameTable::Mark as usize] = 100;
+        max_data_list[CsvNameTable::Train as usize] = 1000;
+        max_data_list[CsvNameTable::Palam as usize] = 200;
+        max_data_list[CsvNameTable::Item as usize] = 1000;
+        max_data_list[CsvNameTable::Base as usize] = 100;
+        max_data_list[CsvNameTable::Source as usize] = 1000;
+        max_data_list[CsvNameTable::Ex as usize] = 100;
+        max_data_list[CsvNameTable::Equip as usize] = 100;
+        max_data_list[CsvNameTable::Tequip as usize] = 100;
+        max_data_list[CsvNameTable::Flag as usize] = 10000;
+        max_data_list[CsvNameTable::Tflag as usize] = 1000;
+        max_data_list[CsvNameTable::Cflag as usize] = 1000;
+        max_data_list[CsvNameTable::Tcvar as usize] = 100;
+        max_data_list[CsvNameTable::Cstr as usize] = 100;
+        max_data_list[CsvNameTable::Stain as usize] = 1000;
+        max_data_list[CsvNameTable::Str as usize] = 20000;
+        max_data_list[CsvNameTable::Cdflag1 as usize] = 1;
+        max_data_list[CsvNameTable::Cdflag2 as usize] = 1;
+        max_data_list[CsvNameTable::StrName as usize] = 20000;
+        max_data_list[CsvNameTable::TstrName as usize] = 100;
+        max_data_list[CsvNameTable::SaveStrName as usize] = 100;
+        max_data_list[CsvNameTable::Global as usize] = 1000;
+        max_data_list[CsvNameTable::Globals as usize] = 100;
+
+        let mut variable_int_array_length = vec![1000usize; COUNT_INTEGER_ARRAY];
+        variable_int_array_length[VariableCode::FLAG.slot_index()] = 10000;
+        variable_int_array_length[VariableCode::ITEMPRICE.slot_index()] =
+            max_data_list[CsvNameTable::Item as usize];
+        variable_int_array_length[VariableCode::RANDDATA.slot_index()] = 625;
+
+        let mut variable_str_array_length = vec![100usize; COUNT_STRING_ARRAY];
+        variable_str_array_length[VariableCode::STR.slot_index()] =
+            max_data_list[CsvNameTable::Str as usize];
+
+        let variable_int_array_2d_length = vec![(100usize, 100usize); COUNT_INTEGER_ARRAY_2D];
+        let variable_str_array_2d_length = vec![(100usize, 100usize); COUNT_STRING_ARRAY_2D];
+        let variable_int_array_3d_length =
+            vec![(100usize, 100usize, 100usize); COUNT_INTEGER_ARRAY_3D];
+        let variable_str_array_3d_length =
+            vec![(100usize, 100usize, 100usize); COUNT_STRING_ARRAY_3D];
+
+        let mut character_int_array_length = vec![100usize; COUNT_CHARACTER_INTEGER_ARRAY];
+        character_int_array_length[VariableCode::TALENT.slot_index()] = 1000;
+        character_int_array_length[VariableCode::CFLAG.slot_index()] = 1000;
+        character_int_array_length[VariableCode::JUEL.slot_index()] = 200;
+        character_int_array_length[VariableCode::GOTJUEL.slot_index()] = 200;
+
+        let character_str_array_length = vec![100usize; COUNT_CHARACTER_STRING_ARRAY];
+        let character_int_array_2d_length = vec![(1usize, 1usize); COUNT_CHARACTER_INTEGER_ARRAY_2D];
+        let character_str_array_2d_length = vec![(1usize, 1usize); COUNT_CHARACTER_STRING_ARRAY_2D];
+
+        let names = (0..COUNT_CSV_STRING_ARRAY_1D)
+            .map(|i| vec![None; max_data_list[i]])
+            .collect();
+        let name_to_int_dics = vec![HashMap::new(); COUNT_CSV_STRING_ARRAY_1D];
+        let item_price = vec![0i64; max_data_list[CsvNameTable::Item as usize]];
+
+        Self {
+            max_data_list,
+            variable_int_array_length,
+            variable_str_array_length,
+            variable_int_array_2d_length,
+            variable_str_array_2d_length,
+            variable_int_array_3d_length,
+            variable_str_array_3d_length,
+            character_int_array_length,
+            character_str_array_length,
+            character_int_array_2d_length,
+            character_str_array_2d_length,
+            names,
+            name_to_int_dics,
+            relation_dic: HashMap::new(),
+            item_price,
+            character_templates: Vec::new(),
+        }
+    }
+
+    pub fn load_data(
+        csv_dir: &Path,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<Self, EmueraError> {
+        let mut data = Self::new();
+        data.load_variable_size_data(&csv_dir.join("VariableSize.CSV"), config, diag)?;
+
+        for i in 0..COUNT_CSV_STRING_ARRAY_1D {
+            data.names[i] = vec![None; data.max_data_list[i]];
+            data.name_to_int_dics[i] = HashMap::new();
+        }
+        data.item_price = vec![0i64; data.max_data_list[CsvNameTable::Item as usize]];
+
+        let tables: &[(&str, CsvNameTable, bool)] = &[
+            ("ABL.CSV", CsvNameTable::Abl, false),
+            ("EXP.CSV", CsvNameTable::Exp, false),
+            ("TALENT.CSV", CsvNameTable::Talent, false),
+            ("PALAM.CSV", CsvNameTable::Palam, false),
+            ("TRAIN.CSV", CsvNameTable::Train, false),
+            ("MARK.CSV", CsvNameTable::Mark, false),
+            ("ITEM.CSV", CsvNameTable::Item, true),
+            ("BASE.CSV", CsvNameTable::Base, false),
+            ("SOURCE.CSV", CsvNameTable::Source, false),
+            ("EX.CSV", CsvNameTable::Ex, false),
+            ("STR.CSV", CsvNameTable::Str, false),
+            ("EQUIP.CSV", CsvNameTable::Equip, false),
+            ("TEQUIP.CSV", CsvNameTable::Tequip, false),
+            ("FLAG.CSV", CsvNameTable::Flag, false),
+            ("TFLAG.CSV", CsvNameTable::Tflag, false),
+            ("CFLAG.CSV", CsvNameTable::Cflag, false),
+            ("TCVAR.CSV", CsvNameTable::Tcvar, false),
+            ("CSTR.CSV", CsvNameTable::Cstr, false),
+            ("STAIN.CSV", CsvNameTable::Stain, false),
+            ("CDFLAG1.CSV", CsvNameTable::Cdflag1, false),
+            ("CDFLAG2.CSV", CsvNameTable::Cdflag2, false),
+            ("STRNAME.CSV", CsvNameTable::StrName, false),
+            ("TSTR.CSV", CsvNameTable::TstrName, false),
+            ("SAVESTR.CSV", CsvNameTable::SaveStrName, false),
+            ("GLOBAL.CSV", CsvNameTable::Global, false),
+            ("GLOBALS.CSV", CsvNameTable::Globals, false),
+        ];
+
+        for &(filename, table, load_price) in tables {
+            data.load_data_to(&csv_dir.join(filename), table, load_price, config, diag)?;
+        }
+
+        // Reverse lookup dictionaries (skipping index 10 = STR.CSV; STR uses STRNAME.CSV at index 0x15).
+        for i in 0..COUNT_CSV_STRING_ARRAY_1D {
+            if i == CsvNameTable::Str as usize {
+                continue;
+            }
+            for (j, opt_name) in data.names[i].iter().enumerate() {
+                if let Some(name) = opt_name
+                    && !name.is_empty()
+                {
+                    data.name_to_int_dics[i].entry(name.clone()).or_insert(j);
+                }
+            }
+        }
+
+        data.load_character_data(csv_dir, config, diag)?;
+
+        for tmpl in &data.character_templates {
+            if let Some(n) = &tmpl.name
+                && !n.is_empty()
+            {
+                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
+            }
+            if let Some(n) = &tmpl.callname
+                && !n.is_empty()
+            {
+                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
+            }
+            if let Some(n) = &tmpl.nickname
+                && !n.is_empty()
+            {
+                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
+            }
+            if let Some(n) = &tmpl.mastername
+                && !n.is_empty()
+            {
+                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
+            }
+        }
+
+        Ok(data)
+    }
+
+    pub fn csv_name_list(&self, table: CsvNameTable) -> &[Option<String>] {
+        &self.names[table as usize]
+    }
+
+    fn load_variable_size_data(
+        &mut self,
+        csv_path: &Path,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        if !csv_path.exists() {
+            return Ok(());
+        }
+        let mut reader = EraStreamReader::open(csv_path, None, config.use_language, false)?;
+        let lex_opts = LexOptions {
+            system_allow_full_space: config.system_allow_full_space,
+            ..LexOptions::default()
+        };
+        let mut changed_code = HashSet::new();
+
+        while let Some(st) = reader.read_enabled_line(false, None, &lex_opts)? {
+            let pos = ScriptPosition::new(reader.filename(), reader.line_no());
+            let line = st.substring_from_current();
+            self.change_variable_size_data(&line, &pos, config, &mut changed_code, diag);
+        }
+
+        let end_pos = ScriptPosition::file_only(reader.filename());
+        self.decide_actual_array_size(&end_pos, &mut changed_code, diag)?;
+        Ok(())
+    }
+
+    fn change_variable_size_data(
+        &mut self,
+        line: &str,
+        position: &ScriptPosition,
+        config: &Config,
+        changed_code: &mut HashSet<VariableCode>,
+        diag: &mut DiagnosticSink,
+    ) {
+        let tokens: Vec<&str> = line.split(',').collect();
+        if tokens.len() < 2 {
+            diag.warn("\",\"が必要です", Some(position.clone()), WarningLevel::Warn);
+            return;
+        }
+        let id_token = tokens[0].trim();
+        let Some(code) = VariableCode::from_name(id_token, config.ic_variable) else {
+            diag.warn(
+                "一つ目の値を変数名として認識できません",
+                Some(position.clone()),
+                WarningLevel::Warn,
+            );
+            return;
+        };
+        if !code.is_array_1d() && !code.is_array_2d() && !code.is_array_3d() {
+            diag.warn(
+                format!(
+                    "配列変数でない変数{}のサイズを変更できません",
+                    code.canonical_name()
+                ),
+                Some(position.clone()),
+                WarningLevel::Warn,
+            );
+            return;
+        }
+        if code.is_calc() || code == VariableCode::RANDDATA {
+            diag.warn(
+                format!("{}のサイズは変更できません", code.canonical_name()),
+                Some(position.clone()),
+                WarningLevel::Warn,
+            );
+            return;
+        }
+        let Ok(mut length) = tokens[1].trim().parse::<i32>() else {
+            diag.warn(
+                "二つ目の値を整数値として認識できません",
+                Some(position.clone()),
+                WarningLevel::Warn,
+            );
+            return;
+        };
+
+        let mut length2: i32 = 0;
+        let mut length3: i32 = 0;
+
+        if length <= 0 {
+            if length == 0 {
+                diag.warn(
+                    "配列長に0は指定できません（変数を使用禁止にするには配列長に負の値を指定してください）",
+                    Some(position.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if !code.can_forbid() {
+                diag.warn(
+                    "使用禁止にできない変数に対して負の配列長が指定されています",
+                    Some(position.clone()),
+                    WarningLevel::Error,
+                );
+                return;
+            }
+            if tokens.get(2).is_some_and(|t| {
+                t.trim()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            }) {
+                diag.warn(
+                    "一次元配列のサイズ指定に不必要なデータは無視されます",
+                    Some(position.clone()),
+                    WarningLevel::Info,
+                );
+            }
+            length = 0;
+        } else if code.is_array_1d() {
+            if tokens.get(2).is_some_and(|t| {
+                t.trim()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            }) {
+                diag.warn(
+                    "一次元配列のサイズ指定に不必要なデータは無視されます",
+                    Some(position.clone()),
+                    WarningLevel::Info,
+                );
+            }
+            if !code.is_local() && length < 100 {
+                diag.warn(
+                    "ローカル変数でない一次元配列のサイズを100未満にはできません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if length > 1_000_000 {
+                diag.warn(
+                    "一次元配列のサイズを1000000より大きくすることはできません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+        } else if code.is_array_2d() {
+            if tokens.len() < 3 {
+                diag.warn(
+                    "二次元配列のサイズ指定には2つの数値が必要です",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if tokens.get(3).is_some_and(|t| {
+                t.trim()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            }) {
+                diag.warn(
+                    "二次元配列のサイズ指定に不必要なデータは無視されます",
+                    Some(position.clone()),
+                    WarningLevel::Info,
+                );
+            }
+            let Ok(l2) = tokens[2].trim().parse::<i32>() else {
+                diag.warn(
+                    "三つ目の値を整数値として認識できません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            };
+            length2 = l2;
+            if length < 1 || length2 < 1 {
+                diag.warn(
+                    "配列サイズを1未満にはできません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if length > 1_000_000 || length2 > 1_000_000 {
+                diag.warn(
+                    "配列サイズを1000000より大きくすることはできません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if (length as i64) * (length2 as i64) > 1_000_000 {
+                diag.warn(
+                    "二次元配列の要素数は最大で100万個までです",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+        } else if code.is_array_3d() {
+            if tokens.len() < 4 {
+                diag.warn(
+                    "三次元配列のサイズ指定には3つの数値が必要です",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if tokens.get(4).is_some_and(|t| {
+                t.trim()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            }) {
+                diag.warn(
+                    "三次元配列のサイズ指定に不必要なデータは無視されます",
+                    Some(position.clone()),
+                    WarningLevel::Info,
+                );
+            }
+            let Ok(l2) = tokens[2].trim().parse::<i32>() else {
+                diag.warn(
+                    "三つ目の値を整数値として認識できません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            };
+            let Ok(l3) = tokens[3].trim().parse::<i32>() else {
+                diag.warn(
+                    "四つ目の値を整数値として認識できません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            };
+            length2 = l2;
+            length3 = l3;
+            if length < 1 || length2 < 1 || length3 < 1 {
+                diag.warn(
+                    "配列サイズを1未満にはできません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if length > 1_000_000 || length2 > 1_000_000 || length3 > 1_000_000 {
+                diag.warn(
+                    "配列サイズを1000000より大きくすることはできません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            if (length as i64) * (length2 as i64) * (length3 as i64) > 10_000_000 {
+                diag.warn(
+                    "三次元配列の要素数は最大で1000万個までです",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+        }
+
+        let len = length as usize;
+        let len2 = length2 as usize;
+        let len3 = length3 as usize;
+
+        match code {
+            VariableCode::ITEMNAME | VariableCode::ITEMPRICE => {
+                self.variable_int_array_length[VariableCode::ITEMPRICE.slot_index()] = len;
+                self.max_data_list[CsvNameTable::Item as usize] = len;
+            }
+            VariableCode::STR => {
+                self.variable_str_array_length[VariableCode::STR.slot_index()] = len;
+                self.max_data_list[CsvNameTable::Str as usize] = len;
+            }
+            _ if CsvNameTable::from_var_code(code).is_some() => {
+                let table = CsvNameTable::from_var_code(code).unwrap();
+                self.max_data_list[table as usize] = len;
+            }
+            _ if code.is_chara() => {
+                if code.is_array_2d() {
+                    if code.is_int() {
+                        self.character_int_array_2d_length[code.slot_index()] = (len, len2);
+                    } else {
+                        self.character_str_array_2d_length[code.slot_index()] = (len, len2);
+                    }
+                } else if code.is_int() {
+                    self.character_int_array_length[code.slot_index()] = len;
+                } else {
+                    self.character_str_array_length[code.slot_index()] = len;
+                }
+            }
+            _ if code.is_array_2d() => {
+                if code.is_int() {
+                    self.variable_int_array_2d_length[code.slot_index()] = (len, len2);
+                } else {
+                    self.variable_str_array_2d_length[code.slot_index()] = (len, len2);
+                }
+            }
+            _ if code.is_array_3d() => {
+                if code.is_int() {
+                    self.variable_int_array_3d_length[code.slot_index()] = (len, len2, len3);
+                } else {
+                    self.variable_str_array_3d_length[code.slot_index()] = (len, len2, len3);
+                }
+            }
+            _ => {
+                if code.is_int() {
+                    self.variable_int_array_length[code.slot_index()] = len;
+                } else {
+                    self.variable_str_array_length[code.slot_index()] = len;
+                }
+            }
+        }
+
+        if !changed_code.insert(code) {
+            diag.warn(
+                format!(
+                    "{}の要素数は既に定義されています（上書きします）",
+                    code.canonical_name()
+                ),
+                Some(position.clone()),
+                WarningLevel::Warn,
+            );
+        }
+    }
+
+    fn sync_pair(
+        max_data_list: &mut [usize; COUNT_CSV_STRING_ARRAY_1D],
+        array_len: &mut [usize],
+        main_code: VariableCode,
+        name_code: VariableCode,
+        changed_code: &HashSet<VariableCode>,
+        position: &ScriptPosition,
+        diag: &mut DiagnosticSink,
+    ) {
+        let name_idx = name_code.slot_index();
+        let main_idx = main_code.slot_index();
+        let has_name = changed_code.contains(&name_code);
+        let has_main = changed_code.contains(&main_code);
+
+        if has_name && has_main {
+            if max_data_list[name_idx] != array_len[main_idx] {
+                let bigger = max_data_list[name_idx].max(array_len[main_idx]);
+                let had_zero = max_data_list[name_idx] == 0 || array_len[main_idx] == 0;
+                max_data_list[name_idx] = bigger;
+                array_len[main_idx] = bigger;
+                if had_zero {
+                    diag.warn(
+                        format!(
+                            "{}と{}の禁止設定が異なります（使用禁止を解除します）",
+                            main_code.canonical_name(),
+                            name_code.canonical_name()
+                        ),
+                        Some(position.clone()),
+                        WarningLevel::Warn,
+                    );
+                } else {
+                    diag.warn(
+                        format!(
+                            "{}と{}の要素数が異なります（大きい方に合わせます）",
+                            main_code.canonical_name(),
+                            name_code.canonical_name()
+                        ),
+                        Some(position.clone()),
+                        WarningLevel::Warn,
+                    );
+                }
+            }
+        } else if has_name && !has_main {
+            array_len[main_idx] = max_data_list[name_idx];
+        } else if !has_name && has_main {
+            max_data_list[name_idx] = array_len[main_idx];
+        }
+    }
+
+    fn decide_actual_array_size(
+        &mut self,
+        position: &ScriptPosition,
+        changed_code: &mut HashSet<VariableCode>,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        let char_int_pairs = [
+            (VariableCode::ABL, VariableCode::ABLNAME),
+            (VariableCode::TALENT, VariableCode::TALENTNAME),
+            (VariableCode::EXP, VariableCode::EXPNAME),
+            (VariableCode::MARK, VariableCode::MARKNAME),
+            (VariableCode::BASE, VariableCode::BASENAME),
+            (VariableCode::SOURCE, VariableCode::SOURCENAME),
+            (VariableCode::EX, VariableCode::EXNAME),
+            (VariableCode::EQUIP, VariableCode::EQUIPNAME),
+            (VariableCode::TEQUIP, VariableCode::TEQUIPNAME),
+            (VariableCode::CFLAG, VariableCode::CFLAGNAME),
+            (VariableCode::TCVAR, VariableCode::TCVARNAME),
+            (VariableCode::STAIN, VariableCode::STAINNAME),
+        ];
+        for (main_c, name_c) in char_int_pairs {
+            Self::sync_pair(
+                &mut self.max_data_list,
+                &mut self.character_int_array_length,
+                main_c,
+                name_c,
+                changed_code,
+                position,
+                diag,
+            );
+        }
+
+        Self::sync_pair(
+            &mut self.max_data_list,
+            &mut self.character_str_array_length,
+            VariableCode::CSTR,
+            VariableCode::CSTRNAME,
+            changed_code,
+            position,
+            diag,
+        );
+
+        let var_int_pairs = [
+            (VariableCode::FLAG, VariableCode::FLAGNAME),
+            (VariableCode::TFLAG, VariableCode::TFLAGNAME),
+            (VariableCode::GLOBAL, VariableCode::GLOBALNAME),
+        ];
+        for (main_c, name_c) in var_int_pairs {
+            Self::sync_pair(
+                &mut self.max_data_list,
+                &mut self.variable_int_array_length,
+                main_c,
+                name_c,
+                changed_code,
+                position,
+                diag,
+            );
+        }
+
+        let var_str_pairs = [
+            (VariableCode::STR, VariableCode::STRNAME),
+            (VariableCode::TSTR, VariableCode::TSTRNAME),
+            (VariableCode::SAVESTR, VariableCode::SAVESTRNAME),
+            (VariableCode::GLOBALS, VariableCode::GLOBALSNAME),
+        ];
+        for (main_c, name_c) in var_str_pairs {
+            Self::sync_pair(
+                &mut self.max_data_list,
+                &mut self.variable_str_array_length,
+                main_c,
+                name_c,
+                changed_code,
+                position,
+                diag,
+            );
+        }
+
+        // PALAM / JUEL / PALAMNAME synchronization
+        let param_idx = CsvNameTable::Palam as usize;
+        let palam_slot = VariableCode::PALAM.slot_index();
+        let juel_slot = VariableCode::JUEL.slot_index();
+        if changed_code.contains(&VariableCode::PALAM)
+            || changed_code.contains(&VariableCode::JUEL)
+        {
+            let pj_max = self.character_int_array_length[palam_slot]
+                .max(self.character_int_array_length[juel_slot]);
+            if changed_code.contains(&VariableCode::PALAMNAME) {
+                if self.max_data_list[param_idx] != pj_max {
+                    let bigger = self.max_data_list[param_idx].max(pj_max);
+                    self.max_data_list[param_idx] = bigger;
+                    if self.character_int_array_length[palam_slot] == pj_max {
+                        self.character_int_array_length[palam_slot] = bigger;
+                    }
+                    if self.character_int_array_length[juel_slot] == pj_max {
+                        self.character_int_array_length[juel_slot] = bigger;
+                    }
+                    diag.warn(
+                        "PALAMとJUELとPALAMNAMEの要素数が不適切です",
+                        Some(position.clone()),
+                        WarningLevel::Warn,
+                    );
+                }
+            } else {
+                self.max_data_list[param_idx] = pj_max;
+            }
+        } else if changed_code.contains(&VariableCode::PALAMNAME) {
+            self.character_int_array_length[palam_slot] = self.max_data_list[param_idx];
+            if self.max_data_list[param_idx] < self.character_int_array_length[juel_slot] {
+                diag.warn(
+                    "PALAMNAMEの要素数がJUELより少なくなっています（JUELに合わせます）",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                self.max_data_list[param_idx] = self.character_int_array_length[juel_slot];
+            }
+        }
+
+        // CDFLAG / CDFLAGNAME1 / CDFLAGNAME2 synchronization
+        let cd1_idx = CsvNameTable::Cdflag1 as usize;
+        let cd2_idx = CsvNameTable::Cdflag2 as usize;
+        let cd_slot = VariableCode::CDFLAG.slot_index();
+        let cdflag_name_changed = changed_code.contains(&VariableCode::CDFLAGNAME1)
+            || changed_code.contains(&VariableCode::CDFLAGNAME2);
+        let (mut l1, mut l2) = self.character_int_array_2d_length[cd_slot];
+        if changed_code.contains(&VariableCode::CDFLAG) && cdflag_name_changed {
+            if l1 != self.max_data_list[cd1_idx] || l2 != self.max_data_list[cd2_idx] {
+                return Err(EmueraError::code_at(
+                    "CDFLAGの要素数とCDFLAGNAME1及びCDFLAGNAME2の要素数が一致していません",
+                    position.clone(),
+                ));
+            }
+        } else if cdflag_name_changed && !changed_code.contains(&VariableCode::CDFLAG) {
+            l1 = self.max_data_list[cd1_idx];
+            l2 = self.max_data_list[cd2_idx];
+            if l1.saturating_mul(l2) > 1_000_000 {
+                return Err(EmueraError::code_at(
+                    "CDFLAGの要素数が多すぎます（CDFLAGNAME1とCDFLAGNAME2の要素数の積が100万を超えています）",
+                    position.clone(),
+                ));
+            }
+            self.character_int_array_2d_length[cd_slot] = (l1, l2);
+        } else if !cdflag_name_changed && changed_code.contains(&VariableCode::CDFLAG) {
+            self.max_data_list[cd1_idx] = l1;
+            self.max_data_list[cd2_idx] = l2;
+        }
+
+        changed_code.clear();
+        Ok(())
+    }
+
+    fn load_data_to(
+        &mut self,
+        csv_path: &Path,
+        table: CsvNameTable,
+        load_price: bool,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        if !csv_path.exists() {
+            return Ok(());
+        }
+        let mut reader = EraStreamReader::open(csv_path, None, config.use_language, false)?;
+        let lex_opts = LexOptions {
+            system_allow_full_space: config.system_allow_full_space,
+            ..LexOptions::default()
+        };
+        let target_idx = table as usize;
+        let target_len = self.names[target_idx].len();
+        let mut defined = HashSet::new();
+
+        while let Some(st) = reader.read_enabled_line(false, None, &lex_opts)? {
+            let pos = ScriptPosition::new(reader.filename(), reader.line_no());
+            let line = st.substring_from_current();
+            let tokens: Vec<&str> = line.split(',').collect();
+            if tokens.len() < 2 {
+                diag.warn("\",\"が必要です", Some(pos), WarningLevel::Warn);
+                continue;
+            }
+            let Ok(index) = tokens[0].trim().parse::<i32>() else {
+                diag.warn(
+                    "一つ目の値を整数値に変換できません",
+                    Some(pos),
+                    WarningLevel::Warn,
+                );
+                continue;
+            };
+            if target_len == 0 {
+                diag.warn(
+                    "禁止設定された名前配列です",
+                    Some(pos),
+                    WarningLevel::Error,
+                );
+                break;
+            }
+            if index < 0 || (index as usize) >= target_len {
+                diag.warn(
+                    format!("{index}は配列の範囲外です"),
+                    Some(pos),
+                    WarningLevel::Warn,
+                );
+                continue;
+            }
+            let idx = index as usize;
+            if !defined.insert(idx) {
+                diag.warn(
+                    format!("{index}番目の要素はすでに定義されています（新しい値で上書きします）"),
+                    Some(pos.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            self.names[target_idx][idx] = Some(tokens[1].to_string());
+            if load_price && tokens.len() >= 3 {
+                match tokens[2].trim_end().trim_start().parse::<i64>() {
+                    Ok(price) => self.item_price[idx] = price,
+                    Err(_) => diag.warn("金額が読み取れません", Some(pos), WarningLevel::Warn),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_character_data(
+        &mut self,
+        csv_dir: &Path,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        if !csv_dir.is_dir() {
+            return Ok(());
+        }
+        let csv_paths = discover_files(
+            csv_dir,
+            "CSV",
+            Some("CHARA"),
+            config.search_subdirectory,
+            config.sort_with_filename,
+        )?;
+        for (rel_name, full_path) in csv_paths {
+            self.load_character_data_file(&full_path, &rel_name, config, diag)?;
+        }
+
+        if config.compati_callname {
+            for tmpl in &mut self.character_templates {
+                if tmpl.callname.as_deref().unwrap_or("").is_empty() {
+                    tmpl.callname = tmpl.name.clone();
+                }
+            }
+        }
+        for tmpl in &mut self.character_templates {
+            tmpl.set_sp_flag();
+        }
+
+        let mut normal_map: HashMap<i64, bool> = HashMap::new();
+        let mut sp_map: HashMap<i64, bool> = HashMap::new();
+        for tmpl in &self.character_templates {
+            let map = if config.compati_sp_chara && tmpl.is_sp_chara {
+                &mut sp_map
+            } else {
+                &mut normal_map
+            };
+            if let Some(&prev_is_sp) = map.get(&tmpl.no) {
+                if !config.compati_sp_chara && tmpl.is_sp_chara != prev_is_sp {
+                    diag.warn(
+                        format!(
+                            "番号{}のキャラが複数回定義されています(SPキャラとして定義するには互換性オプション「SPキャラを使用する」をONにしてください)",
+                            tmpl.no
+                        ),
+                        None,
+                        WarningLevel::Warn,
+                    );
+                } else {
+                    diag.warn(
+                        format!("番号{}のキャラが複数回定義されています", tmpl.no),
+                        None,
+                        WarningLevel::Warn,
+                    );
+                }
+            } else {
+                map.insert(tmpl.no, tmpl.is_sp_chara);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_character_data_file(
+        &mut self,
+        csv_path: &Path,
+        csv_name: &str,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        let mut reader = EraStreamReader::open(csv_path, Some(csv_name), config.use_language, false)?;
+        let lex_opts = LexOptions {
+            system_allow_full_space: config.system_allow_full_space,
+            ..LexOptions::default()
+        };
+        let mut tmpl: Option<CharacterTemplate> = None;
+
+        while let Some(st) = reader.read_enabled_line(false, None, &lex_opts)? {
+            let pos = ScriptPosition::new(reader.filename(), reader.line_no());
+            let line = st.substring_from_current();
+            let tokens: Vec<&str> = line.split(',').collect();
+            if tokens.len() < 2 {
+                diag.warn("\",\"が必要です", Some(pos), WarningLevel::Warn);
+                continue;
+            }
+            if tokens[0].is_empty() {
+                diag.warn("\",\"で始まっています", Some(pos), WarningLevel::Warn);
+                continue;
+            }
+            let is_no = if config.ic_variable {
+                tokens[0].eq_ignore_ascii_case("NO") || tokens[0] == "番号"
+            } else {
+                tokens[0] == "NO" || tokens[0] == "番号"
+            };
+            if is_no {
+                if tmpl.is_some() {
+                    diag.warn("番号が二重に定義されました", Some(pos), WarningLevel::Warn);
+                    continue;
+                }
+                let Ok(index) = tokens[1].trim_end().trim_start().parse::<i64>() else {
+                    diag.warn(
+                        format!("{}を整数値に変換できません", tokens[1]),
+                        Some(pos),
+                        WarningLevel::Warn,
+                    );
+                    continue;
+                };
+                let mut t = CharacterTemplate::new(index);
+                let upper = reader.filename().to_ascii_uppercase();
+                if let Some(idx) = upper.find("CHARA") {
+                    let digits: String = upper[idx + 5..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    t.csv_no = if digits.is_empty() {
+                        0
+                    } else {
+                        digits.parse().unwrap_or(0)
+                    };
+                }
+                tmpl = Some(t);
+                continue;
+            }
+            let Some(ref mut t) = tmpl else {
+                diag.warn(
+                    "番号が定義される前に他のデータが始まりました",
+                    Some(pos),
+                    WarningLevel::Warn,
+                );
+                continue;
+            };
+            self.apply_character_template_line(t, &tokens, &pos, diag);
+        }
+
+        if let Some(t) = tmpl {
+            self.character_templates.push(t);
+        }
+        Ok(())
+    }
+
+    fn apply_character_template_line(
+        &self,
+        chara: &mut CharacterTemplate,
+        tokens: &[&str],
+        position: &ScriptPosition,
+        diag: &mut DiagnosticSink,
+    ) {
+        let varname = tokens[0].to_ascii_uppercase();
+        enum Target<'a> {
+            Int {
+                map: &'a mut HashMap<usize, i64>,
+                length: usize,
+                names: Option<&'a HashMap<String, usize>>,
+                err_pos: &'static str,
+            },
+            Str {
+                map: &'a mut HashMap<usize, String>,
+                length: usize,
+                names: Option<&'a HashMap<String, usize>>,
+                err_pos: &'static str,
+            },
+        }
+
+        let target = match varname.as_str() {
+            "NAME" | "名前" => {
+                chara.name = Some(tokens[1].to_string());
+                return;
+            }
+            "CALLNAME" | "呼び名" => {
+                chara.callname = Some(tokens[1].to_string());
+                return;
+            }
+            "NICKNAME" | "あだ名" => {
+                chara.nickname = Some(tokens[1].to_string());
+                return;
+            }
+            "MASTERNAME" | "主人の呼び方" => {
+                chara.mastername = Some(tokens[1].to_string());
+                return;
+            }
+            // Private mod v16: ISASSI / 助手 in Chara*.csv is silently ignored.
+            "ISASSI" | "助手" => return,
+            "MARK" | "刻印" => Target::Int {
+                map: &mut chara.mark,
+                length: self.character_int_array_length[VariableCode::MARK.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Mark as usize]),
+                err_pos: "mark.csv",
+            },
+            "EXP" | "経験" => Target::Int {
+                map: &mut chara.exp,
+                length: self.character_int_array_length[VariableCode::EXP.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Exp as usize]),
+                err_pos: "exp.csv",
+            },
+            "ABL" | "能力" => Target::Int {
+                map: &mut chara.abl,
+                length: self.character_int_array_length[VariableCode::ABL.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Abl as usize]),
+                err_pos: "abl.csv",
+            },
+            "BASE" | "基礎" => Target::Int {
+                map: &mut chara.maxbase,
+                length: self.character_int_array_length[VariableCode::MAXBASE.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Base as usize]),
+                err_pos: "base.csv",
+            },
+            "TALENT" | "素質" => Target::Int {
+                map: &mut chara.talent,
+                length: self.character_int_array_length[VariableCode::TALENT.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Talent as usize]),
+                err_pos: "talent.csv",
+            },
+            "RELATION" | "相性" => Target::Int {
+                map: &mut chara.relation,
+                length: self.character_int_array_length[VariableCode::RELATION.slot_index()],
+                names: None,
+                err_pos: "",
+            },
+            "CFLAG" | "フラグ" => Target::Int {
+                map: &mut chara.cflag,
+                length: self.character_int_array_length[VariableCode::CFLAG.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Cflag as usize]),
+                err_pos: "cflag.csv",
+            },
+            "EQUIP" | "装着物" => Target::Int {
+                map: &mut chara.equip,
+                length: self.character_int_array_length[VariableCode::EQUIP.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Equip as usize]),
+                err_pos: "equip.csv",
+            },
+            "JUEL" | "珠" => Target::Int {
+                map: &mut chara.juel,
+                length: self.character_int_array_length[VariableCode::JUEL.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Palam as usize]),
+                err_pos: "palam.csv",
+            },
+            "CSTR" => Target::Str {
+                map: &mut chara.cstr,
+                length: self.character_str_array_length[VariableCode::CSTR.slot_index()],
+                names: Some(&self.name_to_int_dics[CsvNameTable::Cstr as usize]),
+                err_pos: "cstr.csv",
+            },
+            _ => {
+                diag.warn(
+                    format!("\"{}\"は解釈できない識別子です", tokens[0]),
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+        };
+
+        let (length, names, err_pos) = match &target {
+            Target::Int {
+                length,
+                names,
+                err_pos,
+                ..
+            } => (*length, *names, *err_pos),
+            Target::Str {
+                length,
+                names,
+                err_pos,
+                ..
+            } => (*length, *names, *err_pos),
+        };
+
+        if length == 0 {
+            diag.warn(
+                format!("{varname}は禁止設定された変数です"),
+                Some(position.clone()),
+                WarningLevel::Error,
+            );
+            return;
+        }
+
+        let p1_opt = try_csv_int64(tokens[1].trim_end());
+        let mut index: Option<usize> = None;
+        if let Some(p1) = p1_opt {
+            if p1 < 0 || (p1 as usize) >= length {
+                diag.warn(
+                    format!("{p1}は配列の範囲外です"),
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            index = Some(p1 as usize);
+        } else if let Some(name_dic) = names {
+            let Some(&resolved) = name_dic.get(tokens[1]) else {
+                diag.warn(
+                    format!("{err_pos}の中に\"{}\"の定義がありません", tokens[1]),
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            };
+            if resolved >= length {
+                diag.warn(
+                    format!("\"{}\"は配列の範囲外です", tokens[1]),
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+                return;
+            }
+            index = Some(resolved);
+        }
+
+        let Some(idx) = index else {
+            if tokens[1].is_empty() {
+                diag.warn(
+                    "二つ目の識別子がありません",
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+            } else {
+                diag.warn(
+                    format!("\"{}\"は解釈できない識別子です", tokens[1]),
+                    Some(position.clone()),
+                    WarningLevel::Warn,
+                );
+            }
+            return;
+        };
+
+        match target {
+            Target::Str { map, .. } => {
+                let val = if tokens.len() < 3 {
+                    diag.warn(
+                        "三つ目の識別子がありません",
+                        Some(position.clone()),
+                        WarningLevel::Warn,
+                    );
+                    String::new()
+                } else {
+                    tokens[2].to_string()
+                };
+                if map.contains_key(&idx) {
+                    diag.warn(
+                        format!("{varname}の{idx}番目の要素は既に定義されています(上書きします)"),
+                        Some(position.clone()),
+                        WarningLevel::Warn,
+                    );
+                }
+                map.insert(idx, val);
+            }
+            Target::Int { map, .. } => {
+                let p2 = tokens.get(2).and_then(|s| try_csv_int64(s)).unwrap_or(1);
+                if map.contains_key(&idx) {
+                    diag.warn(
+                        format!("{varname}の{idx}番目の要素は既に定義されています(上書きします)"),
+                        Some(position.clone()),
+                        WarningLevel::Warn,
+                    );
+                }
+                map.insert(idx, p2);
+            }
+        }
+    }
+
+    pub fn is_defined(&self, code: VariableCode, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if code == VariableCode::CDFLAG {
+            return self.name_to_int_dics[CsvNameTable::Cdflag1 as usize].contains_key(key)
+                || self.name_to_int_dics[CsvNameTable::Cdflag2 as usize].contains_key(key);
+        }
+        if matches!(
+            code,
+            VariableCode::RELATION
+                | VariableCode::NAME
+                | VariableCode::CALLNAME
+                | VariableCode::NICKNAME
+                | VariableCode::MASTERNAME
+        ) {
+            return self.relation_dic.contains_key(key);
+        }
+        self.keyword_table_for(code, -1)
+            .ok()
+            .is_some_and(|(dic, _)| dic.contains_key(key))
+    }
+
+    pub fn try_keyword_to_int(&self, code: VariableCode, key: &str, index: i32) -> Option<i64> {
+        if key.is_empty() {
+            return None;
+        }
+        if matches!(
+            code,
+            VariableCode::RELATION
+                | VariableCode::NAME
+                | VariableCode::CALLNAME
+                | VariableCode::NICKNAME
+                | VariableCode::MASTERNAME
+        ) {
+            if index >= 0 && code != VariableCode::RELATION {
+                return None;
+            }
+            if index >= 0 && index != 1 {
+                return None;
+            }
+            return self.relation_dic.get(key).copied();
+        }
+        self.keyword_table_for(code, index)
+            .ok()
+            .and_then(|(dic, _)| dic.get(key).map(|&v| v as i64))
+    }
+
+    pub fn keyword_to_int(
+        &self,
+        code: VariableCode,
+        key: &str,
+        index: i32,
+    ) -> Result<i64, EmueraError> {
+        if key.is_empty() {
+            return Err(EmueraError::code("キーワードを空には出来ません"));
+        }
+        if matches!(
+            code,
+            VariableCode::RELATION
+                | VariableCode::NAME
+                | VariableCode::CALLNAME
+                | VariableCode::NICKNAME
+                | VariableCode::MASTERNAME
+        ) {
+            if index >= 0 {
+                if code != VariableCode::RELATION {
+                    return Err(EmueraError::code(format!(
+                        "配列変数{}の要素を文字列で指定することはできません",
+                        code.canonical_name()
+                    )));
+                }
+                if index != 1 {
+                    return Err(EmueraError::code(format!(
+                        "配列変数{}の{}番目の要素を文字列で指定することはできません",
+                        code.canonical_name(),
+                        index + 1
+                    )));
+                }
+            }
+            return self.relation_dic.get(key).copied().ok_or_else(|| {
+                EmueraError::code(format!("chara*.csvの中に\"{key}\"の定義がありません"))
+            });
+        }
+
+        let (dic, err_pos) = self.keyword_table_for(code, index)?;
+        dic.get(key)
+            .map(|&v| v as i64)
+            .ok_or_else(|| EmueraError::code(format!("{err_pos}の中に\"{key}\"の定義がありません")))
+    }
+
+    fn keyword_table_for(
+        &self,
+        code: VariableCode,
+        index: i32,
+    ) -> Result<(&HashMap<String, usize>, &'static str), EmueraError> {
+        let (table, err_pos, allow_index): (CsvNameTable, &'static str, i32) = match code {
+            VariableCode::ABL => (CsvNameTable::Abl, "abl.csv", 1),
+            VariableCode::EXP => (CsvNameTable::Exp, "exp.csv", 1),
+            VariableCode::TALENT => (CsvNameTable::Talent, "talent.csv", 1),
+            VariableCode::UP | VariableCode::DOWN => (CsvNameTable::Palam, "palam.csv", 0),
+            VariableCode::PALAM
+            | VariableCode::JUEL
+            | VariableCode::GOTJUEL
+            | VariableCode::CUP
+            | VariableCode::CDOWN => (CsvNameTable::Palam, "palam.csv", 1),
+            VariableCode::TRAINNAME => (CsvNameTable::Train, "train.csv", 0),
+            VariableCode::MARK => (CsvNameTable::Mark, "mark.csv", 1),
+            VariableCode::ITEM | VariableCode::ITEMSALES | VariableCode::ITEMPRICE => {
+                (CsvNameTable::Item, "Item.csv", 0)
+            }
+            VariableCode::LOSEBASE => (CsvNameTable::Base, "base.csv", 0),
+            VariableCode::BASE | VariableCode::MAXBASE | VariableCode::DOWNBASE => {
+                (CsvNameTable::Base, "base.csv", 1)
+            }
+            VariableCode::SOURCE => (CsvNameTable::Source, "source.csv", 1),
+            VariableCode::EX | VariableCode::NOWEX => (CsvNameTable::Ex, "ex.csv", 1),
+            VariableCode::EQUIP => (CsvNameTable::Equip, "equip.csv", 1),
+            VariableCode::TEQUIP => (CsvNameTable::Tequip, "tequip.csv", 1),
+            VariableCode::FLAG => (CsvNameTable::Flag, "flag.csv", 0),
+            VariableCode::TFLAG => (CsvNameTable::Tflag, "tflag.csv", 0),
+            VariableCode::CFLAG => (CsvNameTable::Cflag, "cflag.csv", 1),
+            VariableCode::TCVAR => (CsvNameTable::Tcvar, "tcvar.csv", 1),
+            VariableCode::CSTR => (CsvNameTable::Cstr, "cstr.csv", 1),
+            VariableCode::STAIN => (CsvNameTable::Stain, "stain.csv", 1),
+            VariableCode::CDFLAGNAME1 => (CsvNameTable::Cdflag1, "cdflag1.csv", 0),
+            VariableCode::CDFLAGNAME2 => (CsvNameTable::Cdflag2, "cdflag2.csv", 0),
+            VariableCode::CDFLAG => {
+                return match index {
+                    1 => Ok((
+                        &self.name_to_int_dics[CsvNameTable::Cdflag1 as usize],
+                        "cdflag1.csv",
+                    )),
+                    2 => Ok((
+                        &self.name_to_int_dics[CsvNameTable::Cdflag2 as usize],
+                        "cdflag2.csv",
+                    )),
+                    i if i >= 0 => Err(EmueraError::code(format!(
+                        "配列変数CDFLAGの{}番目の要素を文字列で指定することはできません",
+                        i + 1
+                    ))),
+                    _ => Err(EmueraError::code(
+                        "CDFLAGの要素の取得にはCDFLAGNAME1又はCDFLAGNAME2を使用します",
+                    )),
+                };
+            }
+            VariableCode::STR => (CsvNameTable::StrName, "strname.csv", 0),
+            VariableCode::TSTR => (CsvNameTable::TstrName, "tstr.csv", 0),
+            VariableCode::SAVESTR => (CsvNameTable::SaveStrName, "savestr.csv", 0),
+            VariableCode::GLOBAL => (CsvNameTable::Global, "global.csv", 0),
+            VariableCode::GLOBALS => (CsvNameTable::Globals, "globals.csv", 0),
+            _ => {
+                return Err(EmueraError::code(format!(
+                    "配列変数{}の要素を文字列で指定することはできません",
+                    code.canonical_name()
+                )));
+            }
+        };
+
+        if index >= 0 && index != allow_index {
+            return Err(EmueraError::code(format!(
+                "配列変数{}の{}番目の要素を文字列で指定することはできません",
+                code.canonical_name(),
+                index + 1
+            )));
+        }
+        Ok((&self.name_to_int_dics[table as usize], err_pos))
+    }
+
+    pub fn get_character_template(&self, no: i64) -> Option<&CharacterTemplate> {
+        self.character_templates.iter().find(|c| c.no == no)
+    }
+
+    pub fn get_character_template_use_sp(
+        &self,
+        no: i64,
+        sp: bool,
+        compati_sp_chara: bool,
+    ) -> Option<&CharacterTemplate> {
+        self.character_templates.iter().find(|c| {
+            c.no == no && (!compati_sp_chara || c.is_sp_chara == sp)
+        })
+    }
+
+    pub fn get_character_template_from_csv_no(&self, csv_no: i64) -> Option<&CharacterTemplate> {
+        self.character_templates.iter().find(|c| c.csv_no == csv_no)
+    }
+}
+
+impl Default for ConstantData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn try_csv_int64(raw: &str) -> Option<i64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut st = StringStream::new(raw);
+    let mut sign = 1i64;
+    if st.current() == '+' {
+        st.shift_next();
+    } else if st.current() == '-' {
+        sign = -1;
+        st.shift_next();
+    }
+    if !st.current().is_ascii_digit() {
+        return None;
+    }
+    LexicalAnalyzer::read_int64(&mut st, false)
+        .ok()
+        .map(|v| v.wrapping_mul(sign))
+}

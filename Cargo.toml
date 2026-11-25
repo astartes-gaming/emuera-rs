@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emuera-core",
+    "crates/emuera-data",
+    "crates/emuera-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Zlib"
+
+[workspace.dependencies]
+bitflags = { version = "2", features = ["serde"] }
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
