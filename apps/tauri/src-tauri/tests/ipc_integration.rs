@@ -303,7 +303,8 @@ fn default_config_without_emuera_config_sets_window_geometry_and_clears_stale_cl
         Some(emuera_tauri::session::WindowGeometry {
             title: "Emuera".into(),
             inner_width: 957,
-            inner_height: 671,
+            // 620 + (input bar 46 - line height 17) + stage vertical padding 16; the native menu bar is non-client.
+            inner_height: 665,
             sizable_window: false,
             set_window_pos: true,
             window_pos_x: 120,
@@ -313,4 +314,19 @@ fn default_config_without_emuera_config_sets_window_geometry_and_clears_stale_cl
     );
     let cfg = app.get_config().config;
     assert_eq!(app.process_mut().unwrap().console().client_width(&cfg), 940);
+}
+
+#[test]
+fn config_state_carries_defaults_and_batches_do_not_resend_snapshot_warnings() {
+    let game = fixture("WAIT");
+    let mut app = AppSession::new();
+    let snap = app.load_game(game.0.clone(), None, false);
+    assert_loaded(&snap);
+    let state = app.get_config();
+    assert_eq!(
+        serde_json::to_value(&state.defaults).unwrap(),
+        serde_json::to_value(emuera_core::Config::default()).unwrap()
+    );
+    let _ = app.get_session_state();
+    assert!(app.continue_run().warnings.is_empty(), "warnings already in the snapshot are not sent again");
 }

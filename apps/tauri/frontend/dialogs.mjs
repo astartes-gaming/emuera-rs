@@ -14,8 +14,41 @@ const ENUMS = {
   editor_type: ["Sakura", "TeraPad", "EmEditor", "UserSetting"],
 };
 
+/** Short explanations shown under the label (only where the label alone is not enough). */
+export const CONFIG_DESCRIPTIONS = {
+  allow_multiple_instances: "同じゲームを複数同時に起動できるようにします。",
+  allow_long_input_by_mouse: "1文字入力の待ちでも、ボタンのクリックなら2文字以上を入力できるようにします。",
+  window_x: "ゲーム画面の幅（ピクセル）。",
+  window_y: "ゲーム画面の高さ（ピクセル）。",
+  max_log: "保持する履歴（バックログ）の最大行数。",
+  scroll_height: "マウスホイール1回でスクロールする行数。",
+  skip_frame: "処理が重いときに描画を省略してよい最大フレーム数。",
+  font_name: "ゲーム画面のフォント。レイアウトが崩れないよう等幅フォントを推奨します。",
+  line_height: "1行の高さ（ピクセル）。フォントサイズより小さいと文字が重なります。",
+  focus_color: "マウスが乗っているボタンの文字色。",
+  log_color: "履歴を遡って表示している間の文字色。",
+  button_wrap: "ボタンの文字列が行末で途中改行されないようにします。",
+  print_c_per_line: "PRINTC 系で1行に並べる項目数。",
+  print_c_length: "PRINTC 系で揃える1項目の幅（半角文字数）。",
+  search_subdirectory: "ERB / CSV フォルダのサブフォルダも読み込みます。",
+  sort_with_filename: "ERB をファイル名順に読み込みます。",
+  infinite_loop_alert_time: "処理がこの時間（ミリ秒）続いたら無限ループの可能性を警告します。",
+  display_warning_level: "このレベル以上の警告だけを表示します（0 = すべて、1 = 通常以上、2 = エラー以上）。",
+  reduce_argument_on_load: "命令の引数を読み込み時に解析しておくかどうか。",
+  ignore_uncalled_function: "どこからも呼ばれない関数の解析を省きます。",
+  function_not_found_warning: "存在しない関数を呼ぶ処理を見つけたときの警告の出し方。",
+  function_not_called_warning: "どこからも呼ばれない関数があるときの警告の出し方。",
+  last_key: "セーブデータの互換性チェックに使う値。通常は変更しません。",
+  save_data_nos: "セーブ・ロード画面に一度に表示するセーブデータの数。",
+  text_editor: "エラー行を開くときに使うテキストエディタのパス。",
+  editor_argument: "エディタに行番号を渡す引数の書式。",
+  compati_error_line: "解釈できない行があっても起動を続けます（その行は実行時にエラーになります）。",
+  use_save_folder: "セーブデータをゲームフォルダ直下ではなく sav フォルダに保存します。",
+  system_save_in_binary: "セーブデータをバイナリ形式で保存します。",
+};
+
 // [key, ConfigCode::code_name(), japanese label, type]
-const F = (key, code, label, type = "bool") => ({ key, code, label, type, options: ENUMS[key] });
+const F = (key, code, label, type = "bool") => ({ key, code, label, type, options: ENUMS[key], desc: CONFIG_DESCRIPTIONS[key] ?? "" });
 
 export const CONFIG_TABS = [
   {
@@ -144,20 +177,50 @@ export function coerceFieldValue(field, raw) {
   }
 }
 
+const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Case-insensitive match of a search query against a field's label, code name and description. */
+export function fieldMatches(field, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return true;
+  return [field.label, field.code, field.key, field.desc].some((t) => String(t ?? "").toLowerCase().includes(q));
+}
+
 export function createConfigModel(invoke) {
   let original = null;
   let draft = null;
+  let defaults = null;
   let fixed = new Set();
   const model = {
     get config() { return draft; },
     get fixedKeys() { return [...fixed]; },
     get dirty() { return JSON.stringify(original) !== JSON.stringify(draft); },
+    get hasDefaults() { return !!defaults; },
     async load() {
       const res = await invoke("get_config", {});
       original = res.config;
       draft = JSON.parse(JSON.stringify(res.config));
+      defaults = res.defaults ? JSON.parse(JSON.stringify(res.defaults)) : null;
       fixed = new Set(res.fixed_keys ?? []);
       return model;
+    },
+    /** Value differs from what was loaded (unsaved edit). */
+    isChanged(key) { return !!draft && !sameValue(draft[key], original?.[key]); },
+    /** Value differs from the built-in default (false when defaults are unknown). */
+    differsFromDefault(key) { return !!defaults && !!draft && key in defaults && !sameValue(draft[key], defaults[key]); },
+    defaultOf(key) { return defaults?.[key]; },
+    /** Resets one field to its default; false if locked or no default is known. */
+    resetToDefault(key) {
+      const field = CONFIG_FIELDS.find((f) => f.key === key);
+      if (!field || !draft || !defaults || !(key in defaults) || model.isFixed(field)) return false;
+      draft[key] = JSON.parse(JSON.stringify(defaults[key]));
+      return true;
+    },
+    /** Resets every editable (non-fixed) field; returns the keys that changed. */
+    resetAllToDefault() {
+      const changed = [];
+      for (const f of CONFIG_FIELDS) if (model.differsFromDefault(f.key) && model.resetToDefault(f.key)) changed.push(f.key);
+      return changed;
     },
     isFixed(field) { return fixed.has(field.code); },
     /** Returns true when applied; false if locked by _fixed.config or invalid. */
@@ -302,37 +365,97 @@ export async function showConfigDialog({ doc, invoke, onSaved, onError }) {
   const model = createConfigModel(invoke);
   await model.load();
   const m = openModal(doc, "コンフィグ", { wide: true });
+  m.box.classList.add("config-modal");
   const inputs = new Map();
+  const rows = new Map(); // key -> { row, reset, locked }
+
+  const readInput = (f, input) => (f.type === "bool" ? input.checked : input.value);
+  const writeInput = (f, input, v) => {
+    if (f.type === "bool") input.checked = !!v;
+    else if (f.type === "color") input.value = colorToHex(v);
+    else input.value = v ?? "";
+  };
+  const refreshRow = (key) => {
+    const r = rows.get(key);
+    if (!r) return;
+    r.row.classList.toggle("changed", model.isChanged(key));
+    r.reset.hidden = r.locked || !model.differsFromDefault(key);
+  };
+  const defaultText = (f) => {
+    const def = model.defaultOf(f.key);
+    if (def === undefined) return "";
+    if (f.type === "color") return colorToHex(def);
+    if (f.type === "bool") return def ? "ON" : "OFF";
+    return String(def);
+  };
+
+  const buildRow = (f) => {
+    const locked = model.isFixed(f);
+    const id = `cfg-${f.key}`;
+    let input;
+    if (f.type === "bool") input = el(doc, "input", { type: "checkbox", id });
+    else if (f.type === "int") input = el(doc, "input", { type: "number", id });
+    else if (f.type === "color") input = el(doc, "input", { type: "color", id });
+    else if (f.type === "enum") {
+      input = el(doc, "select", { id });
+      for (const o of f.options) input.appendChild(el(doc, "option", { value: o, text: o }));
+    } else input = el(doc, "input", { type: "text", id });
+    writeInput(f, input, model.get(f.key));
+    if (locked) { input.disabled = true; input.title = "_fixed.config で固定されています"; }
+    input.addEventListener("change", () => {
+      if (!model.set(f.key, readInput(f, input))) input.classList.add("invalid"); else input.classList.remove("invalid");
+      refreshRow(f.key);
+    });
+    inputs.set(f.key, input);
+    const title = el(doc, "label", { for: id, class: "cfg-label" + (locked ? " locked" : "") }, f.label);
+    if (locked) title.appendChild(el(doc, "span", { class: "lock", text: " 🔒", title: "_fixed.config で固定されています" }));
+    const meta = el(doc, "div", { class: "cfg-meta" }, el(doc, "code", { class: "cfg-code", text: f.code }));
+    if (f.desc) meta.appendChild(el(doc, "span", { class: "cfg-desc", text: f.desc }));
+    const reset = el(doc, "button", {
+      type: "button", class: "cfg-reset", text: "↺", title: `既定値に戻す（${defaultText(f)}）`, "aria-label": `${f.label}を既定値に戻す`,
+      onclick: () => {
+        if (model.resetToDefault(f.key)) { writeInput(f, input, model.get(f.key)); input.classList.remove("invalid"); refreshRow(f.key); }
+      },
+    });
+    const row = el(doc, "div", { class: "cfg-row" + (f.type === "bool" ? " bool" : "") },
+      el(doc, "div", { class: "cfg-text" }, title, meta), el(doc, "div", { class: "cfg-control" }, input, reset));
+    rows.set(f.key, { row, reset, locked });
+    refreshRow(f.key);
+    return row;
+  };
+
   const defs = CONFIG_TABS.map((tab) => {
     const content = el(doc, "div", { class: "cfg-grid" });
-    for (const f of tab.fields) {
-      const locked = model.isFixed(f);
-      const id = `cfg-${f.key}`;
-      let input;
-      const v = model.get(f.key);
-      if (f.type === "bool") input = el(doc, "input", { type: "checkbox", id });
-      else if (f.type === "int") input = el(doc, "input", { type: "number", id });
-      else if (f.type === "color") input = el(doc, "input", { type: "color", id });
-      else if (f.type === "enum") {
-        input = el(doc, "select", { id });
-        for (const o of f.options) input.appendChild(el(doc, "option", { value: o, text: o }));
-      } else input = el(doc, "input", { type: "text", id });
-      if (f.type === "bool") input.checked = !!v;
-      else if (f.type === "color") input.value = colorToHex(v);
-      else input.value = v ?? "";
-      if (locked) { input.disabled = true; input.title = "_fixed.config で固定されています"; }
-      input.addEventListener("change", () => {
-        const raw = f.type === "bool" ? input.checked : input.value;
-        if (!model.set(f.key, raw)) input.classList.add("invalid"); else input.classList.remove("invalid");
-      });
-      inputs.set(f.key, input);
-      const label = el(doc, "label", { for: id, class: locked ? "locked" : "" }, f.label);
-      if (locked) label.appendChild(el(doc, "span", { class: "lock", text: " 🔒" }));
-      content.appendChild(el(doc, "div", { class: "cfg-row" + (f.type === "bool" ? " bool" : "") }, label, input));
-    }
+    for (const f of tab.fields) content.appendChild(buildRow(f));
     return { title: tab.title, content };
   });
-  m.body.appendChild(tabs(doc, defs).root);
+
+  const search = el(doc, "input", {
+    type: "search", class: "cfg-search", id: "cfg-search", autocomplete: "off", spellcheck: "false",
+    placeholder: "設定を検索（名前・説明・emuera.config のキー）",
+  });
+  const empty = el(doc, "p", { class: "cfg-empty", text: "一致する設定がありません。" });
+  empty.hidden = true;
+  const tabsUi = tabs(doc, defs);
+  const applyFilter = () => {
+    const q = search.value;
+    const searching = q.trim() !== "";
+    // While searching, every tab pane is shown at once so hits from all tabs are visible.
+    tabsUi.root.classList.toggle("searching", searching);
+    let hits = 0;
+    for (const f of CONFIG_FIELDS) {
+      const on = fieldMatches(f, q);
+      rows.get(f.key).row.hidden = !on;
+      if (on) hits++;
+    }
+    empty.hidden = !searching || hits > 0;
+  };
+  search.addEventListener("input", applyFilter);
+  search.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && search.value) { e.stopPropagation(); search.value = ""; applyFilter(); }
+  });
+  m.body.append(el(doc, "div", { class: "cfg-toolbar" }, search), tabsUi.root, empty);
+
   const act = async (reboot) => {
     try {
       const snap = await model.save(reboot);
@@ -340,11 +463,26 @@ export async function showConfigDialog({ doc, invoke, onSaved, onError }) {
       onSaved?.(snap, reboot);
     } catch (e) { onError?.(e); }
   };
+  const resetAll = el(doc, "button", {
+    type: "button", id: "cfg-reset-all", class: "ghost", text: "すべて既定値に戻す",
+    onclick: () => {
+      for (const key of model.resetAllToDefault()) {
+        const f = CONFIG_FIELDS.find((x) => x.key === key);
+        writeInput(f, inputs.get(key), model.get(key));
+        inputs.get(key).classList.remove("invalid");
+        refreshRow(key);
+      }
+    },
+  });
+  resetAll.disabled = !model.hasDefaults;
   m.foot.append(
-    el(doc, "button", { type: "button", id: "cfg-save", text: "保存 (適用のみ)", onclick: () => act(false) }),
-    el(doc, "button", { type: "button", id: "cfg-save-reboot", text: "保存して再起動", onclick: () => act(true) }),
+    resetAll,
+    el(doc, "span", { class: "spacer" }),
     el(doc, "button", { type: "button", id: "cfg-cancel", text: "キャンセル", onclick: m.close }),
+    el(doc, "button", { type: "button", id: "cfg-save", text: "保存 (適用のみ)", onclick: () => act(false) }),
+    el(doc, "button", { type: "button", id: "cfg-save-reboot", class: "primary", text: "保存して再起動", onclick: () => act(true) }),
   );
+  search.focus?.();
   return { model, modal: m, inputs };
 }
 

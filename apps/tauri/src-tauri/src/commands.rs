@@ -1,9 +1,37 @@
-use std::{path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, mpsc}};
+use std::{path::PathBuf, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 use emuera_core::Config;
-use tauri::{AppHandle, State, Window};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State, Window, Wry, menu::MenuItem};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::recent::{self, RecentGameView};
 use crate::session::*;
+
+/// Native-window state shared between setup, menu events and IPC commands.
+#[derive(Default)]
+pub struct UiState {
+    pub debug_item: Mutex<Option<MenuItem<Wry>>>,
+    pub mica: AtomicBool,
+}
+
+#[derive(Serialize)]
+pub struct UiEnv {
+    /// True when the Mica backdrop was applied (Windows 11); the frontend then uses
+    /// translucent chrome. False → opaque chrome.
+    pub mica: bool,
+}
+
+fn recent_file(app: &AppHandle) -> SessionResult<PathBuf> {
+    app.path().app_data_dir().map(|d| d.join(recent::RECENT_FILE_NAME)).map_err(|e| e.to_string())
+}
+
+fn record_recent(app: &AppHandle, snap: &SessionSnapshot) {
+    let (true, Some(dir)) = (snap.loaded, snap.game_dir.as_ref()) else { return; };
+    let Ok(file) = recent_file(app) else { return; };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+    let list = recent::record(recent::load(&file), dir, &snap.title, now);
+    let _ = recent::save(&file, &list);
+}
 
 type Job = Box<dyn FnOnce(&mut Option<AppSession>) + Send>;
 
@@ -132,18 +160,21 @@ pub async fn pick_game_dir(app: AppHandle) -> SessionResult<Option<PathBuf>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_session_state(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+pub async fn get_session_state(app: AppHandle, window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
     let (snap, seq, geom) = host.call(move |s| Ok((s.get_session_state(), s.load_seq(), s.window_geometry())))?;
     if let Some(geom) = geom
         && host.applied_window_seq.swap(seq, Ordering::SeqCst) != seq
     {
+        // First look at a game loaded from the command line (or a reload): size the window
+        // and remember the game for the launcher.
         apply_window_geometry(&window, &geom);
+        record_recent(&app, &snap);
     }
     Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn load_game(window: Window, host: State<'_, SessionHost>, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: Option<bool>) -> SessionResult<SessionSnapshot> {
+pub async fn load_game(app: AppHandle, window: Window, host: State<'_, SessionHost>, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: Option<bool>) -> SessionResult<SessionSnapshot> {
     let startup_debug = host.startup_debug;
     let (snap, seq, geom) = host.call(move |s| {
         let snap = s.load_game(game_dir, save_dir, debug_mode.unwrap_or(startup_debug));
@@ -153,7 +184,44 @@ pub async fn load_game(window: Window, host: State<'_, SessionHost>, game_dir: P
         host.applied_window_seq.store(seq, Ordering::SeqCst);
         apply_window_geometry(&window, &geom);
     }
+    record_recent(&app, &snap);
     Ok(snap)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_recent_games(app: AppHandle) -> SessionResult<Vec<RecentGameView>> {
+    Ok(recent::views(&recent::load(&recent_file(&app)?)))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remove_recent_game(app: AppHandle, path: PathBuf) -> SessionResult<Vec<RecentGameView>> {
+    let file = recent_file(&app)?;
+    let list = recent::remove(recent::load(&file), &path);
+    recent::save(&file, &list)?;
+    Ok(recent::views(&list))
+}
+
+/// Maps a dropped file/folder to its game folder (see [`recent::resolve_game_dir`]).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn resolve_game_dir(path: PathBuf) -> SessionResult<Option<PathBuf>> {
+    Ok(recent::resolve_game_dir(&path))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_ui_env(ui: State<'_, UiState>) -> SessionResult<UiEnv> {
+    Ok(UiEnv { mica: ui.mica.load(Ordering::SeqCst) })
+}
+
+/// Shows/hides the native menu bar (`UseMenu`) and enables the debug menu in debug mode.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sync_menu(window: Window, ui: State<'_, UiState>, visible: bool, debug: bool) -> SessionResult<()> {
+    let _ = if visible { window.show_menu() } else { window.hide_menu() };
+    if let Ok(guard) = ui.debug_item.lock()
+        && let Some(item) = guard.as_ref()
+    {
+        let _ = item.set_enabled(debug);
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]

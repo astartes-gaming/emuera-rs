@@ -1,4 +1,4 @@
-use std::{ffi::OsString, fs, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{cell::Cell, ffi::OsString, fs, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 use emuera_console::{CbgViewSnapshot, DisplayLine, FrontendEvent, TooltipSettings};
 use emuera_core::{Config, RgbColor, Warning, decode_era_bytes, encode_era_str};
@@ -10,8 +10,12 @@ pub const ASSET_BASE_URL: &str = if cfg!(windows) { "http://emuera.localhost" } 
 pub type SessionResult<T> = Result<T, String>;
 
 pub const WINDOW_SCROLLBAR_WIDTH: i32 = 17;
-pub const WINDOW_MENUBAR_HEIGHT: i32 = 28;
-pub const WINDOW_INPUTBAR_HEIGHT: i32 = 40;
+/// Height of the HTML input bar. The menu bar is native (non-client area), so it is not
+/// part of the inner size.
+pub const WINDOW_INPUTBAR_HEIGHT: i32 = 46;
+/// Vertical padding around the stage (.viewport 6px top + 6px bottom, .lines 4px bottom) so
+/// rows never kiss or clip against the top menu bar or bottom input bar.
+pub const WINDOW_STAGE_PAD_Y: i32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowGeometry {
@@ -29,12 +33,11 @@ impl WindowGeometry {
     pub fn from_config(config: &Config, title: String) -> Self {
         let base_w = config.window_x.max(128);
         let base_h = config.window_y.max(128);
-        let menu_h = if config.use_menu { WINDOW_MENUBAR_HEIGHT } else { 0 };
         let input_extra = (WINDOW_INPUTBAR_HEIGHT - config.line_height).max(0);
         Self {
             title,
             inner_width: base_w.saturating_add(WINDOW_SCROLLBAR_WIDTH),
-            inner_height: base_h.saturating_add(menu_h).saturating_add(input_extra),
+            inner_height: base_h.saturating_add(input_extra).saturating_add(WINDOW_STAGE_PAD_Y),
             sizable_window: config.sizable_window,
             set_window_pos: config.set_window_pos,
             window_pos_x: config.window_pos_x,
@@ -135,12 +138,16 @@ pub struct StepBatch {
     pub anime_timer_ms: i32,
     pub asset_version: u64,
     pub asset_base_url: &'static str,
+    /// Warnings raised since the previous snapshot/batch (the snapshot carries the full list).
+    pub warnings: Vec<Warning>,
 }
 
 #[derive(Serialize)]
 pub struct ConfigState {
     pub config: Config,
     pub fixed_keys: Vec<String>,
+    /// Built-in defaults, for the config dialog's "reset to default".
+    pub defaults: Config,
 }
 
 #[derive(Serialize)]
@@ -201,6 +208,8 @@ pub struct AppSession {
     debug_mode: bool,
     error: Option<String>,
     warnings: Vec<Warning>,
+    /// How many of `warnings` the frontend has already received.
+    warnings_sent: Cell<usize>,
     anime_timer_ms: i32,
     load_seq: u64,
     mouse_pos: (i32, i32),
@@ -219,7 +228,7 @@ impl Default for AppSession {
     fn default() -> Self {
         Self {
             process: None, macros: KeyMacroStore::new(), game_dir: None, save_dir: None,
-            debug_mode: false, error: None, warnings: Vec::new(), anime_timer_ms: 0,
+            debug_mode: false, error: None, warnings: Vec::new(), warnings_sent: Cell::new(0), anime_timer_ms: 0,
             load_seq: 0, mouse_pos: (0, 0), client_width: None, client_height: None, step_budget: 50_000,
             outcome: None, await_until: None, quit: false, bg_color: None, tooltip: None, cbg: CbgViewSnapshot::default(),
         }
@@ -268,18 +277,26 @@ impl AppSession {
 
     pub fn load_seq(&self) -> u64 { self.load_seq }
 
+    /// The script's SETTITLE, else GAMEBASE.CSV's window title (C# `MainWindow.Text =
+    /// GameBase.ScriptWindowTitle` at startup), else "Emuera".
+    fn window_title(&self) -> String {
+        let Some(process) = self.process.as_ref() else { return "Emuera".into(); };
+        process.console().window_title().map(str::to_owned)
+            .unwrap_or_else(|| process.game().var_data.game_base.window_title.clone())
+    }
+
     pub fn window_geometry(&self) -> Option<WindowGeometry> {
-        let process = self.process.as_ref()?;
-        let title = process.console().window_title().unwrap_or("Emuera").to_owned();
-        Some(WindowGeometry::from_config(&self.config(), title))
+        self.process.as_ref()?;
+        Some(WindowGeometry::from_config(&self.config(), self.window_title()))
     }
 
     pub fn get_session_state(&self) -> SessionSnapshot {
         let c = self.config();
         let console = self.process.as_ref().map(Process::console);
+        self.warnings_sent.set(self.warnings.len());
         SessionSnapshot {
             loaded: console.is_some(), game_dir: self.game_dir.clone(), save_dir: self.save_dir.clone(),
-            debug_mode: self.debug_mode, title: console.and_then(|c| c.window_title()).unwrap_or("Emuera").into(),
+            debug_mode: self.debug_mode, title: self.window_title(),
             bg_color: self.bg_color.unwrap_or(c.back_color), fore_color: c.fore_color, focus_color: c.focus_color,
             log_color: c.log_color, font_name: c.font_name, font_size: c.font_size, line_height: c.line_height,
             window_x: c.window_x, window_y: c.window_y, sizable_window: c.sizable_window,
@@ -360,7 +377,11 @@ impl AppSession {
     }
 
     fn batch_with_events(&mut self, events: Vec<FrontendEvent>, rejected: bool, error: Option<String>) -> StepBatch {
+        let sent = self.warnings_sent.get().min(self.warnings.len());
+        let warnings = self.warnings[sent..].to_vec();
+        self.warnings_sent.set(self.warnings.len());
         StepBatch {
+            warnings,
             events, pending_input: self.pending(), rejected, quit: self.quit, error,
             await_ms: self.await_until.map(|until| {
                 let ms = until.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000);
@@ -600,7 +621,7 @@ impl AppSession {
         let config = self.config();
         let mut fixed_keys: Vec<_> = config.fixed_items.iter().map(|code| code.code_name().into()).collect();
         fixed_keys.sort();
-        ConfigState { config, fixed_keys }
+        ConfigState { config, fixed_keys, defaults: Config::default() }
     }
 
     pub fn save_config(&mut self, config: Config, reboot: bool) -> SessionResult<SessionSnapshot> {

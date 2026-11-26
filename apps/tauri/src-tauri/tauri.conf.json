@@ -9,12 +9,16 @@
     "windows": [
       {
         "label": "main",
-        "title": "Emuera"
+        "title": "Emuera",
+        "transparent": true,
+        "width": 960,
+        "height": 720
       }
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' http://emuera.localhost emuera://localhost; connect-src 'self' ipc: http://ipc.localhost"
-    }
+    },
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": false

@@ -1,15 +1,90 @@
 mod commands;
+pub mod recent;
 pub mod session;
+
+use std::sync::atomic::Ordering;
 
 use commands::*;
 use session::{StartupArgs, handle_emuera_asset_request};
-use tauri::{Manager, http::Response};
+use tauri::{
+    AppHandle, Emitter, Manager, Wry,
+    http::Response,
+    menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder},
+    window::{Effect, EffectsBuilder},
+};
+
+/// Event the frontend listens to; the payload is the menu item id (an `actions` key in app.mjs).
+pub const MENU_EVENT: &str = "menu-action";
+
+/// Menu label with a right-aligned shortcut hint. Shortcuts are handled by the frontend
+/// (so INPUTMOUSEKEY can still receive every key), so they are not registered natively.
+fn label(text: &str, shortcut: &str) -> String {
+    if shortcut.is_empty() { text.to_owned() } else { format!("{text}\t{shortcut}") }
+}
+
+fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, MenuItem<Wry>)> {
+    let item = |id: &str, text: &str, shortcut: &str| MenuItemBuilder::with_id(id, label(text, shortcut)).build(app);
+    let file = SubmenuBuilder::new(app, "ファイル(&F)")
+        .item(&item("open", "ゲームを開く(&O)…", "Ctrl+O")?)
+        .item(&item("launcher", "最近遊んだゲーム(&L)", "")?)
+        .separator()
+        .item(&item("title", "タイトルへ戻る(&T)", "Ctrl+T")?)
+        .item(&item("reload", "ERB再読込(&R)", "Ctrl+R")?)
+        .item(&item("reboot", "再起動(&B)", "Ctrl+Shift+R")?)
+        .separator()
+        .item(&item("savelog", "ログ保存(&S)", "Ctrl+S")?)
+        .item(&item("cliplog", "ログをクリップボードにコピー(&C)", "")?)
+        .separator()
+        .close_window_with_text("終了(&X)")
+        .build()?;
+    let mut groups = SubmenuBuilder::new(app, "マクログループ(&G)");
+    for g in 0..10 {
+        groups = groups.item(&item(&format!("macro-group-{g}"), &format!("グループ {g}"), &format!("Ctrl+{g}"))?);
+    }
+    let view = SubmenuBuilder::new(app, "表示(&V)")
+        .item(&item("search", "ログを検索(&F)", "Ctrl+F")?)
+        .item(&item("latest", "最新の行へ移動(&E)", "Ctrl+End")?)
+        .item(&item("warnings", "警告・エラー一覧(&W)", "Ctrl+Shift+W")?)
+        .separator()
+        .item(&item("zoom-in", "拡大(&I)", "Ctrl++")?)
+        .item(&item("zoom-out", "縮小(&U)", "Ctrl+-")?)
+        .item(&item("zoom-reset", "等倍に戻す(&Z)", "")?)
+        .build()?;
+    let settings = SubmenuBuilder::new(app, "設定(&S)")
+        .item(&item("config", "コンフィグ(&C)…", "Ctrl+,")?)
+        .item(&item("macro", "キーボードマクロ(&M)…", "")?)
+        .item(&groups.build()?)
+        .build()?;
+    let debug_item = MenuItemBuilder::with_id("debug", "デバッグウィンドウ(&D)…").enabled(false).build(app)?;
+    let debug = SubmenuBuilder::new(app, "デバッグ(&D)").item(&debug_item).build()?;
+    let menu = MenuBuilder::new(app).items(&[&file, &view, &settings, &debug]).build()?;
+    Ok((menu, debug_item))
+}
 
 pub fn run() {
     let args = StartupArgs::parse(std::env::args_os());
     tauri::Builder::default()
         .manage(SessionHost::new(args))
+        .manage(UiState::default())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            if let Some(window) = app.get_webview_window("main") {
+                let (menu, debug_item) = build_menu(&handle)?;
+                window.set_menu(menu)?;
+                let ui = app.state::<UiState>();
+                if let Ok(mut slot) = ui.debug_item.lock() {
+                    *slot = Some(debug_item);
+                }
+                // Mica needs Windows 11; elsewhere this fails and the frontend keeps opaque chrome.
+                let mica = window.set_effects(EffectsBuilder::new().effect(Effect::Mica).build()).is_ok();
+                ui.mica.store(mica, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            let _ = app.emit(MENU_EVENT, event.id().0.clone());
+        })
         .register_asynchronous_uri_scheme_protocol("emuera", |ctx, request, responder| {
             let path = request.uri().path().to_owned();
             ctx.app_handle().state::<SessionHost>().call_async(
@@ -56,6 +131,11 @@ pub fn run() {
             load_watch_list,
             save_watch_list,
             update_host_input,
+            get_recent_games,
+            remove_recent_game,
+            resolve_game_dir,
+            get_ui_env,
+            sync_menu,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Emuera");

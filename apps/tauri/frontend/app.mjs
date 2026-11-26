@@ -7,6 +7,10 @@ import {
 } from "./renderer.mjs";
 import { InputHistory, createMacroController, resolveMacroKey } from "./macros.mjs";
 import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog } from "./dialogs.mjs";
+import {
+  MAX_DIAGNOSTICS, LEVEL_LABEL, diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition,
+  waitChip, resolveAppShortcut, stepZoom, clampZoom, findMatches, relativeTime,
+} from "./ui.mjs";
 
 export function detectInvoke(g = globalThis) {
   const f = g.__TAURI_INTERNALS__?.invoke ?? g.__TAURI__?.core?.invoke;
@@ -56,6 +60,8 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     error: null,
     countdown: null, // { requestId, remainingMs, displayTime }
     history: new InputHistory(),
+    diagnostics: [], // [{ level, message, position, source }] — warnings + errors, newest last
+    recent: [], // launcher entries from get_recent_games
   };
   let continueTimer = null;
   let timeoutTimer = null;
@@ -114,8 +120,15 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     }
   }
 
+  function addDiagnostics(added) {
+    if (!added.length) return;
+    s.diagnostics = [...s.diagnostics, ...added].slice(-MAX_DIAGNOSTICS);
+    onNotify({ kind: "diagnostics", added: added.length });
+  }
+
   function fail(e) {
     s.error = String(e?.message ?? e);
+    addDiagnostics([errorDiagnostic(s.error)]);
     onNotify({ kind: "error", message: s.error });
     emit();
   }
@@ -170,7 +183,10 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
       applyAssets(snap);
       t0 = timers.now();
       setAnime(snap.anime_timer_ms ?? 0);
-      if (snap.warnings?.length) onNotify({ kind: "warnings", warnings: snap.warnings });
+      // The snapshot carries the full list: replace (load / reboot start a fresh list).
+      s.diagnostics = diagnosticsFrom(snap.warnings, "load").slice(-MAX_DIAGNOSTICS);
+      if (snap.error) s.diagnostics.push(errorDiagnostic(snap.error));
+      if (s.diagnostics.length) onNotify({ kind: "diagnostics", added: s.diagnostics.length });
       armTimeout();
       if (snap.running && !s.pending) scheduleContinue(0);
       emit();
@@ -186,6 +202,10 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
       if (s.console.animeTimerMs !== animeMs) setAnime(s.console.animeTimerMs);
       s.pending = batch.pending_input ?? null;
       if (batch.rejected) onNotify({ kind: "rejected" });
+      const added = diagnosticsFrom(batch.warnings, "runtime");
+      // A rejected input's message (e.g. "数値を入力してください") is feedback, not a diagnostic.
+      if (batch.error && !batch.rejected) added.push(errorDiagnostic(batch.error));
+      addDiagnostics(added);
       if (batch.error) { s.error = batch.error; onNotify({ kind: "error", message: batch.error }); }
       if (batch.quit) { s.quit = true; clearContinue(); clearInputTimers(); onNotify({ kind: "quit" }); }
       else {
@@ -363,6 +383,22 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
       return null;
     },
 
+    clearDiagnostics() { s.diagnostics = []; emit("diagnostics"); },
+
+    // ---- launcher
+    async loadRecent() {
+      try { s.recent = (await invoke("get_recent_games", {})) ?? []; } catch { s.recent = []; }
+      emit("recent");
+      return s.recent;
+    },
+    async removeRecent(path) {
+      s.recent = (await invoke("remove_recent_game", { path })) ?? [];
+      emit("recent");
+      return s.recent;
+    },
+    /** Dropped path → game folder, or null when it is not a game. */
+    async resolveDroppedDir(path) { return invoke("resolve_game_dir", { path }); },
+
     plainLog() { return extractPlainLog(s.console.lines); },
     dispose() { clearContinue(); clearInputTimers(); setAnime(0); if (hostTimer != null) timers.clearTimeout(hostTimer); },
   };
@@ -381,24 +417,42 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
 
 // ====================================================================== DOM wiring
 
-export function bootDom({ window: win = globalThis.window, invoke = detectInvoke(win), confirmFn } = {}) {
+/** `listen` from the global Tauri API (`app.withGlobalTauri`), or null outside Tauri. */
+export function detectListen(g = globalThis) {
+  const f = g.__TAURI__?.event?.listen;
+  return typeof f === "function" ? f.bind(g.__TAURI__.event) : null;
+}
+
+const ZOOM_STORAGE_KEY = "emuera.zoom";
+
+export function bootDom({ window: win = globalThis.window, invoke = detectInvoke(win), listen = detectListen(win), confirmFn } = {}) {
   const doc = win.document;
   const $ = (id) => doc.getElementById(id);
   const confirmUi = confirmFn ?? ((m) => (win.confirm ? win.confirm(m) : true));
   const root = doc.documentElement;
   if (!invoke) {
-    $("empty-state")?.classList.remove("hidden");
+    $("launcher")?.classList.remove("hidden");
     $("empty-msg") && ($("empty-msg").textContent = "Tauri バックエンドに接続できません (invoke が見つかりません)。");
     return null;
   }
 
   const viewportBox = $("viewport");
+  const stageFrame = $("stage-frame") ?? viewportBox;
+  const stage = $("stage");
   const viewport = $("console-viewport");
   const lines = $("lines");
   const input = $("input");
   const status = $("status");
   const countdownEl = $("countdown");
   const tooltipEl = $("tooltip");
+  const chipEl = $("wait-chip");
+  const launcher = $("launcher");
+  const diagPanel = $("diag-panel");
+  const diagBadge = $("diag-badge");
+  const searchBar = $("searchbar");
+  const searchInput = $("search-input");
+  const jumpBtn = $("jump-latest");
+  const zoomEl = $("zoom-indicator");
   let composing = false;
   let lastLength = 0;
   let renderer = null;
@@ -407,31 +461,56 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   let tipHide = null;
   let tipSource = null; // "button" | "cbg" | null
   let lastMouseClient = { x: 0, y: 0 };
+  let statusTimer = null;
+  let launcherOverlay = false; // launcher opened from the menu while a game is loaded
+  let recentFetched = false;
+  let loading = false;
+  let menuKey = "";
+  let zoom = 1;
+  let zoomTimer = null;
+  let searchHits = [];
+  let searchIdx = -1;
 
   const macros = createMacroController(invoke);
-  const toast = (msg) => { status.textContent = msg; };
+  const toast = (msg, ms = 6000) => {
+    status.textContent = msg;
+    win.clearTimeout(statusTimer);
+    if (ms > 0) statusTimer = win.setTimeout(() => { status.textContent = ""; }, ms);
+  };
 
   const ctrl = createSessionController({
     invoke,
     onChange: (c, what) => render(what),
     onNotify: (n) => {
-      if (n.kind === "error") toast(`エラー: ${n.message}`);
-      else if (n.kind === "quit") toast("ゲームが終了しました");
-      else if (n.kind === "warnings") toast(`警告 ${n.warnings.length} 件`);
+      if (n.kind === "error") toast(`エラー: ${n.message}`, 10000);
+      else if (n.kind === "quit") toast("ゲームが終了しました", 0);
+      else if (n.kind === "diagnostics") { renderDiagnostics(); diagBadge.classList.add("pulse"); win.setTimeout(() => diagBadge.classList.remove("pulse"), 1200); }
     },
   });
 
+  // ---------- coordinates & scrolling (game pixels = CSS px inside the zoomed stage)
   const isBacklog = () => viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 2;
-  const updateBacklogClass = () => viewport.classList.toggle("is-backlog", isBacklog());
-  const snapBottom = () => { viewport.scrollTop = viewport.scrollHeight; updateBacklogClass(); };
+  const updateBacklogUi = () => {
+    const back = isBacklog();
+    viewport.classList.toggle("is-backlog", back);
+    jumpBtn.classList.toggle("hidden", !back || !ctrl.state.snapshot?.loaded);
+    if (!back) jumpBtn.classList.remove("has-new");
+  };
+  const snapBottom = () => { viewport.scrollTop = viewport.scrollHeight; updateBacklogUi(); };
+  const stageRect = () => stageFrame.getBoundingClientRect();
   const viewportCoords = (e) => {
-    const rect = viewportBox.getBoundingClientRect();
+    const rect = stageRect();
     return {
-      x: Math.round(e.clientX - rect.left),
-      y: Math.round(e.clientY - rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
+      x: Math.round((e.clientX - rect.left) / zoom),
+      y: Math.round((e.clientY - rect.top) / zoom),
+      width: Math.round(rect.width / zoom),
+      height: Math.round(rect.height / zoom),
     };
+  };
+  const sendClientSize = () => {
+    if (!ctrl.state.snapshot?.loaded) return;
+    const rect = stageRect();
+    ctrl.updateHostInput({ client_width: Math.round(rect.width / zoom), client_height: Math.round(rect.height / zoom) });
   };
 
   function applyTheme(snap) {
@@ -471,14 +550,17 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     }, tip.delay_ms ?? 500);
   }
 
+  // ---------- render
   function render(what) {
     const st = ctrl.state;
     const snap = st.snapshot;
+    if (what === "recent") { renderLauncher(); return; }
+    if (what === "diagnostics") { renderDiagnostics(); return; }
     if (!snap) return;
     const c = st.console;
-    $("empty-state").classList.toggle("hidden", !!snap.loaded);
-    $("menubar").classList.toggle("hidden", snap.use_menu === false);
-    $("menu-debug").classList.toggle("hidden", !snap.debug_mode);
+    doc.body.dataset.loaded = snap.loaded ? "1" : "0";
+    syncMenu(snap);
+    showLauncher(!snap.loaded || launcherOverlay);
     doc.title = c.title || snap.title || "Emuera";
     applyTheme(snap);
     if (what === "countdown") { renderCountdown(); return; }
@@ -515,13 +597,17 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     }
     const wasBottom = !isBacklog();
     if (c.version !== lastVersion || what === "state") {
+      const grew = c.version !== lastVersion && lastVersion !== -1;
       renderer.render(c.lines, ctx);
       lastVersion = c.version;
       renderCbg(doc, $("cbg-bg"), $("cbg-fg"), c.cbg, { ...ctx, clientHeight: viewport.clientHeight });
+      if (grew && !wasBottom) jumpBtn.classList.add("has-new");
+      if (!searchBar.classList.contains("hidden")) runSearch({ keepIndex: true, scroll: false });
     }
     if (wasBottom) snapBottom();
-    else updateBacklogClass();
+    else updateBacklogUi();
     renderCountdown();
+    renderChip();
     const p = st.pending;
     input.disabled = false;
     input.placeholder = p ? placeholderFor(p) : (st.quit ? "終了" : "実行中…");
@@ -534,6 +620,14 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     return p.one_input ? `${t} (1文字)` : t;
   }
 
+  function renderChip() {
+    const st = ctrl.state;
+    const chip = waitChip({ loaded: !!st.snapshot?.loaded, pending: st.pending, busy: st.busy, quit: st.quit, error: st.error });
+    chipEl.textContent = chip.text;
+    chipEl.dataset.kind = chip.kind;
+    chipEl.classList.toggle("hidden", !chip.text);
+  }
+
   function renderCountdown() {
     const cd = ctrl.state.countdown;
     if (cd && cd.displayTime) {
@@ -542,21 +636,212 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     } else countdownEl.classList.add("hidden");
   }
 
+  function syncMenu(snap) {
+    const visible = snap.use_menu !== false;
+    const debug = !!snap.debug_mode;
+    const key = `${visible}|${debug}`;
+    if (key === menuKey) return;
+    menuKey = key;
+    invoke("sync_menu", { visible, debug }).catch(() => {});
+  }
+
+  // ---------- launcher
+  function showLauncher(on) {
+    const wasHidden = launcher.classList.contains("hidden");
+    launcher.classList.toggle("hidden", !on);
+    launcher.classList.toggle("overlay", on && !!ctrl.state.snapshot?.loaded);
+    $("launcher-close").classList.toggle("hidden", !ctrl.state.snapshot?.loaded);
+    const msg = $("empty-msg");
+    const err = ctrl.state.snapshot && !ctrl.state.snapshot.loaded ? ctrl.state.snapshot.error : null;
+    msg.textContent = loading ? "読み込み中…" : (err ? `読み込みに失敗しました: ${err}` : "ゲームフォルダを選んでください。");
+    msg.classList.toggle("error", !!err && !loading);
+    launcher.classList.toggle("busy", loading);
+    // Refresh whenever the launcher appears (and once at startup, when it is visible from the start).
+    if (on && (wasHidden || !recentFetched)) { recentFetched = true; ctrl.loadRecent(); }
+  }
+
+  function renderLauncher() {
+    const list = $("recent-list");
+    const items = ctrl.state.recent ?? [];
+    const now = Math.floor(Date.now() / 1000);
+    list.replaceChildren(...items.map((g) => {
+      const li = doc.createElement("li");
+      li.className = "recent-item" + (g.exists ? "" : " missing");
+      const open = doc.createElement("button");
+      open.type = "button";
+      open.className = "recent-open";
+      open.title = g.exists ? `${g.path} を開く` : "フォルダが見つかりません";
+      const title = doc.createElement("span"); title.className = "recent-title"; title.textContent = g.title || g.path;
+      const path = doc.createElement("span"); path.className = "recent-path"; path.textContent = g.path;
+      const when = doc.createElement("span"); when.className = "recent-when"; when.textContent = g.exists ? relativeTime(g.last_played, now) : "見つかりません";
+      open.append(title, path, when);
+      open.addEventListener("click", () => {
+        if (!g.exists) { toast("フォルダが見つかりません。移動または削除された可能性があります。"); return; }
+        openGame(String(g.path));
+      });
+      const del = doc.createElement("button");
+      del.type = "button"; del.className = "recent-remove x"; del.textContent = "×";
+      del.title = "一覧から削除"; del.setAttribute("aria-label", `${g.title || g.path} を一覧から削除`);
+      del.addEventListener("click", (e) => { e.stopPropagation(); guarded(() => ctrl.removeRecent(g.path)); });
+      li.append(open, del);
+      return li;
+    }));
+    $("recent-empty").classList.toggle("hidden", items.length > 0);
+  }
+
+  // ---------- diagnostics panel
+  function renderDiagnostics() {
+    const list = ctrl.state.diagnostics;
+    const sum = diagnosticsSummary(list);
+    diagBadge.classList.toggle("hidden", sum.count === 0);
+    diagBadge.dataset.level = sum.worst ?? "";
+    diagBadge.textContent = sum.errors > 0 ? `✕ ${sum.errors}${sum.warnings ? `  ⚠ ${sum.warnings}` : ""}` : `⚠ ${sum.count}`;
+    diagBadge.title = `警告・エラー ${sum.count} 件（Ctrl+Shift+W）`;
+    $("diag-title").textContent = `警告・エラー（${sum.count}）`;
+    const ul = $("diag-list");
+    ul.replaceChildren(...[...list].reverse().map((d) => {
+      const li = doc.createElement("li");
+      li.className = `diag-item lvl-${d.level.toLowerCase()}`;
+      const lvl = doc.createElement("span"); lvl.className = "diag-lvl"; lvl.textContent = LEVEL_LABEL[d.level] ?? d.level;
+      const body = doc.createElement("div"); body.className = "diag-body";
+      const where = formatPosition(d.position);
+      if (where) { const pos = doc.createElement("code"); pos.className = "diag-pos"; pos.textContent = where; body.appendChild(pos); }
+      const msg = doc.createElement("div"); msg.className = "diag-msg"; msg.textContent = d.message;
+      body.appendChild(msg);
+      li.append(lvl, body);
+      return li;
+    }));
+    ul.classList.toggle("hidden", sum.count === 0);
+    $("diag-empty").classList.toggle("hidden", sum.count > 0);
+  }
+  function toggleDiagnostics(force) {
+    const on = force ?? diagPanel.classList.contains("hidden");
+    diagPanel.classList.toggle("hidden", !on);
+    if (on) { renderDiagnostics(); $("diag-close").focus(); } else focusInput();
+  }
+  diagBadge.addEventListener("click", () => toggleDiagnostics());
+  $("diag-close").addEventListener("click", () => toggleDiagnostics(false));
+  $("diag-clear").addEventListener("click", () => ctrl.clearDiagnostics());
+  $("diag-copy").addEventListener("click", () => guarded(async () => {
+    await win.navigator?.clipboard?.writeText(diagnosticsText(ctrl.state.diagnostics));
+    toast("警告・エラーをコピーしました", 3000);
+  }));
+  diagPanel.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); toggleDiagnostics(false); } });
+
+  // ---------- log search (Ctrl+F)
+  function clearSearchMarks() {
+    for (const el of lines.querySelectorAll(".search-hit")) el.classList.remove("search-hit", "search-current");
+    searchHits = [];
+  }
+  function runSearch({ keepIndex = false, scroll = true } = {}) {
+    const prevCurrent = searchHits[searchIdx];
+    clearSearchMarks();
+    const q = searchInput.value;
+    if (!q) { searchIdx = -1; $("search-count").textContent = ""; return; }
+    const rows = [...lines.children];
+    searchHits = findMatches(rows.map((r) => r.textContent), q).map((i) => rows[i]);
+    for (const el of searchHits) el.classList.add("search-hit");
+    if (keepIndex && prevCurrent && searchHits.includes(prevCurrent)) searchIdx = searchHits.indexOf(prevCurrent);
+    else searchIdx = searchHits.length - 1; // start from the newest match
+    focusHit(scroll);
+  }
+  function focusHit(scroll = true) {
+    const n = searchHits.length;
+    $("search-count").textContent = n ? `${searchIdx + 1} / ${n}` : "0 件";
+    searchBar.classList.toggle("no-hit", !!searchInput.value && n === 0);
+    searchHits.forEach((el, i) => el.classList.toggle("search-current", i === searchIdx));
+    if (scroll && n) { searchHits[searchIdx].scrollIntoView({ block: "center" }); updateBacklogUi(); }
+  }
+  function moveHit(dir) {
+    if (!searchHits.length) { runSearch(); return; }
+    searchIdx = (searchIdx + dir + searchHits.length) % searchHits.length;
+    focusHit();
+  }
+  function openSearch() {
+    if (!ctrl.state.snapshot?.loaded) return;
+    searchBar.classList.remove("hidden");
+    searchInput.focus();
+    searchInput.select();
+    if (searchInput.value) runSearch({ keepIndex: true });
+  }
+  function closeSearch() {
+    searchBar.classList.add("hidden");
+    clearSearchMarks();
+    searchIdx = -1;
+    focusInput();
+  }
+  searchInput.addEventListener("input", () => runSearch());
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") { e.preventDefault(); moveHit(e.shiftKey ? 1 : -1); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSearch(); }
+  });
+  $("search-prev").addEventListener("click", () => moveHit(-1));
+  $("search-next").addEventListener("click", () => moveHit(1));
+  $("search-close").addEventListener("click", closeSearch);
+
+  // ---------- zoom (CSS zoom on the stage keeps the game's pixel layout intact)
+  function setZoom(z, { announce = true } = {}) {
+    const wasBottom = !isBacklog();
+    zoom = clampZoom(z);
+    stage.style.zoom = String(zoom);
+    try { win.localStorage?.setItem(ZOOM_STORAGE_KEY, String(zoom)); } catch { /* storage unavailable */ }
+    sendClientSize();
+    if (wasBottom) snapBottom(); else updateBacklogUi();
+    if (announce) {
+      zoomEl.textContent = `${Math.round(zoom * 100)}%`;
+      zoomEl.classList.remove("hidden");
+      win.clearTimeout(zoomTimer);
+      zoomTimer = win.setTimeout(() => zoomEl.classList.add("hidden"), 1200);
+    }
+  }
+  try { setZoom(Number(win.localStorage?.getItem(ZOOM_STORAGE_KEY) ?? 1) || 1, { announce: false }); } catch { setZoom(1, { announce: false }); }
+
   function focusInput() { if (!isTextSelected()) input.focus(); }
   function isTextSelected() { const sel = win.getSelection?.(); return !!sel && !sel.isCollapsed && viewport.contains(sel.anchorNode); }
 
-  async function guarded(f) { try { return await f(); } catch (e) { toast(`エラー: ${e?.message ?? e}`); } }
+  async function guarded(f) { try { return await f(); } catch (e) { toast(`エラー: ${e?.message ?? e}`, 10000); } }
 
-  // ---------- startup states / menu
-  async function openGame(path) {
-    await guarded(async () => { path ? await ctrl.loadGame(path) : await ctrl.pickAndLoad(); await macros.refresh(); });
+  // ---------- opening games
+  async function openGame(path, { confirmed = false } = {}) {
+    await guarded(async () => {
+      if (!path) {
+        path = await invoke("pick_game_dir", {});
+        if (!path) return;
+      }
+      const running = !!ctrl.state.snapshot?.loaded && !ctrl.state.quit;
+      if (running && !confirmed && !confirmUi("現在のゲームを終了して開きますか？")) return;
+      loading = true;
+      showLauncher(true);
+      try {
+        const snap = await ctrl.loadGame(path);
+        if (snap?.loaded) launcherOverlay = false;
+      } finally {
+        loading = false;
+        render("state");
+      }
+      await macros.refresh();
+      focusInput();
+    });
   }
   $("open-btn").addEventListener("click", () => openGame());
   $("load-btn").addEventListener("click", () => { const v = $("path-input").value.trim(); if (v) openGame(v); });
   $("path-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) $("load-btn").click(); });
+  $("launcher-close").addEventListener("click", () => { launcherOverlay = false; render("state"); focusInput(); });
+  launcher.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && launcherOverlay) { e.stopPropagation(); launcherOverlay = false; render("state"); focusInput(); }
+  });
 
+  async function openDropped(path) {
+    const dir = await ctrl.resolveDroppedDir(path);
+    if (!dir) { toast("ゲームフォルダではありません（csv と erb フォルダが必要です）"); return; }
+    await openGame(String(dir));
+  }
+
+  // ---------- actions (native menu ids and shortcuts share these keys)
   const actions = {
     open: () => openGame(),
+    launcher: () => { launcherOverlay = true; render("state"); },
     title: () => confirmUi("タイトルへ戻りますか？") && guarded(() => ctrl.gotoTitle()),
     reload: () => confirmUi("ERBを再読込しますか？") && guarded(() => ctrl.reloadErb()),
     reboot: () => confirmUi("ゲームを再起動しますか？") && guarded(() => ctrl.rebootGame()),
@@ -564,24 +849,43 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     cliplog: () => guarded(() => showClipboardDialog({ doc, invoke, onError: (e) => toast(String(e)) })),
     config: () => guarded(() => showConfigDialog({ doc, invoke, onSaved: (snap) => ctrl.applySnapshot(snap), onError: (e) => toast(String(e)) })),
     macro: () => showMacroDialog({ doc, macros, onError: (e) => toast(String(e)) }),
-    debug: () => showDebugDialog({ doc, invoke, onError: (e) => toast(String(e)) }),
+    debug: () => ctrl.state.snapshot?.debug_mode && showDebugDialog({ doc, invoke, onError: (e) => toast(String(e)) }),
+    search: () => openSearch(),
+    latest: () => snapBottom(),
+    warnings: () => toggleDiagnostics(),
+    "zoom-in": () => setZoom(stepZoom(zoom, 1)),
+    "zoom-out": () => setZoom(stepZoom(zoom, -1)),
+    "zoom-reset": () => setZoom(1),
   };
-  doc.querySelectorAll("[data-action]").forEach((b) => b.addEventListener("click", (e) => { e.preventDefault(); actions[b.dataset.action]?.(); doc.activeElement?.blur?.(); }));
-  const groupMenu = $("macro-group-menu");
-  if (groupMenu) {
-    for (let g = 0; g < 10; g++) {
-      const b = doc.createElement("button");
-      b.type = "button"; b.textContent = `マクログループ ${g}`;
-      b.addEventListener("click", () => { macros.setActiveGroup(g); toast(`マクログループ ${g}`); });
-      groupMenu.appendChild(b);
-    }
-    for (let f = 1; f <= 12; f++) {
-      const b = doc.createElement("button");
-      b.type = "button"; b.textContent = `F${f}`;
-      b.addEventListener("click", () => { input.value = macros.getMacro(f - 1); input.focus(); });
-      groupMenu.appendChild(b);
-    }
+  function runAction(id) {
+    const m = /^macro-group-(\d)$/.exec(String(id));
+    if (m) { macros.setActiveGroup(Number(m[1])); toast(`マクログループ ${m[1]}`, 3000); return; }
+    actions[id]?.();
   }
+  jumpBtn.addEventListener("click", () => { snapBottom(); focusInput(); });
+
+  if (listen) {
+    listen("menu-action", (e) => runAction(e.payload)).catch(() => {});
+    const overlay = $("drop-overlay");
+    listen("tauri://drag-enter", () => overlay.classList.remove("hidden")).catch(() => {});
+    listen("tauri://drag-leave", () => overlay.classList.add("hidden")).catch(() => {});
+    listen("tauri://drag-drop", (e) => {
+      overlay.classList.add("hidden");
+      const path = e.payload?.paths?.[0];
+      if (path) guarded(() => openDropped(path));
+    }).catch(() => {});
+  }
+  invoke("get_ui_env", {}).then((env) => { if (env?.mica) root.dataset.mica = "1"; }).catch(() => {});
+
+  // App shortcuts run in the capture phase so they win over the input box and the game.
+  win.addEventListener("keydown", (e) => {
+    if (doc.querySelector(".modal-overlay")) return;
+    const id = resolveAppShortcut(e, { waitingPrimitive: ctrl.state.pending?.input_type === "PrimitiveMouseKey" });
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    runAction(id);
+  }, true);
 
   // ---------- input bar
   input.addEventListener("compositionstart", () => { composing = true; });
@@ -612,7 +916,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       e.preventDefault();
       if (action.type === "fill") { input.value = action.text; input.setSelectionRange(input.value.length, input.value.length); }
       else if (action.type === "save") { macros.setMacro(action.fkey, action.text).catch((err) => toast(String(err))); }
-      else if (action.type === "group") { macros.setActiveGroup(action.group); toast(`マクログループ ${action.group}`); }
+      else if (action.type === "group") { macros.setActiveGroup(action.group); toast(`マクログループ ${action.group}`, 3000); }
       else if (action.type === "clipboard") actions.cliplog();
       else if (action.type === "minimize") ctrl.minimizeWindow().catch(() => {});
       return;
@@ -637,7 +941,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   input.addEventListener("keyup", () => ctrl.state.mesSkip && (ctrl.state.mesSkip = false));
 
   // ---------- console mouse & wheel
-  viewport.addEventListener("scroll", updateBacklogClass);
+  viewport.addEventListener("scroll", updateBacklogUi);
   viewportBox.addEventListener("contextmenu", (e) => e.preventDefault());
   viewport.addEventListener("mousedown", (e) => {
     const onButton = !!e.target.closest?.(".btn");
@@ -647,6 +951,12 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (r.snapToBottom) snapBottom();
     focusInput();
   });
+  viewportBox.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setZoom(stepZoom(zoom, e.deltaY < 0 ? 1 : -1));
+  }, { passive: false, capture: true });
   viewport.addEventListener("wheel", (e) => {
     const pos = viewportCoords(e);
     if (ctrl.onConsoleWheel({ deltaY: e.deltaY, x: pos.x, y: pos.y })) e.preventDefault();
@@ -663,20 +973,19 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   win.addEventListener("keydown", (e) => ctrl.updateHostInput({ vk: e.keyCode, key_down: true, mes_skip: !!ctrl.state.mesSkip }));
   win.addEventListener("keyup", (e) => ctrl.updateHostInput({ vk: e.keyCode, key_down: false }));
   win.addEventListener("resize", () => {
-    if (ctrl.state.snapshot?.loaded) {
-      const rect = viewportBox.getBoundingClientRect();
-      ctrl.updateHostInput({ client_width: Math.round(rect.width), client_height: Math.round(rect.height) });
-    }
+    sendClientSize();
     render("state");
   });
   doc.addEventListener("keydown", (e) => {
-    if (doc.activeElement === input || doc.querySelector(".modal-overlay")) return;
+    // Leave typing in any text field (game input, log search, config) alone.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(doc.activeElement?.tagName ?? "")) return;
+    if (doc.querySelector(".modal-overlay")) return;
     if (ctrl.onPrimitiveKey(e)) { e.preventDefault(); return; }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) input.focus();
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && ctrl.state.snapshot?.loaded) input.focus();
   });
 
-  ctrl.init().then(() => macros.refresh().catch(() => {})).then(() => input.focus());
-  return { ctrl, macros, actions };
+  ctrl.init().then(() => macros.refresh().catch(() => {})).then(() => focusInput());
+  return { ctrl, macros, actions, runAction };
 }
 
 // Auto-boot in a browser/WebView (skipped in Node tests: no `window`).

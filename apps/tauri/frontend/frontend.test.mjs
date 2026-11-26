@@ -11,8 +11,12 @@ import {
 } from "./macros.mjs";
 import {
   CONFIG_FIELDS, CONFIG_TABS, createConfigModel, createDebugModel, createClipboardModel, coerceFieldValue,
-  colorToHex, hexToColor,
+  colorToHex, hexToColor, fieldMatches,
 } from "./dialogs.mjs";
+import {
+  diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition, waitChip,
+  resolveAppShortcut, stepZoom, clampZoom, ZOOM_STEPS, findMatches, relativeTime, MAX_DIAGNOSTICS,
+} from "./ui.mjs";
 import {
   createSessionController, detectInvoke, PRIMITIVE_KIND_MOUSE, PRIMITIVE_KIND_WHEEL, PRIMITIVE_KIND_KEY,
   MOUSE_BUTTON_MASK, keyModifiersMask,
@@ -695,4 +699,163 @@ test("DebugDialog model: watch add/edit/delete, get_debug_state, run_debug_comma
   assert.deepEqual(d.watches.map((w) => w.expr), ["A", "B:1"]);
   assert.equal(await d.saveWatchList(), true);
   assert.deepEqual(invoke.of("save_watch_list"), [{ exprs: ["A", "B:1"] }]);
+});
+
+// ------------------------------------------------------------------ app chrome (ui.mjs, launcher, diagnostics)
+
+const kev = (k, mods = {}) => ({ key: k, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
+
+test("resolveAppShortcut: menu shortcuts, no clash with key macros, disabled during INPUTMOUSEKEY", () => {
+  const C_ = { ctrlKey: true };
+  assert.equal(resolveAppShortcut(kev("o", C_)), "open");
+  assert.equal(resolveAppShortcut(kev("O", { ...C_, shiftKey: true })), null);
+  assert.equal(resolveAppShortcut(kev("t", C_)), "title");
+  assert.equal(resolveAppShortcut(kev("r", C_)), "reload");
+  assert.equal(resolveAppShortcut(kev("R", { ...C_, shiftKey: true })), "reboot");
+  assert.equal(resolveAppShortcut(kev("s", C_)), "savelog");
+  assert.equal(resolveAppShortcut(kev("f", C_)), "search");
+  assert.equal(resolveAppShortcut(kev(",", C_)), "config");
+  assert.equal(resolveAppShortcut(kev("W", { ...C_, shiftKey: true })), "warnings");
+  assert.equal(resolveAppShortcut(kev("w", C_)), null);
+  assert.equal(resolveAppShortcut(kev("End", C_)), "latest");
+  for (const k of ["+", "=", ";"]) assert.equal(resolveAppShortcut(kev(k, C_)), "zoom-in");
+  assert.equal(resolveAppShortcut(kev("+", { ...C_, shiftKey: true })), "zoom-in", "Shift is needed for + on many layouts");
+  assert.equal(resolveAppShortcut(kev("-", C_)), "zoom-out");
+  // key-macro shortcuts stay with resolveMacroKey
+  for (const k of ["0", "5", "9", "b", "c", "Insert", "F1"]) assert.equal(resolveAppShortcut(kev(k, C_)), null, k);
+  assert.equal(resolveAppShortcut(kev("o")), null, "Ctrl is required");
+  assert.equal(resolveAppShortcut(kev("o", { ...C_, altKey: true })), null, "AltGr / Alt combos are ignored");
+  assert.equal(resolveAppShortcut(kev("o", C_), { waitingPrimitive: true }), null);
+});
+
+test("waitChip: describes what the game waits for", () => {
+  assert.deepEqual(waitChip({ loaded: false }), { kind: "idle", text: "" });
+  assert.equal(waitChip({ loaded: true, quit: true }).kind, "quit");
+  assert.deepEqual(waitChip({ loaded: true, pending: null }), { kind: "run", text: "実行中" });
+  assert.equal(waitChip({ loaded: true, pending: req(), busy: true }).kind, "run");
+  assert.equal(waitChip({ loaded: true, pending: null, error: "x" }).kind, "error");
+  assert.deepEqual(waitChip({ loaded: true, pending: req({ input_type: "EnterKey" }) }), { kind: "enter", text: "Enter で続行" });
+  assert.equal(waitChip({ loaded: true, pending: req({ input_type: "IntValue", one_input: true }) }).text, "数値入力・1文字");
+  assert.equal(waitChip({ loaded: true, pending: req({ input_type: "StrValue", timelimit: 3000 }) }).text, "文字列入力・時間制限");
+  assert.equal(waitChip({ loaded: true, pending: req({ input_type: "PrimitiveMouseKey" }) }).kind, "mouse");
+});
+
+test("zoom steps clamp to the ladder; 0 resets", () => {
+  assert.equal(stepZoom(1, 1), 1.1);
+  assert.equal(stepZoom(1, -1), 0.9);
+  assert.equal(stepZoom(1.2, 1), 1.25, "between steps snaps to the next one");
+  assert.equal(stepZoom(ZOOM_STEPS.at(-1), 1), ZOOM_STEPS.at(-1));
+  assert.equal(stepZoom(ZOOM_STEPS[0], -1), ZOOM_STEPS[0]);
+  assert.equal(stepZoom(2, 0), 1);
+  assert.equal(clampZoom("abc"), 1);
+  assert.equal(clampZoom(9), ZOOM_STEPS.at(-1));
+  assert.equal(clampZoom(0.1), ZOOM_STEPS[0]);
+});
+
+test("findMatches / relativeTime / formatPosition", () => {
+  assert.deepEqual(findMatches(["Alpha", "beta", "ALPHABET", ""], "alpha"), [0, 2]);
+  assert.deepEqual(findMatches(["a"], ""), []);
+  const now = 1_700_000_000;
+  assert.equal(relativeTime(0, now), "");
+  assert.equal(relativeTime(now - 5, now), "たった今");
+  assert.equal(relativeTime(now - 125, now), "2分前");
+  assert.equal(relativeTime(now - 7200, now), "2時間前");
+  assert.equal(relativeTime(now - 86400 * 3, now), "3日前");
+  assert.match(relativeTime(now - 86400 * 90, now), /^\d{4}\/\d{2}\/\d{2}$/);
+  assert.equal(formatPosition({ filename: "A.ERB", line_no: 12 }), "A.ERB:12");
+  assert.equal(formatPosition({ filename: "A.ERB", line_no: 0 }), "A.ERB");
+  assert.equal(formatPosition(null), "");
+});
+
+test("diagnostics helpers: mapping, summary and copy text", () => {
+  const list = [
+    ...diagnosticsFrom([{ message: "w", level: "Warn", position: { filename: "X.ERB", line_no: 3 } }, { message: "odd", level: "?" }], "load"),
+    errorDiagnostic("boom"),
+  ];
+  assert.equal(list[1].level, "Warn", "unknown levels fall back to Warn");
+  assert.deepEqual(diagnosticsSummary(list), { count: 3, errors: 1, warnings: 2, worst: "Error" });
+  assert.deepEqual(diagnosticsSummary([]), { count: 0, errors: 0, warnings: 0, worst: null });
+  assert.equal(diagnosticsText(list), "[警告] X.ERB:3 w\n[警告] odd\n[エラー] boom");
+});
+
+test("controller diagnostics: snapshot replaces, batches append new warnings and errors, rejected input is not logged", async () => {
+  const notes = [];
+  const timers = fakeTimers();
+  const invoke = mockInvoke({
+    get_session_state: snapshot({ warnings: [{ message: "load", level: "Warn", position: null }], pending_input: req() }),
+    submit_text_input: (a) => (a.text === "bad"
+      ? batch({ rejected: true, error: "数値を入力してください", pending_input: req() })
+      : batch({ warnings: [{ message: "rt", level: "Warn", position: null }], error: "runtime boom", pending_input: req({ id: 2 }) })),
+  });
+  const ctrl = createSessionController({ invoke, timers, onNotify: (n) => notes.push(n) });
+  await ctrl.init();
+  assert.deepEqual(ctrl.state.diagnostics.map((d) => d.message), ["load"]);
+  await ctrl.submitText("bad");
+  assert.equal(ctrl.state.diagnostics.length, 1, "rejected input feedback is not a diagnostic");
+  await ctrl.submitText("1");
+  assert.deepEqual(ctrl.state.diagnostics.map((d) => [d.level, d.message, d.source]),
+    [["Warn", "load", "load"], ["Warn", "rt", "runtime"], ["Error", "runtime boom", "error"]]);
+  assert.ok(notes.some((n) => n.kind === "diagnostics" && n.added === 2));
+  ctrl.clearDiagnostics();
+  assert.equal(ctrl.state.diagnostics.length, 0);
+  ctrl.applySnapshot(snapshot({ warnings: [] }));
+  assert.equal(ctrl.state.diagnostics.length, 0);
+  const many = Array.from({ length: MAX_DIAGNOSTICS + 10 }, (_, i) => ({ message: `m${i}`, level: "Warn" }));
+  ctrl.applyBatch(batch({ warnings: many }));
+  assert.equal(ctrl.state.diagnostics.length, MAX_DIAGNOSTICS, "capped, newest kept");
+  assert.equal(ctrl.state.diagnostics.at(-1).message, `m${MAX_DIAGNOSTICS + 9}`);
+  ctrl.dispose();
+});
+
+test("controller launcher IPC: get_recent_games / remove_recent_game / resolve_game_dir", async () => {
+  const entry = { path: "E:/g", title: "G", last_played: 1, exists: true };
+  const { ctrl, invoke } = makeController({
+    get_recent_games: [entry],
+    remove_recent_game: [],
+    resolve_game_dir: (a) => (a.path.endsWith("Emuera.exe") ? "E:/g" : null),
+  });
+  assert.deepEqual(await ctrl.loadRecent(), [entry]);
+  assert.deepEqual(await ctrl.removeRecent("E:/g"), []);
+  assert.deepEqual(invoke.of("remove_recent_game"), [{ path: "E:/g" }]);
+  assert.equal(await ctrl.resolveDroppedDir("E:/g/Emuera.exe"), "E:/g");
+  assert.equal(await ctrl.resolveDroppedDir("E:/x.txt"), null);
+  const failing = makeController({ get_recent_games: () => { throw new Error("io"); } });
+  assert.deepEqual(await failing.ctrl.loadRecent(), [], "launcher still renders when the list cannot be read");
+});
+
+test("ConfigDialog model: defaults, change tracking, reset to default (fixed fields untouched), search", async () => {
+  const cfg = sampleConfig();
+  const defaults = { ...sampleConfig(), max_log: 5000, fore_color: C(192, 192, 192), window_maximized: true };
+  const invoke = mockInvoke({ get_config: { config: cfg, fixed_keys: ["WindowMaximixed"], defaults } });
+  const m = createConfigModel(invoke);
+  await m.load();
+  assert.ok(m.hasDefaults);
+  assert.equal(m.isChanged("max_log"), false);
+  assert.ok(m.differsFromDefault("max_log"));
+  assert.ok(m.set("max_log", "77"));
+  assert.ok(m.isChanged("max_log"));
+  assert.ok(m.resetToDefault("max_log"));
+  assert.equal(m.get("max_log"), 5000);
+  assert.equal(m.differsFromDefault("max_log"), false);
+  assert.ok(m.set("fore_color", "#010203"));
+  assert.ok(m.differsFromDefault("window_maximized"), "fixed field differs…");
+  const changed = m.resetAllToDefault();
+  assert.ok(changed.includes("fore_color"));
+  assert.ok(!changed.includes("window_maximized"), "…but stays as _fixed.config set it");
+  assert.equal(m.get("window_maximized"), cfg.window_maximized);
+  assert.deepEqual(m.get("fore_color"), C(192, 192, 192));
+  assert.equal(m.resetToDefault("window_maximized"), false);
+
+  const noDefaults = createConfigModel(mockInvoke({ get_config: { config: sampleConfig(), fixed_keys: [] } }));
+  await noDefaults.load();
+  assert.equal(noDefaults.hasDefaults, false);
+  assert.equal(noDefaults.differsFromDefault("max_log"), false);
+  assert.equal(noDefaults.resetToDefault("max_log"), false);
+
+  const f = (k) => CONFIG_FIELDS.find((x) => x.key === k);
+  assert.ok(fieldMatches(f("max_log"), "履歴"), "label");
+  assert.ok(fieldMatches(f("max_log"), "maxlog"), "code name, case-insensitive");
+  assert.ok(fieldMatches(f("scroll_height"), "ホイール"), "description");
+  assert.ok(!fieldMatches(f("max_log"), "フォント"));
+  assert.ok(fieldMatches(f("max_log"), "  "), "blank query matches everything");
 });
