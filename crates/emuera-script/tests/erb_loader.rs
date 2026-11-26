@@ -603,3 +603,13 @@ fn savenos_and_printcperline_optional_var_argument() {
         }
     }
 }
+
+#[test]
+fn dollar_label_named_like_instruction_is_not_warned() {
+    // C# IdentifierDictionary.CheckUserLabelName returns early for `$` labels, so
+    // `$LOOP` (era紅魔館protoNTR 子供の訪問関係.ERB) must not produce a warning.
+    let h = Harness::new();
+    assert_eq!(h.idents.check_user_label_name("LOOP", true), (None, false));
+    let (msg, fatal) = h.idents.check_user_label_name("LOOP", false);
+    assert!(msg.is_some() && !fatal);
+}

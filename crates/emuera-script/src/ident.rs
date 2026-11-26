@@ -539,6 +539,12 @@ impl IdentifierDictionary {
                 true,
             );
         }
+        // C# IdentifierDictionary.cs:207: `if (!isFunction || ...) return;` — `$` jump
+        // labels live in their own namespace, so collisions with instruction/variable
+        // names (e.g. `$LOOP`) are never reported.
+        if is_dollar {
+            return (None, false);
+        }
         let lookup = self.norm_func(name);
         if let Some(ty) = self.name_dic.get(&lookup) {
             let msg = match ty {
