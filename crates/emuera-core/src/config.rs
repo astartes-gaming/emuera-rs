@@ -4,7 +4,7 @@ use crate::stream::split_era_lines;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DisplayWarningFlag {
@@ -637,6 +637,65 @@ impl Default for DebugConfig {
     }
 }
 
+fn find_ci_file(dir: &Path, target: &str) -> Option<PathBuf> {
+    let direct = dir.join(target);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(target))
+            && path.is_file()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn has_unicode_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+fn count_recognized_keys(text: &str, allow_comma: bool) -> usize {
+    split_era_lines(text)
+        .into_iter()
+        .filter(|line| !line.is_empty() && !line.starts_with(';'))
+        .filter(|line| {
+            let sep = if allow_comma {
+                line.find([',', ':'])
+            } else {
+                line.find(':')
+            };
+            sep.and_then(|pos| ConfigCode::from_key(line[..pos].trim()))
+                .is_some()
+        })
+        .count()
+}
+
+fn decode_config_bytes(bytes: &[u8], default_lang: UseLanguage, allow_comma: bool) -> String {
+    if has_unicode_bom(bytes) {
+        return decode_era_bytes(bytes, default_lang);
+    }
+    let default_decoded = decode_era_bytes(bytes, default_lang);
+    if bytes.iter().any(|&b| b >= 0x80)
+        && let Ok(utf8_str) = std::str::from_utf8(bytes)
+        && count_recognized_keys(utf8_str, allow_comma)
+            > count_recognized_keys(&default_decoded, allow_comma)
+    {
+        return utf8_str.to_owned();
+    }
+    default_decoded
+}
+
 impl DebugConfig {
     pub fn load_from_file(
         path: &Path,
@@ -648,7 +707,7 @@ impl DebugConfig {
             return Ok(cfg);
         }
         let bytes = std::fs::read(path)?;
-        let text = decode_era_bytes(&bytes, lang);
+        let text = decode_config_bytes(&bytes, lang, false);
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -773,7 +832,7 @@ impl ReplaceConfig {
             return Ok(());
         }
         let bytes = std::fs::read(path)?;
-        let text = decode_era_bytes(&bytes, lang);
+        let text = decode_config_bytes(&bytes, lang, true);
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1038,21 +1097,23 @@ impl Config {
         analysis_mode: bool,
         diag: &mut DiagnosticSink,
     ) -> Result<(), EmueraError> {
-        let default_path = if csv_dir.join("_default.config").exists() {
-            csv_dir.join("_default.config")
-        } else {
-            csv_dir.join("default.config")
-        };
-        let fixed_path = if csv_dir.join("_fixed.config").exists() {
-            csv_dir.join("_fixed.config")
-        } else {
-            csv_dir.join("fixed.config")
-        };
-        let user_config_path = exe_dir.join("emuera.config");
+        let default_path = find_ci_file(csv_dir, "_default.config")
+            .or_else(|| find_ci_file(csv_dir, "default.config"))
+            .or_else(|| find_ci_file(exe_dir, "_default.config"))
+            .or_else(|| find_ci_file(exe_dir, "default.config"));
+        let fixed_path = find_ci_file(csv_dir, "_fixed.config")
+            .or_else(|| find_ci_file(csv_dir, "fixed.config"));
+        let user_config_path = find_ci_file(exe_dir, "emuera.config");
 
-        self.load_file(&default_path, false, analysis_mode, diag)?;
-        self.load_file(&user_config_path, false, analysis_mode, diag)?;
-        self.load_file(&fixed_path, true, analysis_mode, diag)?;
+        if let Some(path) = default_path {
+            self.load_file(&path, false, analysis_mode, diag)?;
+        }
+        if let Some(path) = user_config_path {
+            self.load_file(&path, false, analysis_mode, diag)?;
+        }
+        if let Some(path) = fixed_path {
+            self.load_file(&path, true, analysis_mode, diag)?;
+        }
 
         // Private mod v4 fix: force MaxLog = 10000 in analysis mode regardless of config file.
         if analysis_mode {
@@ -1073,7 +1134,7 @@ impl Config {
             return Ok(());
         }
         let bytes = std::fs::read(path)?;
-        let text = decode_era_bytes(&bytes, self.use_language);
+        let text = decode_config_bytes(&bytes, self.use_language, false);
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1710,6 +1771,56 @@ mod tests {
             ErbConfigValue::Str("円".to_string())
         );
         assert!(cfg.get_config_in_erb(&replace, "大文字小文字の違いを無視する").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_config_without_emuera_config_applies_window_and_utf8_no_bom() {
+        let dir = make_temp_dir("default_only");
+        let csv_dir = dir.join("csv");
+        let raw_utf8 = concat!(
+            "ウィンドウ幅:940\r\n",
+            "ウィンドウ高さ:620\r\n",
+            "フォントサイズ:17\r\n",
+            "一行の高さ:17\r\n",
+            "起動時のウィンドウ位置を指定する:YES\r\n",
+            "ウィンドウ位置X:100\r\n",
+            "ウィンドウ位置Y:50\r\n",
+            "ウィンドウの高さを可変にする:NO\r\n",
+        );
+        std::fs::write(csv_dir.join("_default.config"), raw_utf8.as_bytes()).unwrap();
+
+        let mut diag = DiagnosticSink::new(1, false);
+        let cfg = Config::load_from_dir(&dir, &csv_dir, false, &mut diag).unwrap();
+        assert!(!diag.has_warnings());
+        assert_eq!(cfg.window_x, 940);
+        assert_eq!(cfg.window_y, 620);
+        assert_eq!(cfg.font_size, 17);
+        assert_eq!(cfg.line_height, 17);
+        assert!(cfg.set_window_pos);
+        assert_eq!(cfg.window_pos_x, 100);
+        assert_eq!(cfg.window_pos_y, 50);
+        assert!(!cfg.sizable_window);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_config_root_fallback_when_csv_missing() {
+        let dir = make_temp_dir("default_fallback");
+        let csv_dir = dir.join("csv");
+        std::fs::write(dir.join("_default.config"), b"WindowX:910\r\nWindowY:510\r\n").unwrap();
+
+        let mut diag = DiagnosticSink::new(1, false);
+        let cfg = Config::load_from_dir(&dir, &csv_dir, false, &mut diag).unwrap();
+        assert_eq!(cfg.window_x, 910);
+        assert_eq!(cfg.window_y, 510);
+
+        std::fs::write(csv_dir.join("_default.config"), b"WindowX:960\r\n").unwrap();
+        let cfg2 = Config::load_from_dir(&dir, &csv_dir, false, &mut diag).unwrap();
+        assert_eq!(cfg2.window_x, 960);
+        assert_eq!(cfg2.window_y, 480);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

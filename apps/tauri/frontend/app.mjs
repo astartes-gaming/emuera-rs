@@ -442,7 +442,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     set("--focus", rgbCss(snap.focus_color, "#ff0"));
     set("--log", rgbCss(snap.log_color, rgbCss(snap.fore_color, "#c0c0c0")));
     set("--window-x", `${snap.window_x ?? 760}px`);
-    if (snap.font_name) set("--font-family", `"${snap.font_name}", "MS Gothic", "Meiryo", monospace`);
+    if (snap.font_name) {
+      const safeFont = String(snap.font_name).replace(/["\\]/g, "");
+      if (safeFont) set("--font-family", `"${safeFont}", "MS Gothic", "Meiryo", monospace`);
+    }
     set("--font-size", `${snap.font_size ?? 18}px`);
     set("--line-height", `${snap.line_height ?? 19}px`);
   }
@@ -659,7 +662,13 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   win.addEventListener("blur", () => ctrl.updateHostInput({ is_active: false }, { immediate: true }));
   win.addEventListener("keydown", (e) => ctrl.updateHostInput({ vk: e.keyCode, key_down: true, mes_skip: !!ctrl.state.mesSkip }));
   win.addEventListener("keyup", (e) => ctrl.updateHostInput({ vk: e.keyCode, key_down: false }));
-  win.addEventListener("resize", () => render("state"));
+  win.addEventListener("resize", () => {
+    if (ctrl.state.snapshot?.loaded) {
+      const rect = viewportBox.getBoundingClientRect();
+      ctrl.updateHostInput({ client_width: Math.round(rect.width), client_height: Math.round(rect.height) });
+    }
+    render("state");
+  });
   doc.addEventListener("keydown", (e) => {
     if (doc.activeElement === input || doc.querySelector(".modal-overlay")) return;
     if (ctrl.onPrimitiveKey(e)) { e.preventDefault(); return; }

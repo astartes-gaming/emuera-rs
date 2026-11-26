@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::mpsc};
+use std::{path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, mpsc}};
 use emuera_core::Config;
 use tauri::{AppHandle, State, Window};
 use tauri_plugin_dialog::DialogExt;
@@ -10,6 +10,7 @@ type Job = Box<dyn FnOnce(&mut Option<AppSession>) + Send>;
 pub struct SessionHost {
     jobs: mpsc::Sender<Job>,
     startup_debug: bool,
+    applied_window_seq: AtomicU64,
 }
 
 impl SessionHost {
@@ -32,7 +33,7 @@ impl SessionHost {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut slot)));
             }
         });
-        Self { jobs, startup_debug }
+        Self { jobs, startup_debug, applied_window_seq: AtomicU64::new(0) }
     }
 
     pub fn call<T: Send + 'static>(
@@ -81,6 +82,41 @@ impl SessionHost {
     }
 }
 
+fn apply_window_geometry(window: &Window, geom: &WindowGeometry) {
+    let _ = window.set_title(&geom.title);
+    if (!geom.window_maximized || !geom.sizable_window) && window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+    let min_w = f64::from(geom.inner_width).min(320.0);
+    let min_h = f64::from(geom.inner_height).min(160.0);
+    let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(min_w, min_h))));
+    let _ = window.set_max_size(None::<tauri::Size>);
+    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        f64::from(geom.inner_width),
+        f64::from(geom.inner_height),
+    )));
+    if geom.set_window_pos {
+        let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+            f64::from(geom.window_pos_x),
+            f64::from(geom.window_pos_y),
+        )));
+    }
+    let _ = window.set_resizable(geom.sizable_window);
+    let _ = window.set_maximizable(geom.sizable_window);
+    if geom.sizable_window && geom.window_maximized {
+        let _ = window.maximize();
+    }
+}
+
+fn sync_batch_title(window: &Window, events: &[emuera_console::FrontendEvent]) {
+    if let Some(title) = events.iter().rev().find_map(|ev| match ev {
+        emuera_console::FrontendEvent::SetTitle(title) => Some(title),
+        _ => None,
+    }) {
+        let _ = window.set_title(title);
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn minimize_window(window: Window) -> SessionResult<()> {
     window.minimize().map_err(|e| e.to_string())
@@ -96,24 +132,41 @@ pub async fn pick_game_dir(app: AppHandle) -> SessionResult<Option<PathBuf>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_session_state(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.get_session_state()))
+pub async fn get_session_state(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let (snap, seq, geom) = host.call(move |s| Ok((s.get_session_state(), s.load_seq(), s.window_geometry())))?;
+    if let Some(geom) = geom
+        && host.applied_window_seq.swap(seq, Ordering::SeqCst) != seq
+    {
+        apply_window_geometry(&window, &geom);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn load_game(host: State<'_, SessionHost>, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: Option<bool>) -> SessionResult<SessionSnapshot> {
+pub async fn load_game(window: Window, host: State<'_, SessionHost>, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: Option<bool>) -> SessionResult<SessionSnapshot> {
     let startup_debug = host.startup_debug;
-    host.call(move |s| Ok(s.load_game(game_dir, save_dir, debug_mode.unwrap_or(startup_debug))))
+    let (snap, seq, geom) = host.call(move |s| {
+        let snap = s.load_game(game_dir, save_dir, debug_mode.unwrap_or(startup_debug));
+        Ok((snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = geom {
+        host.applied_window_seq.store(seq, Ordering::SeqCst);
+        apply_window_geometry(&window, &geom);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn submit_text_input(host: State<'_, SessionHost>, text: String, mes_skip: Option<bool>, by_mouse: Option<bool>) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.submit_text_input(text, mes_skip.unwrap_or_default(), by_mouse.unwrap_or_default())))
+pub async fn submit_text_input(window: Window, host: State<'_, SessionHost>, text: String, mes_skip: Option<bool>, by_mouse: Option<bool>) -> SessionResult<StepBatch> {
+    let batch = host.call(move |s| Ok(s.submit_text_input(text, mes_skip.unwrap_or_default(), by_mouse.unwrap_or_default())))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn submit_primitive_input(
+    window: Window,
     host: State<'_, SessionHost>,
     kind: i64,
     key_or_button: i64,
@@ -121,32 +174,58 @@ pub async fn submit_primitive_input(
     x: Option<i64>,
     y: Option<i64>,
 ) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.submit_primitive_input(kind, key_or_button, modifiers, x, y)))
+    let batch = host.call(move |s| Ok(s.submit_primitive_input(kind, key_or_button, modifiers, x, y)))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn submit_timeout(host: State<'_, SessionHost>, request_id: u64) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.submit_timeout(request_id)))
+pub async fn submit_timeout(window: Window, host: State<'_, SessionHost>, request_id: u64) -> SessionResult<StepBatch> {
+    let batch = host.call(move |s| Ok(s.submit_timeout(request_id)))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn continue_run(host: State<'_, SessionHost>) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.continue_run()))
+pub async fn continue_run(window: Window, host: State<'_, SessionHost>) -> SessionResult<StepBatch> {
+    let batch = host.call(move |s| Ok(s.continue_run()))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn goto_title(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.goto_title()))
+pub async fn goto_title(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let snap = host.call(move |s| Ok(s.goto_title()))?;
+    if snap.loaded {
+        let _ = window.set_title(&snap.title);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn reboot_game(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.reboot_game()))
+pub async fn reboot_game(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let (snap, seq, geom) = host.call(move |s| {
+        let snap = s.reboot_game();
+        Ok((snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = geom {
+        host.applied_window_seq.store(seq, Ordering::SeqCst);
+        apply_window_geometry(&window, &geom);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn reload_erb(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.reload_erb()))
+pub async fn reload_erb(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let (snap, seq, geom) = host.call(move |s| {
+        let snap = s.reload_erb();
+        Ok((snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = geom {
+        host.applied_window_seq.store(seq, Ordering::SeqCst);
+        apply_window_geometry(&window, &geom);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -165,8 +244,20 @@ pub async fn get_plain_log(host: State<'_, SessionHost>) -> SessionResult<String
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn save_config(host: State<'_, SessionHost>, config: Config, reboot: bool) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| s.save_config(config, reboot))
+pub async fn save_config(window: Window, host: State<'_, SessionHost>, config: Config, reboot: bool) -> SessionResult<SessionSnapshot> {
+    let (prev_geom, snap, seq, new_geom) = host.call(move |s| {
+        let prev_geom = s.window_geometry();
+        let snap = s.save_config(config, reboot)?;
+        Ok((prev_geom, snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = new_geom {
+        let _ = window.set_title(&geom.title);
+        if reboot || prev_geom.as_ref().is_none_or(|p| !p.same_frame(&geom)) {
+            host.applied_window_seq.store(seq, Ordering::SeqCst);
+            apply_window_geometry(&window, &geom);
+        }
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]

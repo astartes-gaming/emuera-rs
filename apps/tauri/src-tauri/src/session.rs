@@ -9,6 +9,51 @@ use serde::Serialize;
 pub const ASSET_BASE_URL: &str = if cfg!(windows) { "http://emuera.localhost" } else { "emuera://localhost" };
 pub type SessionResult<T> = Result<T, String>;
 
+pub const WINDOW_SCROLLBAR_WIDTH: i32 = 17;
+pub const WINDOW_MENUBAR_HEIGHT: i32 = 28;
+pub const WINDOW_INPUTBAR_HEIGHT: i32 = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub title: String,
+    pub inner_width: i32,
+    pub inner_height: i32,
+    pub sizable_window: bool,
+    pub set_window_pos: bool,
+    pub window_pos_x: i32,
+    pub window_pos_y: i32,
+    pub window_maximized: bool,
+}
+
+impl WindowGeometry {
+    pub fn from_config(config: &Config, title: String) -> Self {
+        let base_w = config.window_x.max(128);
+        let base_h = config.window_y.max(128);
+        let menu_h = if config.use_menu { WINDOW_MENUBAR_HEIGHT } else { 0 };
+        let input_extra = (WINDOW_INPUTBAR_HEIGHT - config.line_height).max(0);
+        Self {
+            title,
+            inner_width: base_w.saturating_add(WINDOW_SCROLLBAR_WIDTH),
+            inner_height: base_h.saturating_add(menu_h).saturating_add(input_extra),
+            sizable_window: config.sizable_window,
+            set_window_pos: config.set_window_pos,
+            window_pos_x: config.window_pos_x,
+            window_pos_y: config.window_pos_y,
+            window_maximized: config.window_maximized,
+        }
+    }
+
+    pub fn same_frame(&self, other: &Self) -> bool {
+        self.inner_width == other.inner_width
+            && self.inner_height == other.inner_height
+            && self.sizable_window == other.sizable_window
+            && self.set_window_pos == other.set_window_pos
+            && self.window_pos_x == other.window_pos_x
+            && self.window_pos_y == other.window_pos_y
+            && self.window_maximized == other.window_maximized
+    }
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct StartupArgs {
     pub game_dir: Option<PathBuf>,
@@ -53,6 +98,11 @@ pub struct SessionSnapshot {
     pub line_height: i32,
     pub window_x: i32,
     pub window_y: i32,
+    pub sizable_window: bool,
+    pub set_window_pos: bool,
+    pub window_pos_x: i32,
+    pub window_pos_y: i32,
+    pub window_maximized: bool,
     pub scroll_height: i32,
     pub max_log: i32,
     pub use_mouse: bool,
@@ -216,6 +266,14 @@ impl AppSession {
         self.save_dir.as_deref().or(self.game_dir.as_deref()).ok_or_else(|| "No game directory".into())
     }
 
+    pub fn load_seq(&self) -> u64 { self.load_seq }
+
+    pub fn window_geometry(&self) -> Option<WindowGeometry> {
+        let process = self.process.as_ref()?;
+        let title = process.console().window_title().unwrap_or("Emuera").to_owned();
+        Some(WindowGeometry::from_config(&self.config(), title))
+    }
+
     pub fn get_session_state(&self) -> SessionSnapshot {
         let c = self.config();
         let console = self.process.as_ref().map(Process::console);
@@ -224,7 +282,9 @@ impl AppSession {
             debug_mode: self.debug_mode, title: console.and_then(|c| c.window_title()).unwrap_or("Emuera").into(),
             bg_color: self.bg_color.unwrap_or(c.back_color), fore_color: c.fore_color, focus_color: c.focus_color,
             log_color: c.log_color, font_name: c.font_name, font_size: c.font_size, line_height: c.line_height,
-            window_x: c.window_x, window_y: c.window_y, scroll_height: c.scroll_height, max_log: c.max_log,
+            window_x: c.window_x, window_y: c.window_y, sizable_window: c.sizable_window,
+            set_window_pos: c.set_window_pos, window_pos_x: c.window_pos_x, window_pos_y: c.window_pos_y,
+            window_maximized: c.window_maximized, scroll_height: c.scroll_height, max_log: c.max_log,
             use_mouse: c.use_mouse, use_menu: c.use_menu, use_key_macro: c.use_key_macro,
             use_debug_command: c.use_debug_command, allow_long_input_by_mouse: c.allow_long_input_by_mouse,
             lines: console.map(|c| c.display_lines().to_vec()).unwrap_or_default(),
@@ -248,20 +308,15 @@ impl AppSession {
         self.await_until = None;
         self.quit = false;
         self.anime_timer_ms = 0;
+        self.client_width = None;
+        self.client_height = None;
         self.bg_color = None;
         self.tooltip = None;
         self.cbg = CbgViewSnapshot::default();
         self.load_seq = self.load_seq.saturating_add(1);
 
-        match RuntimeGame::load_with_options(&game_dir, save_dir.clone(), debug_mode, false, false, &mut self.warnings) {
+        match RuntimeGame::load_with_options(&game_dir, save_dir, debug_mode, false, false, &mut self.warnings) {
             Ok(mut game) => {
-                if let Some(ref sdir) = save_dir
-                    && sdir != &game_dir
-                    && sdir.join("emuera.config").is_file()
-                    && let Ok(override_cfg) = Config::load_from_dir(sdir, &game_dir.join("csv"), false, &mut game.diag)
-                {
-                    game.config = override_cfg;
-                }
                 self.warnings.extend(game.diag.drain());
                 let mut console = HeadlessConsole::new();
                 self.tooltip = Some(*console.tooltip());

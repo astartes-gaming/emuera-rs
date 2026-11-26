@@ -69,7 +69,11 @@ impl RuntimeGame {
         }
 
         let mut diag = DiagnosticSink::new(1, analysis_mode);
-        let config = Config::load_from_dir(exe_dir, &csv_dir, analysis_mode, &mut diag)?;
+        let config_dir = save_dir
+            .as_deref()
+            .filter(|sdir| *sdir != exe_dir && sdir.join("emuera.config").is_file())
+            .unwrap_or(exe_dir);
+        let config = Config::load_from_dir(config_dir, &csv_dir, analysis_mode, &mut diag)?;
         diag.min_level = config.display_warning_level;
 
         let mut replace = ReplaceConfig::default();

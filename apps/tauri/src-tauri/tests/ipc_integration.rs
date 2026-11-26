@@ -273,3 +273,44 @@ fn timeout_only_resumes_the_matching_request() {
     assert!(app.submit_timeout(pending.id).quit);
     assert!(app.get_plain_log().contains('4'));
 }
+
+#[test]
+fn default_config_without_emuera_config_sets_window_geometry_and_clears_stale_client_size() {
+    let game = fixture("WAIT");
+    fs::write(
+        game.0.join("csv/_default.config"),
+        "ウィンドウ幅:940\r\nウィンドウ高さ:620\r\nフォントサイズ:17\r\n一行の高さ:17\r\n起動時のウィンドウ位置を指定する:YES\r\nウィンドウ位置X:120\r\nウィンドウ位置Y:80\r\nウィンドウの高さを可変にする:NO\r\nメニューを使用する:YES\r\n",
+    )
+    .unwrap();
+    let mut app = AppSession::new();
+    app.update_host_input(HostInput {
+        client_width: Some(800),
+        client_height: Some(600),
+        ..Default::default()
+    });
+    let snap = app.load_game(game.0.clone(), None, false);
+    assert_loaded(&snap);
+    assert_eq!(snap.window_x, 940);
+    assert_eq!(snap.window_y, 620);
+    assert_eq!(snap.font_size, 17);
+    assert_eq!(snap.line_height, 17);
+    assert!(snap.set_window_pos);
+    assert_eq!(snap.window_pos_x, 120);
+    assert_eq!(snap.window_pos_y, 80);
+    assert!(!snap.sizable_window);
+    assert_eq!(
+        app.window_geometry(),
+        Some(emuera_tauri::session::WindowGeometry {
+            title: "Emuera".into(),
+            inner_width: 957,
+            inner_height: 671,
+            sizable_window: false,
+            set_window_pos: true,
+            window_pos_x: 120,
+            window_pos_y: 80,
+            window_maximized: false,
+        })
+    );
+    let cfg = app.get_config().config;
+    assert_eq!(app.process_mut().unwrap().console().client_width(&cfg), 940);
+}
