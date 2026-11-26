@@ -1,0 +1,467 @@
+// renderer.mjs — pure console state / geometry helpers + a small DOM adapter.
+// No Tauri / window globals are touched at import time; everything is testable in Node.
+
+export const FONT_BOLD = 1;
+export const FONT_ITALIC = 2;
+export const FONT_UNDERLINE = 4;
+export const FONT_STRIKEOUT = 8;
+
+export function rgbCss(c, fallback = "#000") {
+  if (!c || typeof c.r !== "number") return fallback;
+  return `rgb(${c.r}, ${c.g}, ${c.b})`;
+}
+
+export function defaultTooltip() {
+  return {
+    fore_color: { r: 0, g: 0, b: 0 },
+    back_color: { r: 255, g: 255, b: 225 },
+    delay_ms: 500,
+    duration_ms: 5000,
+  };
+}
+
+export function createConsoleState() {
+  return {
+    lines: [],
+    title: "",
+    bgColor: null,
+    tooltip: defaultTooltip(),
+    cbg: { layers: [], has_button_map: false },
+    animeTimerMs: 0,
+    debugLog: "",
+    version: 0,
+  };
+}
+
+/** Build a fresh state from a SessionSnapshot. */
+export function stateFromSnapshot(snapshot) {
+  const s = createConsoleState();
+  if (!snapshot) return s;
+  s.lines = Array.isArray(snapshot.lines) ? snapshot.lines.slice() : [];
+  s.title = snapshot.title ?? "";
+  s.bgColor = snapshot.bg_color ?? null;
+  if (snapshot.tooltip) s.tooltip = snapshot.tooltip;
+  if (snapshot.cbg) s.cbg = snapshot.cbg;
+  s.animeTimerMs = snapshot.anime_timer_ms ?? 0;
+  return s;
+}
+
+/** Remove the last `count` logical lines together with their wrapped continuation rows. */
+export function removeLogicalLines(lines, count) {
+  let remaining = count;
+  while (remaining > 0 && lines.length > 0) {
+    const row = lines.pop();
+    if (row.is_logical_line) remaining -= 1;
+  }
+}
+
+/**
+ * Apply FrontendEvents. Returns a NEW state object (lines array is copied), input is untouched.
+ * `maxLog` (<=0 or undefined means unlimited) caps the number of retained rows.
+ */
+export function applyFrontendEvents(state, events, maxLog) {
+  const next = { ...state, lines: state.lines.slice(), version: (state.version ?? 0) + 1 };
+  for (const ev of events ?? []) {
+    if (ev === "ClearDisplay") {
+      next.lines = [];
+    } else if (ev === "DebugClear") {
+      next.debugLog = "";
+    } else if (ev && typeof ev === "object") {
+      if ("PrintLines" in ev) {
+        for (const l of ev.PrintLines) next.lines.push(l);
+      } else if ("ClearLines" in ev) {
+        removeLogicalLines(next.lines, ev.ClearLines);
+      } else if ("ReuseLastLine" in ev) {
+        if (next.lines.length > 0) next.lines[next.lines.length - 1] = ev.ReuseLastLine;
+        else next.lines.push(ev.ReuseLastLine);
+      } else if ("SetTitle" in ev) {
+        next.title = ev.SetTitle;
+      } else if ("SetBgColor" in ev) {
+        next.bgColor = ev.SetBgColor;
+      } else if ("SetTooltipStyle" in ev) {
+        next.tooltip = ev.SetTooltipStyle;
+      } else if ("DebugPrint" in ev) {
+        next.debugLog = (next.debugLog ?? "") + ev.DebugPrint;
+      } else if ("UpdateCbg" in ev) {
+        next.cbg = ev.UpdateCbg;
+      } else if ("SetAnimeTimer" in ev) {
+        next.animeTimerMs = ev.SetAnimeTimer;
+      }
+    }
+  }
+  if (maxLog > 0 && next.lines.length > maxLog) {
+    next.lines = next.lines.slice(next.lines.length - maxLog);
+  }
+  return next;
+}
+
+// ---------------------------------------------------------------- asset URLs
+
+export function spriteAssetUrl(assetBaseUrl, name, tickMs = 0, assetVersion = 0) {
+  return `${assetBaseUrl}/sprite/${encodeURIComponent(name)}?t=${tickMs}&v=${assetVersion}`;
+}
+
+export function graphicsAssetUrl(assetBaseUrl, id, assetVersion = 0) {
+  return `${assetBaseUrl}/graphics/${id}?v=${assetVersion}`;
+}
+
+// ---------------------------------------------------------------- part helpers
+
+export function fontStyleCss(fontStyle = 0, fontName) {
+  const css = {};
+  if (fontStyle & FONT_BOLD) css["font-weight"] = "bold";
+  if (fontStyle & FONT_ITALIC) css["font-style"] = "italic";
+  const deco = [];
+  if (fontStyle & FONT_UNDERLINE) deco.push("underline");
+  if (fontStyle & FONT_STRIKEOUT) deco.push("line-through");
+  if (deco.length) css["text-decoration"] = deco.join(" ");
+  if (fontName) css["font-family"] = `"${fontName}", var(--font-family)`;
+  return css;
+}
+
+export function lineAlignCss(align) {
+  return { Left: "left", Center: "center", Right: "right" }[align] ?? "left";
+}
+
+export function partKind(part) {
+  if (part && typeof part === "object") {
+    if ("Text" in part) return "Text";
+    if ("Image" in part) return "Image";
+    if ("Shape" in part) return "Shape";
+  }
+  return null;
+}
+
+export function partPlainText(part) {
+  switch (partKind(part)) {
+    case "Text":
+      return part.Text.text;
+    case "Image":
+      return part.Image.missing ? part.Image.alt_text : "";
+    case "Shape":
+      return part.Shape.kind === "Error" ? (part.Shape.alt_text ?? "") : "";
+    default:
+      return "";
+  }
+}
+
+export function linePlainText(line) {
+  return (line.buttons ?? []).map((b) => (b.parts ?? []).map(partPlainText).join("")).join("");
+}
+
+/** Plain log text: wrapped continuation rows are joined to their logical line. */
+export function extractPlainLog(lines) {
+  const out = [];
+  let cur = null;
+  for (const line of lines ?? []) {
+    const text = linePlainText(line);
+    if (line.is_logical_line || cur === null) {
+      if (cur !== null) out.push(cur);
+      cur = text;
+    } else {
+      cur += text;
+    }
+  }
+  if (cur !== null) out.push(cur);
+  return out.join("\n");
+}
+
+/** Geometry of an ImagePart (GDI+ negative dest sizes become CSS flips). */
+export function imagePartGeometry(img) {
+  const w = img.dest_w ?? 0;
+  const h = img.dest_h ?? 0;
+  const left = (img.dest_x ?? 0) + Math.min(0, w);
+  const top = (img.dest_y ?? 0) + Math.min(0, h);
+  const sx = w < 0 ? -1 : 1;
+  const sy = h < 0 ? -1 : 1;
+  return {
+    left,
+    top,
+    width: Math.abs(w),
+    height: Math.abs(h),
+    transform: sx === 1 && sy === 1 ? "" : `scale(${sx}, ${sy})`,
+    flipX: sx === -1,
+    flipY: sy === -1,
+  };
+}
+
+export function shapePartGeometry(shape, lineHeight = 0) {
+  const kind = shape.kind;
+  const geo = { kind, width: shape.width ?? 0, height: lineHeight };
+  if (kind === "Space") return geo;
+  if (kind === "Rect") {
+    geo.rect = { x: shape.rect_x ?? 0, y: shape.rect_y ?? 0, w: shape.rect_w ?? 0, h: shape.rect_h ?? 0 };
+    return geo;
+  }
+  geo.alt = shape.alt_text ?? "";
+  return geo;
+}
+
+/**
+ * CBG layer CSS geometry. C# coordinates are bottom-left anchored: row 0 of the
+ * button map sits at the client bottom (`top = clientHeight - height + y + dy`).
+ */
+export function cbgLayerGeometry(layer, clientHeight, size = null) {
+  const [dx, dy] = layer.dest_base_pos ?? [0, 0];
+  const width = size?.width ?? layer.width ?? 0;
+  const height = size?.height ?? layer.height ?? 0;
+  const left = (layer.x ?? 0) + dx;
+  const top = clientHeight - height + (layer.y ?? 0) + dy;
+  return { left, top, bottom: -((layer.y ?? 0) + dy), width, height, zdepth: layer.zdepth ?? 0 };
+}
+
+/**
+ * Extract asset URLs from `CbgLayerKind` (C1 parity: serde externally tagged struct variants
+ * `{ Sprite: { name, button_name } }` and `{ Graphics: { id } }`).
+ */
+export function cbgLayerUrls(layer, assetBaseUrl, tickMs, assetVersion) {
+  const k = layer?.kind ?? {};
+  if (k.Graphics != null) {
+    const id = typeof k.Graphics === "object" ? k.Graphics.id : k.Graphics;
+    return { normal: id != null ? graphicsAssetUrl(assetBaseUrl, id, assetVersion) : null, hover: null };
+  }
+  if (k.Sprite != null) {
+    const s = k.Sprite;
+    if (typeof s === "string") {
+      return { normal: spriteAssetUrl(assetBaseUrl, s, tickMs, assetVersion), hover: null };
+    }
+    return {
+      normal: s.name ? spriteAssetUrl(assetBaseUrl, s.name, tickMs, assetVersion) : null,
+      hover: s.button_name ? spriteAssetUrl(assetBaseUrl, s.button_name, tickMs, assetVersion) : null,
+    };
+  }
+  return { normal: null, hover: null };
+}
+
+/** zdepth > 0 → background (behind text), zdepth < 0 → foreground (above), 0 → background. */
+export function splitCbgLayers(cbg) {
+  const layers = cbg?.layers ?? [];
+  const bg = layers.filter((l) => (l.zdepth ?? 0) >= 0).sort((a, b) => b.zdepth - a.zdepth);
+  const fg = layers.filter((l) => (l.zdepth ?? 0) < 0).sort((a, b) => b.zdepth - a.zdepth);
+  return { background: bg, foreground: fg };
+}
+
+/** Tooltip text for the hovered CBG button (`EmueraConsole.cs:1306-1317`). */
+export function cbgButtonTooltip(cbg, cbgHit) {
+  if (cbgHit == null || cbgHit <= 0) return null;
+  for (const layer of cbg?.layers ?? []) {
+    if (layer.is_button && layer.button_value === cbgHit && layer.tooltip) {
+      return layer.tooltip;
+    }
+  }
+  return null;
+}
+
+export function buttonInputText(button) {
+  return button.is_integer ? String(button.input_int) : (button.input_str ?? "");
+}
+
+// ---------------------------------------------------------------- DOM adapter
+
+function applyCss(el, css) {
+  for (const [k, v] of Object.entries(css)) el.style.setProperty(k, v);
+}
+
+/**
+ * Build the DOM for one display row. `ctx`: { doc, assetBaseUrl, assetVersion, tickMs, lineHeight,
+ * focusColor, onButtonClick, onTooltip }.
+ */
+export function buildLineElement(line, ctx) {
+  const doc = ctx.doc;
+  const row = doc.createElement("div");
+  const buttons = line.buttons ?? [];
+  const positioned = buttons.length > 0 && buttons.every((b) => typeof b.point_x === "number" && b.point_x >= 0);
+  row.className = positioned ? "line positioned" : "line";
+  row.style.textAlign = lineAlignCss(line.align);
+  if (ctx.lineHeight) row.style.minHeight = `${ctx.lineHeight}px`;
+
+  for (const button of buttons) {
+    const bEl = doc.createElement("span");
+    bEl.className = button.is_button ? "btn" : "seg";
+    if (positioned) bEl.style.left = `${button.point_x}px`;
+
+    const hoverSetters = [];
+    for (const part of button.parts ?? []) {
+      const kind = partKind(part);
+      if (kind === "Text") {
+        const p = part.Text;
+        const s = doc.createElement("span");
+        const colorChanged = !!(p.color_changed || p.style?.color_changed);
+        s.className = colorChanged ? "txt" : "txt use-log-color";
+        s.textContent = p.text;
+        const color = rgbCss(p.style?.color);
+        s.style.color = color;
+        applyCss(s, fontStyleCss(p.style?.font_style, p.style?.font_name));
+        if (button.is_button) {
+          // L4 parity: C# always uses Style.ButtonColor on hover.
+          const hoverColor = rgbCss(p.style?.button_color, ctx.focusColor);
+          hoverSetters.push((on) => (s.style.color = on ? hoverColor : color));
+        }
+        bEl.appendChild(s);
+      } else if (kind === "Image") {
+        const p = part.Image;
+        if (p.missing) {
+          const s = doc.createElement("span");
+          s.className = "txt";
+          s.textContent = p.alt_text;
+          bEl.appendChild(s);
+          continue;
+        }
+        const g = imagePartGeometry(p);
+        const wrap = doc.createElement("span");
+        wrap.className = "img-wrap";
+        wrap.style.width = `${p.width}px`;
+        if (ctx.lineHeight) wrap.style.height = `${ctx.lineHeight}px`;
+        const img = doc.createElement("img");
+        img.className = "img-part";
+        img.alt = p.alt_text ?? "";
+        img.draggable = false;
+        img.dataset.sprite = p.resource_name;
+        const makeUrl = (t) => spriteAssetUrl(ctx.assetBaseUrl, p.resource_name, t, ctx.assetVersion);
+        const url = makeUrl(ctx.tickMs);
+        img.src = url;
+        Object.assign(img.style, {
+          left: `${g.left}px`,
+          top: `${g.top}px`,
+          width: `${g.width}px`,
+          height: `${g.height}px`,
+        });
+        if (g.transform) img.style.transform = g.transform;
+        if (button.is_button && p.button_resource_name) {
+          img.dataset.hoverSprite = p.button_resource_name;
+          hoverSetters.push((on) => {
+            const targetName = on && img.dataset.hoverMissing !== "1" ? p.button_resource_name : p.resource_name;
+            img.src = spriteAssetUrl(ctx.assetBaseUrl, targetName, ctx.tickMs, ctx.assetVersion);
+          });
+          img.addEventListener("error", () => {
+            if (img.dataset.hovering === "1") {
+              img.dataset.hoverMissing = "1";
+              img.src = makeUrl(ctx.tickMs);
+            }
+          });
+        }
+        wrap.appendChild(img);
+        bEl.appendChild(wrap);
+      } else if (kind === "Shape") {
+        const p = part.Shape;
+        const g = shapePartGeometry(p, ctx.lineHeight);
+        if (g.kind === "Error") {
+          const s = doc.createElement("span");
+          s.className = "txt shape-error";
+          s.textContent = g.alt;
+          bEl.appendChild(s);
+        } else {
+          const wrap = doc.createElement("span");
+          wrap.className = "shape-wrap";
+          wrap.style.width = `${g.width}px`;
+          if (ctx.lineHeight) wrap.style.height = `${ctx.lineHeight}px`;
+          if (g.kind === "Rect" && p.visible !== false) {
+            const r = doc.createElement("span");
+            r.className = "shape-rect";
+            const color = rgbCss(p.color);
+            Object.assign(r.style, {
+              left: `${g.rect.x}px`,
+              top: `${g.rect.y}px`,
+              width: `${g.rect.w}px`,
+              height: `${g.rect.h}px`,
+              backgroundColor: color,
+            });
+            if (button.is_button) {
+              const hc = rgbCss(p.button_color, ctx.focusColor);
+              hoverSetters.push((on) => (r.style.backgroundColor = on ? hc : color));
+            }
+            wrap.appendChild(r);
+          }
+          bEl.appendChild(wrap);
+        }
+      }
+    }
+    if (button.is_button) {
+      bEl.addEventListener("mouseenter", () => {
+        bEl.querySelectorAll?.("img").forEach((im) => (im.dataset.hovering = "1"));
+        hoverSetters.forEach((f) => f(true));
+      });
+      bEl.addEventListener("mouseleave", () => {
+        bEl.querySelectorAll?.("img").forEach((im) => (im.dataset.hovering = "0"));
+        hoverSetters.forEach((f) => f(false));
+      });
+      bEl.addEventListener("click", (e) => ctx.onButtonClick?.(button, e));
+    }
+    if (button.title) {
+      bEl.addEventListener("mouseenter", (e) => ctx.onTooltip?.(button.title, e, true));
+      bEl.addEventListener("mouseleave", (e) => ctx.onTooltip?.(button.title, e, false));
+    }
+    row.appendChild(bEl);
+  }
+  return row;
+}
+
+/**
+ * Incremental line renderer (M10: `tickMs` is NOT part of `lastCtxKey`, preventing full DOM rebuilds).
+ */
+export function createLineRenderer(container, baseCtx) {
+  let cache = new WeakMap();
+  let lastCtxKey = "";
+  return {
+    render(lines, ctxPatch = {}) {
+      const ctx = { ...baseCtx, ...ctxPatch };
+      const key = [ctx.assetBaseUrl, ctx.assetVersion, ctx.lineHeight, ctx.focusColor].join("|");
+      if (key !== lastCtxKey) {
+        cache = new WeakMap();
+        lastCtxKey = key;
+        container.replaceChildren();
+      }
+      const wanted = lines.map((l) => {
+        let el = cache.get(l);
+        if (!el) {
+          el = buildLineElement(l, ctx);
+          cache.set(l, el);
+        }
+        return el;
+      });
+      const kids = container.children;
+      let i = 0;
+      while (i < kids.length && i < wanted.length && kids[i] === wanted[i]) i++;
+      while (container.children.length > i) container.removeChild(container.lastChild);
+      for (let j = i; j < wanted.length; j++) container.appendChild(wanted[j]);
+      return wanted.length;
+    },
+    updateTicks(ctxPatch = {}) {
+      const ctx = { ...baseCtx, ...ctxPatch };
+      for (const img of container.querySelectorAll?.("img[data-sprite]") ?? []) {
+        const name = img.dataset.hovering === "1" && img.dataset.hoverSprite && img.dataset.hoverMissing !== "1"
+          ? img.dataset.hoverSprite
+          : img.dataset.sprite;
+        img.src = spriteAssetUrl(ctx.assetBaseUrl, name, ctx.tickMs, ctx.assetVersion);
+      }
+    },
+  };
+}
+
+/** Render CBG layers into two containers (background/foreground), choosing hover image from `cbgHit`. */
+export function renderCbg(doc, bgEl, fgEl, cbg, ctx) {
+  const { background, foreground } = splitCbgLayers(cbg);
+  const fill = (el, layers) => {
+    el.replaceChildren();
+    for (const layer of layers) {
+      const urls = cbgLayerUrls(layer, ctx.assetBaseUrl, ctx.tickMs, ctx.assetVersion);
+      if (!urls.normal) continue;
+      const g = cbgLayerGeometry(layer, ctx.clientHeight);
+      const hovered = layer.is_button && ctx.cbgHit != null && ctx.cbgHit >= 0 && layer.button_value === ctx.cbgHit && urls.hover;
+      const img = doc.createElement("img");
+      img.className = "cbg-layer";
+      img.draggable = false;
+      img.src = hovered ? urls.hover : urls.normal;
+      if (hovered && urls.hover) {
+        img.addEventListener("error", () => { img.src = urls.normal; }, { once: true });
+      }
+      img.style.left = `${g.left}px`;
+      img.style.bottom = `${g.bottom}px`;
+      if (g.width) img.style.width = `${g.width}px`;
+      if (g.height) img.style.height = `${g.height}px`;
+      el.appendChild(img);
+    }
+  };
+  fill(bgEl, background);
+  fill(fgEl, foreground);
+}

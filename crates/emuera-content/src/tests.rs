@@ -231,3 +231,20 @@ fn scaled_alpha_draw_avoids_transparent_dark_fringes() {
         assert_eq!(px & 0x00ff_ffff, 0x00ff_ffff, "dark fringe at x={x}: {px:#010x}");
     }
 }
+
+#[test]
+fn render_graphics_png_encodes_only_created_slots() {
+    let mut store = ContentStore::default();
+    assert!(store.render_graphics_png(7).is_none());
+    let graphics = store.graphics_mut(7);
+    graphics.g_create(2, 1).unwrap();
+    graphics.g_clear(0xff123456);
+    let png = store.render_graphics_png(7).unwrap();
+    let bitmap = image::load_from_memory_with_format(&png, ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(bitmap.dimensions(), (2, 1));
+    assert_eq!(bitmap.get_pixel(1, 0).0, [0x12, 0x34, 0x56, 0xff]);
+    store.graphics_mut(7).g_dispose();
+    assert!(store.render_graphics_png(7).is_none());
+}

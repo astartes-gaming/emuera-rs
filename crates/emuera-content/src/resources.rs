@@ -228,14 +228,20 @@ pub struct ContentStore {
     sprites: HashMap<String, Sprite>,
     graphics: HashMap<i32, GraphicsImage>,
     graphics_epoch: u64,
+    asset_revision: u64,
 }
 
 impl ContentStore {
+    pub fn asset_revision(&self) -> u64 {
+        self.asset_revision
+    }
+
     pub fn graphics(&self, id: i32) -> Option<&GraphicsImage> {
         self.graphics.get(&id)
     }
 
     pub fn graphics_mut(&mut self, id: i32) -> &mut GraphicsImage {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         self.graphics.entry(id).or_insert_with(|| GraphicsImage::with_epoch(id, self.graphics_epoch))
     }
 
@@ -244,15 +250,21 @@ impl ContentStore {
     }
 
     pub fn sprite_mut(&mut self, name: &str) -> Option<&mut Sprite> {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         self.sprites.get_mut(&name.to_uppercase())
     }
 
     pub fn insert_sprite(&mut self, name: &str, sprite: Sprite) {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         self.sprites.insert(name.to_uppercase(), sprite);
     }
 
     pub fn sprite_dispose(&mut self, name: &str) -> bool {
-        self.sprites.remove(&name.to_uppercase()).is_some()
+        let removed = self.sprites.remove(&name.to_uppercase()).is_some();
+        if removed {
+            self.asset_revision = self.asset_revision.wrapping_add(1);
+        }
+        removed
     }
 
     /// Intentional parity improvement over C# `Creator.Method.cs:3283` (whose missing parens
@@ -283,6 +295,7 @@ impl ContentStore {
     }
 
     pub fn draw_graphics(&mut self, dest_id: i32, src_id: i32, dest: Rect, src: Rect, cm: Option<&ColorMatrix>) {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         if dest_id == src_id {
             if let Some(image) = self.graphics.get_mut(&dest_id) {
                 image.g_draw_self(dest, src, cm);
@@ -293,6 +306,7 @@ impl ContentStore {
     }
 
     pub fn draw_graphics_with_mask(&mut self, dest_id: i32, src_id: i32, mask_id: i32, x: i32, y: i32) {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         // Removing the target gives independent access to the other inputs.
         let Some(mut target) = self.graphics.remove(&dest_id) else { return };
         let original = (dest_id == src_id || dest_id == mask_id).then(|| target.canvas.clone());
@@ -306,6 +320,7 @@ impl ContentStore {
     }
 
     pub fn draw_sprite(&mut self, dest_id: i32, name: &str, dest: Rect, cm: Option<&ColorMatrix>, now_ms: u64) {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         let Some(sprite) = self.sprite(name) else { return };
         let Some((bitmap, dest, source)) = sprite.draw_plan(self, dest, now_ms) else { return };
         let bitmap = bitmap.clone();
@@ -333,6 +348,7 @@ impl ContentStore {
         png(&target.canvas)
     }
 
+    /// Encodes the current bitmap of a created graphics slot.
     pub fn render_graphics_png(&self, id: i32) -> Option<Vec<u8>> {
         png(self.graphics(id)?.bitmap()?)
     }
@@ -344,6 +360,7 @@ impl ContentStore {
     }
 
     pub fn unload_graphic_list(&mut self) {
+        self.asset_revision = self.asset_revision.wrapping_add(1);
         self.graphics_epoch = self.graphics.values().map(|image| image.epoch)
             .fold(self.graphics_epoch, u64::max) + 1;
         self.graphics.clear();

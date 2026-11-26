@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Emuera</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body data-wait="none">
+  <nav id="menubar" class="menubar" role="menubar">
+    <div class="menu">
+      <button type="button" class="menu-title">ファイル</button>
+      <div class="menu-list">
+        <button type="button" data-action="open">ゲームを開く</button>
+        <button type="button" data-action="title">タイトルへ戻る</button>
+        <button type="button" data-action="reload">ERB再読込</button>
+        <button type="button" data-action="reboot">再起動</button>
+        <hr>
+        <button type="button" data-action="savelog">ログ保存</button>
+        <button type="button" data-action="cliplog">ログをクリップボードにコピー</button>
+      </div>
+    </div>
+    <div class="menu">
+      <button type="button" class="menu-title">設定</button>
+      <div class="menu-list">
+        <button type="button" data-action="config">コンフィグ</button>
+        <button type="button" data-action="macro">キーボードマクロ</button>
+        <hr>
+        <div id="macro-group-menu" class="submenu"></div>
+      </div>
+    </div>
+    <div id="menu-debug" class="menu hidden">
+      <button type="button" class="menu-title">デバッグ</button>
+      <div class="menu-list">
+        <button type="button" data-action="debug">デバッグウィンドウ</button>
+      </div>
+    </div>
+  </nav>
+
+  <main id="viewport" class="viewport">
+    <div id="cbg-bg" class="cbg cbg-bg" aria-hidden="true"></div>
+    <div id="console-viewport" class="console-viewport" tabindex="-1">
+      <div id="lines" class="lines"></div>
+    </div>
+    <div id="cbg-fg" class="cbg cbg-fg" aria-hidden="true"></div>
+
+    <section id="empty-state" class="empty-state">
+      <h1>Emuera</h1>
+      <p id="empty-msg">ゲームフォルダを開いてください。</p>
+      <button type="button" id="open-btn" class="primary">ゲームフォルダを開く</button>
+      <div class="manual">
+        <input type="text" id="path-input" placeholder="ゲームフォルダのパスを直接入力" autocomplete="off" spellcheck="false">
+        <button type="button" id="load-btn">読み込む</button>
+      </div>
+    </section>
+    <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+  </main>
+
+  <footer class="inputbar">
+    <input type="text" id="input" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="">
+    <span id="countdown" class="countdown hidden"></span>
+    <span id="status" class="status"></span>
+  </footer>
+
+  <script type="module" src="app.mjs"></script>
+</body>
+</html>

@@ -8,6 +8,7 @@ members = [
     "crates/emuera-runtime",
     "crates/emuera-cli",
     "crates/emuera-console",
+    "apps/tauri/src-tauri",
 ]
 
 [workspace.package]

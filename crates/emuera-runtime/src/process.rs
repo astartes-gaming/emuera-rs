@@ -4486,6 +4486,124 @@ mod phase7_tests {
     }
 
     #[test]
+    fn debug_commands_preserve_suspended_execution_and_route_output() {
+        let mut game = game();
+        let id = LabelId(0);
+        let mut label = FunctionLabel::new(
+            id, "TEST".into(), "TEST".into(), String::new(),
+            ScriptPosition::new("test.erb", 1), 0, false, false,
+        );
+        label.lines.push(emuera_script::LogicalLine {
+            position: ScriptPosition::new("test.erb", 2),
+            kind: LineKind::Instruction(Box::new(InstructionNode::new(FunctionCode::WAIT, ""))),
+        });
+        label.private_vars.insert("WATCH_VALUE".into(), UserDefinedVarDef {
+            name: "WATCH_VALUE".into(),
+            is_str: false,
+            is_savedata: false,
+            is_global: false,
+            is_const: false,
+            is_ref: false,
+            chara_data: false,
+            scope: UserDefScope::PrivateDynamic,
+            lengths: vec![1],
+            default_int: vec![17],
+            default_str: Vec::new(),
+        });
+        let mut frame = CallFrame::new_call("TEST", id, "TEST", None);
+        reset_frame_for_label(&mut frame, &label);
+        game.program.labels.push(label);
+        let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+        assert!(process.debug_trace_text().contains("ファイル名:なし"));
+        process.state.push_frame(frame);
+        process.state.set_current_line(Some(LineId { label: id, index: 0 }));
+        process.pending = Some(InputRequest::new(12, InputType::EnterKey));
+        let state = process.state.clone();
+        let pending = process.pending.clone();
+
+        assert_eq!(process.run_debug_command("RESULT = 12", false).unwrap(), None);
+        assert_eq!(process.eval_debug_expr("RESULT + 3").unwrap(), "15");
+        assert_eq!(process.eval_debug_expr("WATCH_VALUE + 1").unwrap(), "18");
+        assert_eq!(process.run_debug_command("RESULT + 3", true).unwrap(), Some("15".into()));
+        assert_eq!(process.run_debug_command(r#""文字列""#, false).unwrap(), Some("文字列".into()));
+        process.run_debug_command("DEBUGPRINT tail", true).unwrap();
+        assert_eq!(process.console.debug_console_log(), "15\ntail");
+        assert_eq!(process.console.plain_log_text(), "RESULT = 12\n文字列");
+
+        for command in ["RETURN 0", "WAIT", "PRINTW x", "PUTFORM x", "UPCHECK", "CUPCHECK", "SAVEDATA", "PRINTVL 1 / 0"] {
+            assert!(process.run_debug_command(command, true).is_err(), "{command}");
+        }
+        assert_eq!(process.state, state);
+        assert_eq!(process.pending, pending);
+        assert_eq!(process.debug_trace_text(), "*実行中の行\nファイル名:test.erb\n行番号:2 関数名:TEST\n\n*スタックトレース\nCALL :@TEST:test.erb:1行目\n");
+    }
+
+    #[test]
+    fn live_config_preserves_locked_fields_and_configures_console() {
+        let mut game = game();
+        game.config.window_x = 811;
+        game.config.fixed_items.insert(emuera_core::ConfigCode::WindowX);
+        let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+        let new_config = Config { window_x: 901, window_y: 701, ..Config::default() };
+        process.apply_config_live(new_config);
+        assert_eq!(process.game.config.window_x, 811);
+        assert_eq!(process.game.config.window_y, 701);
+        assert!(process.game.config.fixed_items.contains(&emuera_core::ConfigCode::WindowX));
+    }
+
+    #[test]
+    fn host_console_queries_report_position_focus_and_key_edges() {
+        let mut console = HeadlessConsole::new();
+        let host: &mut dyn RuntimeConsole = &mut console;
+        let config = Config::default();
+        assert_eq!(host.as_query_mut().client_width(&config), i64::from(config.window_x));
+        host.set_mouse_pos(34, -25);
+        host.set_client_size(640, 0);
+        host.set_messkip(true);
+        host.set_key_state(65, true);
+        assert_eq!(host.as_query_mut().get_key(65), 0);
+        assert_eq!(host.as_query_mut().get_key_triggered(65), 0);
+        host.set_active(true);
+        let query = host.as_query_mut();
+        assert!(query.is_active() && query.messkip());
+        assert_eq!((query.mouse_x(), query.mouse_y()), (34, -25));
+        assert_eq!((query.client_width(&config), query.client_height(&config)), (640, 0));
+        assert_eq!(query.get_key_triggered(65), 1);
+        assert_eq!(query.get_key_triggered(65), 0);
+        assert_eq!(query.get_key(65), 1);
+        host.set_key_state(65, true);
+        assert_eq!(host.as_query_mut().get_key_triggered(65), 0);
+        host.set_key_state(65, false);
+        assert_eq!(host.as_query_mut().get_key(65), 0);
+        host.set_key_state(65, true);
+        assert_eq!(host.as_query_mut().get_key(65), 1);
+        assert_eq!(host.as_query_mut().get_key_triggered(65), 0);
+        host.set_key_state(65, false);
+        host.set_key_state(65, true);
+        assert_eq!(host.as_query_mut().get_key_triggered(65), 1);
+        for invalid in [-1, 256, i64::MAX] {
+            assert_eq!(host.as_query_mut().get_key(invalid), 0);
+            assert_eq!(host.as_query_mut().get_key_triggered(invalid), 0);
+        }
+    }
+
+    #[test]
+    fn script_methods_read_host_state() {
+        let mut process = Process::new(game(), Box::new(HeadlessConsole::new()));
+        process.console.set_mouse_pos(31, -17);
+        process.console.set_key_state(65, true);
+        assert_eq!(eval(&mut process, "GETKEY(65)").unwrap(), 0);
+        assert_eq!(eval(&mut process, "ISACTIVE()").unwrap(), 0);
+        process.console.set_active(true);
+        assert_eq!(eval(&mut process, "GETKEYTRIGGERED(65)").unwrap(), 1);
+        assert_eq!(eval(&mut process, "GETKEYTRIGGERED(65)").unwrap(), 0);
+        assert_eq!(eval(&mut process, "GETKEY(65)").unwrap(), 1);
+        assert_eq!(eval(&mut process, "MOUSEX()").unwrap(), 31);
+        assert_eq!(eval(&mut process, "MOUSEY()").unwrap(), -17);
+        assert_eq!(eval(&mut process, "ISACTIVE()").unwrap(), 1);
+    }
+
+    #[test]
     fn winapi_blocks_graphics_and_allows_sprite_queries_and_cbg_clear() {
         let mut game = game();
         game.config.text_drawing_mode = emuera_core::TextDrawingMode::WinApi;

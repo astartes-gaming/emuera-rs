@@ -203,6 +203,16 @@ impl SpriteLookup for FnSpriteLookup<'_> {
 
 /// Output sink used by the process.
 pub trait RuntimeConsole: ConsoleQuery {
+    fn display_lines(&self) -> &[DisplayLine] { &[] }
+    fn take_frontend_events(&mut self) -> Vec<FrontendEvent> { Vec::new() }
+    fn debug_console_log(&self) -> String { String::new() }
+    fn plain_log_text(&self) -> String { String::new() }
+    fn set_mouse_pos(&mut self, _x: i32, _y: i32) {}
+    fn set_client_size(&mut self, _width: i32, _height: i32) {}
+    fn set_active(&mut self, _active: bool) {}
+    fn set_messkip(&mut self, _skip: bool) {}
+    fn set_key_state(&mut self, _vk: i32, _down: bool) {}
+
     fn as_query_mut(&mut self) -> &mut dyn ConsoleQuery;
     fn print(&mut self, text: &str);
     fn print_plain(&mut self, text: &str);
@@ -266,6 +276,14 @@ pub trait RuntimeConsole: ConsoleQuery {
 #[derive(Debug, Clone)]
 pub struct HeadlessConsole {
     inner: VirtualConsole,
+    mouse_pos: (i32, i32),
+    client_size: Option<(i32, i32)>,
+    active: bool,
+    messkip: bool,
+    keys_down: [bool; 256],
+    key_toggle_bit: [u8; 256],
+    key_seen_toggle: [std::cell::Cell<u8>; 256],
+    debug_log: String,
     /// Completed lines.
     pub lines: Vec<String>,
     /// Line currently being built.
@@ -298,6 +316,14 @@ impl Default for HeadlessConsole {
         let tooltip = *inner.tooltip();
         Self {
             inner,
+            mouse_pos: (0, 0),
+            client_size: None,
+            active: false,
+            messkip: false,
+            keys_down: [false; 256],
+            key_toggle_bit: [0; 256],
+            key_seen_toggle: [const { std::cell::Cell::new(0) }; 256],
+            debug_log: String::new(),
             lines: Vec::new(),
             current_line: String::new(),
             events: Vec::new(),
@@ -487,7 +513,9 @@ impl HeadlessConsole {
     }
 
     fn sync_frontend_events(&mut self) {
-        self.frontend_events.extend(self.inner.take_frontend_events());
+        let events = self.inner.take_frontend_events();
+        update_debug_log(&mut self.debug_log, &events);
+        self.frontend_events.extend(events);
     }
 
     pub fn reset(&mut self) {
@@ -495,6 +523,7 @@ impl HeadlessConsole {
         self.inner.take_all_text();
         self.inner.debug_clear();
         self.inner.take_frontend_events();
+        self.debug_log.clear();
         self.last_line_is_temporary = false;
         self.lines.clear();
         self.current_line.clear();
@@ -505,14 +534,65 @@ impl HeadlessConsole {
     }
 }
 
+const MAX_DEBUG_LOG_BYTES: usize = 256 * 1024;
+
+fn update_debug_log(log: &mut String, events: &[FrontendEvent]) {
+    for event in events {
+        match event {
+            FrontendEvent::DebugPrint(text) => log.push_str(text),
+            FrontendEvent::DebugClear => log.clear(),
+            _ => {}
+        }
+    }
+    if log.len() > MAX_DEBUG_LOG_BYTES {
+        let mut cut = log.len() - MAX_DEBUG_LOG_BYTES;
+        while !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        log.drain(..cut);
+    }
+}
+
 fn rgb(color: i64) -> RgbColor {
     RgbColor::new((color >> 16) as u8, (color >> 8) as u8, color as u8)
 }
 
+impl HeadlessConsole {
+    fn poll_key(&self, vk: i64) -> Option<(bool, u8, u8)> {
+        if !self.active || !(0..=255).contains(&vk) {
+            return None;
+        }
+        let vk = vk as usize;
+        // C# Creator.Method.cs:4064-4069: both GETKEY and GETKEYTRIGGERED update shared keytoggle.
+        let next = (self.key_toggle_bit[vk] & 1) + 1;
+        let prev = self.key_seen_toggle[vk].replace(next);
+        Some((self.keys_down[vk], prev, next))
+    }
+}
+
 impl ConsoleQuery for HeadlessConsole {
     fn set_anime_timer(&mut self, ms: i32) { self.emit_set_anime_timer(ms); }
-    fn get_key(&self, _vk: i64) -> i64 { 0 }
-    fn get_key_triggered(&self, _vk: i64) -> i64 { 0 }
+    fn get_key(&self, vk: i64) -> i64 {
+        self.poll_key(vk).map_or(0, |(down, _, _)| i64::from(down))
+    }
+
+    fn get_key_triggered(&self, vk: i64) -> i64 {
+        self.poll_key(vk)
+            .map_or(0, |(down, prev, next)| i64::from(down && prev != next))
+    }
+
+    fn mouse_x(&self) -> i64 { i64::from(self.mouse_pos.0) }
+    fn mouse_y(&self) -> i64 { i64::from(self.mouse_pos.1) }
+    fn client_width(&self, config: &Config) -> i64 {
+        i64::from(self.client_size.map_or(config.window_x, |(width, _)| width))
+    }
+
+    fn client_height(&self, config: &Config) -> i64 {
+        i64::from(self.client_size.map_or(config.window_y, |(_, height)| height))
+    }
+
+    fn is_active(&self) -> bool { self.active }
+    fn messkip(&self) -> bool { self.messkip }
 
     fn line_count(&self) -> i64 {
         self.inner.logical_line_count() as i64
@@ -829,6 +909,40 @@ impl ConsoleQuery for HeadlessConsole {
 }
 
 impl RuntimeConsole for HeadlessConsole {
+    fn display_lines(&self) -> &[DisplayLine] {
+        HeadlessConsole::display_lines(self)
+    }
+
+    fn take_frontend_events(&mut self) -> Vec<FrontendEvent> {
+        HeadlessConsole::take_frontend_events(self)
+    }
+
+    fn debug_console_log(&self) -> String {
+        let mut log = self.debug_log.clone();
+        update_debug_log(&mut log, self.inner.frontend_events());
+        log
+    }
+
+    fn plain_log_text(&self) -> String {
+        self.inner.plain_lines().join("\n")
+    }
+
+    fn set_mouse_pos(&mut self, x: i32, y: i32) { self.mouse_pos = (x, y); }
+    fn set_client_size(&mut self, width: i32, height: i32) {
+        self.client_size = Some((width, height));
+    }
+    fn set_active(&mut self, active: bool) { self.active = active; }
+    fn set_messkip(&mut self, skip: bool) { self.messkip = skip; }
+    fn set_key_state(&mut self, vk: i32, down: bool) {
+        if (0..=255).contains(&vk) {
+            let vk = vk as usize;
+            if down && !self.keys_down[vk] {
+                self.key_toggle_bit[vk] ^= 1;
+            }
+            self.keys_down[vk] = down;
+        }
+    }
+
     fn as_query_mut(&mut self) -> &mut dyn ConsoleQuery {
         self
     }

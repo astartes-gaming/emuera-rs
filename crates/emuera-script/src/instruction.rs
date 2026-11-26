@@ -405,6 +405,26 @@ impl FunctionCode {
         self.flags().contains(InstructionFlags::FLOW_CONTROL)
     }
 
+    pub fn is_wait_input(self) -> bool {
+        matches!(
+            self,
+            Self::WAIT
+                | Self::INPUT
+                | Self::INPUTS
+                | Self::TINPUT
+                | Self::TINPUTS
+                | Self::TONEINPUT
+                | Self::TONEINPUTS
+                | Self::TWAIT
+                | Self::WAITANYKEY
+                | Self::FORCEWAIT
+                | Self::ONEINPUT
+                | Self::ONEINPUTS
+                | Self::AWAIT
+                | Self::INPUTMOUSEKEY
+        )
+    }
+
     pub fn is_partial(self) -> bool {
         self.flags().contains(InstructionFlags::PARTIAL)
     }

@@ -6,6 +6,7 @@
 
 pub mod chara_ops;
 pub mod console;
+mod debug_cmd;
 pub mod exec_ops;
 pub mod process;
 pub mod save_load;

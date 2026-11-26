@@ -2,6 +2,7 @@ pub mod color;
 pub mod config;
 pub mod encoding;
 pub mod error;
+pub mod key_macro;
 pub mod lang;
 pub mod lexer;
 pub mod rename;
@@ -10,11 +11,12 @@ pub mod stream;
 
 pub use color::lookup_named_color;
 pub use config::{
-    Config, DebugConfig, DisplayWarningFlag, ErbConfigValue, ReduceArgumentOnLoadFlag,
+    Config, ConfigCode, DebugConfig, DisplayWarningFlag, ErbConfigValue, ReduceArgumentOnLoadFlag,
     ReplaceConfig, RgbColor, TextDrawingMode, TextEditorType, UseLanguage,
 };
 pub use encoding::{decode_era_bytes, encode_era_str, read_era_file};
 pub use error::{DiagnosticSink, EmueraError, ScriptPosition, Warning, WarningLevel};
+pub use key_macro::KeyMacroStore;
 pub use lang::{
     char_byte_len_lang, strlen_lang, substring_lang, to_full_width, to_half_width,
     utf_index_from_lang,

@@ -1,0 +1,698 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  createConsoleState, applyFrontendEvents, spriteAssetUrl, graphicsAssetUrl, cbgLayerGeometry,
+  cbgLayerUrls, splitCbgLayers, cbgButtonTooltip, imagePartGeometry, shapePartGeometry, extractPlainLog, fontStyleCss,
+  stateFromSnapshot, buttonInputText, rgbCss,
+} from "./renderer.mjs";
+import {
+  resolveMacroKey, InputHistory, createMacroController, emptyMacroData, MAX_GROUP, MAX_FKEY,
+} from "./macros.mjs";
+import {
+  CONFIG_FIELDS, CONFIG_TABS, createConfigModel, createDebugModel, createClipboardModel, coerceFieldValue,
+  colorToHex, hexToColor,
+} from "./dialogs.mjs";
+import {
+  createSessionController, detectInvoke, PRIMITIVE_KIND_MOUSE, PRIMITIVE_KIND_WHEEL, PRIMITIVE_KIND_KEY,
+  MOUSE_BUTTON_MASK, keyModifiersMask,
+} from "./app.mjs";
+
+// ------------------------------------------------------------------ helpers
+
+const C = (r, g, b) => ({ r, g, b });
+const textPart = (text, extra = {}) => ({
+  Text: { text, style: { color: C(192, 192, 192), button_color: C(255, 255, 0), color_changed: false, font_style: 0, font_name: "" },
+    color_changed: false, point_x: 0, width: 0, x_subpixel: 0, error: null, ...extra },
+});
+const btn = (parts, extra = {}) => ({ parts, is_button: false, is_integer: false, input_int: 0, input_str: "", point_x: 0,
+  point_x_locked: false, relative_point_x: 0, width: 0, x_subpixel: 0, generation: 0, title: null, err_pos: null, ...extra });
+const line = (text, extra = {}) => ({ line_no: 0, is_logical_line: true, is_temporary: false, align: "Left", aligned: false,
+  buttons: [btn([textPart(text)])], ...extra });
+const plain = (st) => extractPlainLog(st.lines);
+
+function fakeTimers() {
+  let now = 0, seq = 1;
+  const q = new Map();
+  return {
+    setTimeout(fn, ms) { const id = seq++; q.set(id, { at: now + ms, fn, every: null }); return id; },
+    clearTimeout(id) { q.delete(id); },
+    setInterval(fn, ms) { const id = seq++; q.set(id, { at: now + ms, fn, every: ms }); return id; },
+    clearInterval(id) { q.delete(id); },
+    now: () => now,
+    pending: () => q.size,
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        let best = null;
+        for (const [id, t] of q) if (t.at <= end && (!best || t.at < best[1].at)) best = [id, t];
+        if (!best) break;
+        const [id, t] = best;
+        now = Math.max(now, t.at);
+        if (t.every) t.at += t.every; else q.delete(id);
+        t.fn();
+        await flush();
+      }
+      now = end;
+    },
+  };
+}
+const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+
+function batch(over = {}) {
+  return { events: [], pending_input: null, await_ms: null, step_limit_reached: false, quit: false, rejected: false,
+    error: null, asset_version: 0, anime_timer_ms: null, ...over };
+}
+const req = (over = {}) => ({ id: 1, input_type: "IntValue", need_value: true, one_input: false, stop_messkip: false,
+  timelimit: -1, display_time: false, has_def_value: false, def_int_value: 0, def_str_value: "", time_up_mes: "", ...over });
+function snapshot(over = {}) {
+  return { loaded: true, game_dir: "g", save_dir: "s", debug_mode: false, title: "t", bg_color: C(0, 0, 0), fore_color: C(192, 192, 192),
+    focus_color: C(255, 255, 0), font_name: "MS Gothic", font_size: 18, line_height: 19, window_x: 760, window_y: 480,
+    use_mouse: true, use_menu: true, use_key_macro: true, use_debug_command: false, allow_long_input_by_mouse: false,
+    scroll_height: 1, max_log: 5000, tooltip: null, lines: [], cbg: { layers: [], has_button_map: false }, anime_timer_ms: 0,
+    asset_version: 3, asset_base_url: "http://emuera.localhost", pending_input: null, running: false, quit: false, error: null,
+    warnings: [], ...over };
+}
+function mockInvoke(handlers = {}) {
+  const calls = [];
+  const fn = async (cmd, args) => {
+    calls.push({ cmd, args });
+    const h = handlers[cmd];
+    if (h === undefined) throw new Error(`unmocked ${cmd}`);
+    return typeof h === "function" ? h(args, calls) : h;
+  };
+  fn.calls = calls;
+  fn.of = (cmd) => calls.filter((c) => c.cmd === cmd).map((c) => c.args);
+  return fn;
+}
+function makeController(handlers, snap = snapshot()) {
+  const timers = fakeTimers();
+  const invoke = mockInvoke({ get_session_state: snap, ...handlers });
+  const ctrl = createSessionController({ invoke, timers });
+  return { ctrl, invoke, timers };
+}
+
+// ------------------------------------------------------------------ renderer: events
+
+test("applyFrontendEvents: PrintLines / SetTitle / SetBgColor / SetTooltipStyle / SetAnimeTimer / UpdateCbg", () => {
+  const s0 = createConsoleState();
+  const tip = { fore_color: C(1, 2, 3), back_color: C(4, 5, 6), delay_ms: 100, duration_ms: 900 };
+  const cbg = { layers: [{ zdepth: 1 }], has_button_map: true };
+  const s1 = applyFrontendEvents(s0, [
+    { PrintLines: [line("a"), line("b")] }, { SetTitle: "T" }, { SetBgColor: C(9, 9, 9) },
+    { SetTooltipStyle: tip }, { SetAnimeTimer: 40 }, { UpdateCbg: cbg }, { DebugPrint: "x" }, { DebugPrint: "y" },
+  ], 100);
+  assert.equal(plain(s1), "a\nb");
+  assert.equal(s1.title, "T");
+  assert.deepEqual(s1.bgColor, C(9, 9, 9));
+  assert.deepEqual(s1.tooltip, tip);
+  assert.equal(s1.animeTimerMs, 40);
+  assert.equal(s1.cbg, cbg);
+  assert.equal(s1.debugLog, "xy");
+  assert.equal(s0.lines.length, 0, "input state untouched");
+  const s2 = applyFrontendEvents(s1, ["DebugClear"], 100);
+  assert.equal(s2.debugLog, "");
+});
+
+test("applyFrontendEvents: ReuseLastLine replaces the last row (or appends when empty)", () => {
+  let s = applyFrontendEvents(createConsoleState(), [{ PrintLines: [line("a"), line("tmp", { is_temporary: true })] }], 10);
+  s = applyFrontendEvents(s, [{ ReuseLastLine: line("tmp2", { is_temporary: true }) }], 10);
+  assert.equal(plain(s), "a\ntmp2");
+  s = applyFrontendEvents(createConsoleState(), [{ ReuseLastLine: line("only") }], 10);
+  assert.equal(plain(s), "only");
+});
+
+test("applyFrontendEvents: ClearLines removes logical lines with wrapped continuations; ClearDisplay empties", () => {
+  const rows = [line("L1"), line("L2a"), line("L2b", { is_logical_line: false }), line("L3a"), line("L3b", { is_logical_line: false })];
+  let s = applyFrontendEvents(createConsoleState(), [{ PrintLines: rows }], 0);
+  assert.equal(plain(s), "L1\nL2aL2b\nL3aL3b");
+  s = applyFrontendEvents(s, [{ ClearLines: 1 }], 0);
+  assert.equal(plain(s), "L1\nL2aL2b");
+  s = applyFrontendEvents(s, [{ ClearLines: 5 }], 0);
+  assert.equal(s.lines.length, 0);
+  s = applyFrontendEvents(applyFrontendEvents(s, [{ PrintLines: rows }], 0), ["ClearDisplay"], 0);
+  assert.equal(s.lines.length, 0);
+});
+
+test("applyFrontendEvents: maxLog caps retained rows (keeps newest)", () => {
+  const rows = Array.from({ length: 10 }, (_, i) => line(`r${i}`));
+  const s = applyFrontendEvents(createConsoleState(), [{ PrintLines: rows }], 4);
+  assert.equal(s.lines.length, 4);
+  assert.equal(plain(s), "r6\nr7\nr8\nr9");
+  const s2 = applyFrontendEvents(s, [{ PrintLines: [line("r10")] }], 4);
+  assert.equal(plain(s2), "r7\nr8\nr9\nr10");
+});
+
+test("stateFromSnapshot / helpers", () => {
+  const st = stateFromSnapshot(snapshot({ lines: [line("x")], title: "Ti", anime_timer_ms: 30 }));
+  assert.equal(plain(st), "x");
+  assert.equal(st.title, "Ti");
+  assert.equal(st.animeTimerMs, 30);
+  assert.equal(rgbCss(C(1, 2, 3)), "rgb(1, 2, 3)");
+  assert.equal(buttonInputText({ is_integer: true, input_int: 42, input_str: "x" }), "42");
+  assert.equal(buttonInputText({ is_integer: false, input_int: 0, input_str: "abc" }), "abc");
+  assert.deepEqual(fontStyleCss(1 | 2 | 4 | 8), { "font-weight": "bold", "font-style": "italic", "text-decoration": "underline line-through" });
+});
+
+// ------------------------------------------------------------------ renderer: URLs & geometry
+
+test("asset URLs: sprite (Japanese name + tick) and graphics (CbgLayerKind serde schema)", () => {
+  const base = "http://emuera.localhost";
+  assert.equal(spriteAssetUrl(base, "立ち絵 A/1", 1234, 7),
+    `${base}/sprite/${encodeURIComponent("立ち絵 A/1")}?t=1234&v=7`);
+  assert.equal(spriteAssetUrl(base, "立ち絵", 0, 0), `${base}/sprite/%E7%AB%8B%E3%81%A1%E7%B5%B5?t=0&v=0`);
+  assert.equal(graphicsAssetUrl("emuera://localhost", 12, 5), "emuera://localhost/graphics/12?v=5");
+  // Real Rust serde output from CbgLayerKind
+  assert.deepEqual(cbgLayerUrls({ kind: { Sprite: { name: "ス", button_name: null } } }, base, 5, 1),
+    { normal: `${base}/sprite/${encodeURIComponent("ス")}?t=5&v=1`, hover: null });
+  assert.equal(cbgLayerUrls({ kind: { Graphics: { id: 3 } } }, base, 5, 1).normal, `${base}/graphics/3?v=1`);
+  const b = cbgLayerUrls({ kind: { Sprite: { name: "n", button_name: "h" } } }, base, 9, 2);
+  assert.equal(b.normal, `${base}/sprite/n?t=9&v=2`);
+  assert.equal(b.hover, `${base}/sprite/h?t=9&v=2`);
+  const cbg = { layers: [{ is_button: true, button_value: 7, tooltip: "ヘルプ" }] };
+  assert.equal(cbgButtonTooltip(cbg, 7), "ヘルプ");
+  assert.equal(cbgButtonTooltip(cbg, 8), null);
+  assert.equal(cbgButtonTooltip(cbg, 0), null);
+});
+
+test("CBG geometry: bottom-left anchored with dest_base_pos and clientHeight", () => {
+  const layer = { x: 10, y: 4, dest_base_pos: [5, -2], width: 100, height: 60, zdepth: 3 };
+  const g = cbgLayerGeometry(layer, 480);
+  assert.equal(g.left, 15);                 // x + dx
+  assert.equal(g.top, 480 - 60 + 4 + -2);   // clientHeight - h + y + dy
+  assert.equal(g.bottom, -(4 - 2));
+  assert.equal(cbgLayerGeometry({ x: 0, y: 0, dest_base_pos: [0, 0], width: 2, height: 1 }, 100).top, 99);
+  const { background, foreground } = splitCbgLayers({ layers: [{ zdepth: 1 }, { zdepth: -1 }, { zdepth: 5 }] });
+  assert.deepEqual(background.map((l) => l.zdepth), [5, 1]);
+  assert.deepEqual(foreground.map((l) => l.zdepth), [-1]);
+});
+
+test("ImagePart negative dest_w/dest_h become scaleX/scaleY(-1); ShapePart geometry", () => {
+  // positive
+  assert.deepEqual(imagePartGeometry({ dest_x: 0, dest_y: 3, dest_w: 18, dest_h: 18 }),
+    { left: 0, top: 3, width: 18, height: 18, transform: "", flipX: false, flipY: false });
+  // negative width: parts.rs sets dest_x = |w|
+  const gx = imagePartGeometry({ dest_x: 27, dest_y: 0, dest_w: -27, dest_h: 18 });
+  assert.equal(gx.left, 0); assert.equal(gx.width, 27); assert.equal(gx.transform, "scale(-1, 1)"); assert.ok(gx.flipX);
+  // negative height: dest_y = top + |h|
+  const gy = imagePartGeometry({ dest_x: 0, dest_y: 18, dest_w: 18, dest_h: -18 });
+  assert.equal(gy.top, 0); assert.equal(gy.height, 18); assert.equal(gy.transform, "scale(1, -1)");
+  const gb = imagePartGeometry({ dest_x: 10, dest_y: 10, dest_w: -10, dest_h: -10 });
+  assert.equal(gb.transform, "scale(-1, -1)");
+  assert.deepEqual(shapePartGeometry({ kind: "Space", width: 40 }, 19), { kind: "Space", width: 40, height: 19 });
+  assert.deepEqual(shapePartGeometry({ kind: "Rect", width: 50, rect_x: 1, rect_y: 2, rect_w: 30, rect_h: 8 }, 19).rect, { x: 1, y: 2, w: 30, h: 8 });
+  assert.equal(shapePartGeometry({ kind: "Error", width: 5, alt_text: "<shape>" }, 19).alt, "<shape>");
+});
+
+test("extractPlainLog: missing image shows alt text, shape error alt text, wrapped rows joined", () => {
+  const l = line("", { buttons: [btn([
+    textPart("A"),
+    { Image: { missing: true, alt_text: "<img src='x'>" } },
+    { Image: { missing: false, alt_text: "ok" } },
+    { Shape: { kind: "Rect", alt_text: "r" } },
+    { Shape: { kind: "Error", alt_text: "<bad>" } },
+  ])] });
+  assert.equal(extractPlainLog([l, line("tail", { is_logical_line: false }), line("next")]), "A<img src='x'><bad>tail\nnext");
+});
+
+// ------------------------------------------------------------------ macros
+
+const key = (code, extra = {}) => ({ code, key: code, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...extra });
+const macroCtx = (extra = {}) => ({ waitingPrimitive: false, useKeyMacro: true, inputText: "hello", selectionEmpty: true,
+  activeGroup: 2, macros: Array.from({ length: 10 }, (_, g) => Array.from({ length: 12 }, (_, f) => `g${g}f${f}`)), ...extra });
+
+test("macros: F1..F12 fill input from active group", () => {
+  for (let f = 1; f <= 12; f++) {
+    assert.deepEqual(resolveMacroKey(key(`F${f}`), macroCtx()), { type: "fill", text: `g2f${f - 1}` });
+  }
+  assert.equal(MAX_GROUP, 10); assert.equal(MAX_FKEY, 12);
+  assert.equal(resolveMacroKey(key("F13"), macroCtx()), null);
+});
+
+test("macros: Shift+F1..F12 save current input; empty input is a no-op; disabled when use_key_macro=false", () => {
+  for (let f = 1; f <= 12; f++) {
+    assert.deepEqual(resolveMacroKey(key(`F${f}`, { shiftKey: true }), macroCtx()), { type: "save", fkey: f - 1, text: "hello" });
+  }
+  assert.deepEqual(resolveMacroKey(key("F1", { shiftKey: true }), macroCtx({ inputText: "" })), { type: "noop" });
+  assert.equal(resolveMacroKey(key("F1"), macroCtx({ useKeyMacro: false })), null);
+});
+
+test("macros: Ctrl+0..9 and Numpad0..9 switch group", () => {
+  for (let g = 0; g <= 9; g++) {
+    assert.deepEqual(resolveMacroKey(key(`Digit${g}`, { ctrlKey: true }), macroCtx()), { type: "group", group: g });
+    assert.deepEqual(resolveMacroKey(key(`Numpad${g}`, { ctrlKey: true }), macroCtx()), { type: "group", group: g });
+  }
+  assert.equal(resolveMacroKey(key("Digit1"), macroCtx()), null, "no ctrl → no switch");
+});
+
+test("macros: Ctrl+B minimize, Ctrl+C / Ctrl+Insert clipboard only when selection empty", () => {
+  assert.deepEqual(resolveMacroKey(key("KeyB", { key: "b", ctrlKey: true }), macroCtx()), { type: "minimize" });
+  assert.deepEqual(resolveMacroKey(key("KeyC", { key: "c", ctrlKey: true }), macroCtx()), { type: "clipboard" });
+  assert.deepEqual(resolveMacroKey(key("Insert", { key: "Insert", ctrlKey: true }), macroCtx()), { type: "clipboard" });
+  assert.equal(resolveMacroKey(key("KeyC", { key: "c", ctrlKey: true }), macroCtx({ selectionEmpty: false })), null);
+});
+
+test("macros: INPUTMOUSEKEY (waitingPrimitive) bypasses every macro/clipboard shortcut", () => {
+  const ctx = macroCtx({ waitingPrimitive: true });
+  for (const ev of [key("F1"), key("F1", { shiftKey: true }), key("Digit3", { ctrlKey: true }),
+    key("KeyC", { key: "c", ctrlKey: true }), key("KeyB", { key: "b", ctrlKey: true })]) {
+    assert.equal(resolveMacroKey(ev, ctx), null);
+  }
+});
+
+test("macro controller: set_macro / get_macros IPC and group switching", async () => {
+  const data = emptyMacroData();
+  const invoke = mockInvoke({
+    get_macros: () => data,
+    set_macro: ({ group, fkey, text }) => { data.macros[group][fkey] = text; return data; },
+  });
+  const m = createMacroController(invoke);
+  await m.refresh();
+  assert.ok(m.setActiveGroup(4));
+  assert.equal(m.setActiveGroup(10), false);
+  const a = await m.handleKey(key("F3", { shiftKey: true }), { waitingPrimitive: false, useKeyMacro: true, inputText: "ラベル", selectionEmpty: true });
+  assert.equal(a.type, "save");
+  assert.deepEqual(invoke.of("set_macro"), [{ group: 4, fkey: 2, text: "ラベル" }]);
+  assert.equal(m.getMacro(2), "ラベル");
+  const f = await m.handleKey(key("F3"), { waitingPrimitive: false, useKeyMacro: true, inputText: "", selectionEmpty: true });
+  assert.deepEqual(f, { type: "fill", text: "ラベル" });
+  await m.handleKey(key("Digit7", { ctrlKey: true }), { waitingPrimitive: false, useKeyMacro: true, inputText: "", selectionEmpty: true });
+  assert.equal(m.activeGroup, 7);
+});
+
+test("InputHistory: ArrowUp/ArrowDown, 100-entry ring, duplicate handling", () => {
+  const h = new InputHistory();
+  assert.equal(h.movePrev(-1), null, "empty history: nothing to recall");
+  for (let i = 0; i < 105; i++) h.push(`e${i}`);
+  // newest first
+  assert.deepEqual(h.movePrev(-1), { text: "e104", selectAll: true });
+  assert.deepEqual(h.movePrev(-1), { text: "e103", selectAll: true });
+  assert.deepEqual(h.movePrev(1), { text: "e104", selectAll: true });
+  assert.deepEqual(h.movePrev(1), { text: "", selectAll: false }, "past the newest entry clears the box");
+  // walk to the oldest retained entry: ring holds exactly 100
+  let last = null, steps = 0;
+  for (;;) { const r = h.movePrev(-1); if (!r) break; last = r.text; steps++; }
+  assert.equal(steps, 100);
+  assert.equal(last, "e5");
+  assert.equal(h.prev.length, 100);
+  // submitting the same text as the newest does not duplicate it
+  const h2 = new InputHistory();
+  h2.push("a"); h2.push("b");
+  assert.equal(h2.movePrev(-1).text, "b");
+  assert.equal(h2.movePrev(-1).text, "a");
+  h2.push(""); // empty submit ignored
+  assert.equal(h2.prev[99], "b");
+});
+
+// ------------------------------------------------------------------ session controller
+
+test("startup: get_session_state seeds state, assets and theme data", async () => {
+  const { ctrl, invoke } = makeController({}, snapshot({ lines: [line("hello")], asset_version: 9, asset_base_url: "emuera://localhost" }));
+  await ctrl.init();
+  assert.deepEqual(invoke.of("get_session_state"), [{}]);
+  assert.equal(ctrl.state.assetVersion, 9);
+  assert.equal(ctrl.state.assetBaseUrl, "emuera://localhost");
+  assert.equal(plain(ctrl.state.console), "hello");
+});
+
+test("load_game / pick_game_dir flow", async () => {
+  const { ctrl, invoke } = makeController({
+    pick_game_dir: "E:\\game", load_game: snapshot({ game_dir: "E:\\game", lines: [line("loaded")] }),
+  });
+  await ctrl.pickAndLoad();
+  assert.deepEqual(invoke.of("load_game"), [{ game_dir: "E:\\game" }]);
+  assert.equal(plain(ctrl.state.console), "loaded");
+  const { ctrl: c2, invoke: i2 } = makeController({ pick_game_dir: null });
+  assert.equal(await c2.pickAndLoad(), null);
+  assert.equal(i2.of("load_game").length, 0, "cancelled picker does not load");
+  const { ctrl: c3, invoke: i3 } = makeController({ load_game: snapshot() });
+  await c3.loadGame("D:\\g", "D:\\s", true);
+  assert.deepEqual(i3.of("load_game"), [{ game_dir: "D:\\g", save_dir: "D:\\s", debug_mode: true }]);
+});
+
+test("IME guard: ONEINPUTS never auto-submits during composition; submits single char otherwise", async () => {
+  const { ctrl, invoke } = makeController({ submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 5, input_type: "StrValue", one_input: true }) }));
+  // composing (e.g. typing "あ" through IME) → no submit
+  assert.equal(ctrl.onInputChanged("あ", { isComposing: true }), null);
+  assert.equal(ctrl.onEnter("あ", { isComposing: true }), null, "Enter during composition is ignored");
+  await flush();
+  assert.equal(invoke.of("submit_text_input").length, 0);
+  // composition ended → single char submitted
+  await ctrl.onInputChanged("あい", { isComposing: false });
+  assert.deepEqual(invoke.of("submit_text_input"), [{ text: "あ" }]);
+  // non-IME ASCII
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 6, input_type: "StrValue", one_input: true }) }));
+  await ctrl.onInputChanged("x", { isComposing: false });
+  assert.deepEqual(invoke.of("submit_text_input")[1], { text: "x" });
+});
+
+test("non-one-input: typing never auto-submits; Enter submits full text; AnyKey auto-submits empty", async () => {
+  const { ctrl, invoke } = makeController({ submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ input_type: "StrValue", one_input: false }) }));
+  assert.equal(ctrl.onInputChanged("abc", { isComposing: false }), null);
+  await ctrl.onEnter("abc");
+  assert.deepEqual(invoke.of("submit_text_input"), [{ text: "abc" }]);
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 2, input_type: "AnyKey" }) }));
+  assert.equal(ctrl.onInputChanged("z", { isComposing: true }), null);
+  await ctrl.onInputChanged("z", { isComposing: false });
+  assert.deepEqual(invoke.of("submit_text_input")[1], { text: "" });
+});
+
+test("ONEINPUT button click: long text only with allow_long_input_by_mouse; by_mouse flag set", async () => {
+  const b = btn([textPart("[12] go")], { is_button: true, input_str: "12", is_integer: false });
+  const run = async (allow) => {
+    const { ctrl, invoke } = makeController({ submit_text_input: batch() });
+    ctrl.applySnapshot(snapshot({ allow_long_input_by_mouse: allow, pending_input: req({ input_type: "StrValue", one_input: true }) }));
+    await ctrl.onButtonClick(b);
+    return invoke.of("submit_text_input")[0];
+  };
+  assert.deepEqual(await run(true), { text: "12", by_mouse: true });
+  assert.deepEqual(await run(false), { text: "1", by_mouse: true });
+  // integer button on a normal IntValue request
+  const { ctrl, invoke } = makeController({ submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req() }));
+  await ctrl.onButtonClick(btn([textPart("x")], { is_button: true, is_integer: true, input_int: 7 }), { rightHeld: true });
+  assert.deepEqual(invoke.of("submit_text_input"), [{ text: "7", mes_skip: true, by_mouse: true }]);
+});
+
+test("TINPUT timeout: submit_timeout dispatched after timelimit; countdown shown; cleared on input", async () => {
+  const { ctrl, invoke, timers } = makeController({ submit_timeout: batch({ events: [{ PrintLines: [line("time up")] }] }), submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 77, input_type: "IntValue", timelimit: 3000, display_time: true }) }));
+  assert.equal(ctrl.state.countdown.requestId, 77);
+  assert.equal(ctrl.state.countdown.displayTime, true);
+  await timers.advance(1000);
+  assert.equal(Math.ceil(ctrl.state.countdown.remainingMs / 1000), 2);
+  assert.equal(invoke.of("submit_timeout").length, 0);
+  await timers.advance(2100);
+  assert.deepEqual(invoke.of("submit_timeout"), [{ request_id: 77 }]);
+  assert.equal(plain(ctrl.state.console), "time up");
+  assert.equal(ctrl.state.countdown, null);
+
+  // typing an answer clears the old timer — no stale timeout fires
+  const t = makeController({ submit_timeout: batch(), submit_text_input: batch() });
+  t.ctrl.applySnapshot(snapshot({ pending_input: req({ id: 8, timelimit: 5000 }) }));
+  await t.ctrl.onEnter("1");
+  await t.timers.advance(10000);
+  assert.equal(t.invoke.of("submit_timeout").length, 0);
+  assert.equal(t.timers.pending(), 0);
+
+  // reboot/snapshot clears timers too
+  const r = makeController({ submit_timeout: batch() });
+  r.ctrl.applySnapshot(snapshot({ pending_input: req({ id: 9, timelimit: 4000, display_time: true }) }));
+  r.ctrl.applySnapshot(snapshot());
+  await r.timers.advance(10000);
+  assert.equal(r.invoke.of("submit_timeout").length, 0);
+});
+
+test("rejected TINPUT keeps running timer intact without resetting (M7)", async () => {
+  const { ctrl, invoke, timers } = makeController({
+    submit_text_input: batch({ rejected: true, pending_input: req({ id: 3, timelimit: 2000 }) }),
+    submit_timeout: batch(),
+  });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 3, timelimit: 2000 }) }));
+  await timers.advance(1500);
+  await ctrl.onEnter("bad");
+  await timers.advance(600);
+  assert.equal(invoke.of("submit_timeout").length, 1, "original timer fired without reset after rejection");
+});
+
+test("await_ms continuation loop calls continue_run until pending input / quit", async () => {
+  let n = 0;
+  const { ctrl, invoke, timers } = makeController({
+    continue_run: () => {
+      n++;
+      if (n === 1) return batch({ await_ms: 500 });
+      if (n === 2) return batch({ step_limit_reached: true });
+      return batch({ pending_input: req({ id: 4 }), events: [{ PrintLines: [line("done")] }] });
+    },
+    submit_text_input: batch({ await_ms: 250 }),
+  });
+  ctrl.applyBatch(batch({ await_ms: 300 }));
+  await timers.advance(299);
+  assert.equal(invoke.of("continue_run").length, 0);
+  await timers.advance(2);
+  assert.equal(invoke.of("continue_run").length, 1);
+  await timers.advance(490);
+  assert.equal(invoke.of("continue_run").length, 1);
+  await timers.advance(15); // run #2 at t=800 (await_ms=500 respected), step_limit_reached → run #3 immediately
+  assert.equal(invoke.of("continue_run").length, 3);
+  assert.equal(ctrl.state.pending.id, 4);
+  assert.equal(plain(ctrl.state.console), "done");
+  await timers.advance(5000);
+  assert.equal(invoke.of("continue_run").length, 3, "loop stops when input is pending");
+  // quit stops everything
+  ctrl.applyBatch(batch({ await_ms: 100, quit: true }));
+  await timers.advance(1000);
+  assert.equal(invoke.of("continue_run").length, 3);
+  assert.equal(ctrl.state.quit, true);
+});
+
+test("running snapshot starts continue_run loop; SetAnimeTimer drives an interval tick", async () => {
+  const ticks = [];
+  const timers = fakeTimers();
+  const invoke = mockInvoke({ continue_run: batch({ events: [{ SetAnimeTimer: 50 }], pending_input: req() }) });
+  const ctrl = createSessionController({ invoke, timers, onChange: (c, what) => what === "tick" && ticks.push(c.tickMs) });
+  ctrl.applySnapshot(snapshot({ running: true }));
+  await timers.advance(1);
+  assert.equal(invoke.of("continue_run").length, 1);
+  assert.equal(ctrl.state.console.animeTimerMs, 50);
+  await timers.advance(160);
+  assert.equal(ticks.length, 3);
+  ctrl.applyBatch(batch({ events: [{ SetAnimeTimer: 0 }], pending_input: req() }));
+  await timers.advance(500);
+  assert.equal(ticks.length, 3, "timer stopped");
+  ctrl.dispose();
+});
+
+test("batch applies assets version, events, error and rejected notifications", async () => {
+  const notes = [];
+  const timers = fakeTimers();
+  const invoke = mockInvoke({ submit_text_input: batch({ asset_version: 11, rejected: true, error: "boom", events: [{ PrintLines: [line("x")] }], pending_input: req({ id: 2 }) }) });
+  const ctrl = createSessionController({ invoke, timers, onNotify: (n) => notes.push(n.kind) });
+  ctrl.applySnapshot(snapshot({ pending_input: req() }));
+  await ctrl.onEnter("1");
+  assert.equal(ctrl.state.assetVersion, 11);
+  assert.deepEqual(notes, ["rejected", "error"]);
+  assert.equal(ctrl.state.error, "boom");
+});
+
+test("INPUTMOUSEKEY: keydown -> kind=3+mods, mousedown -> kind=1+MouseButtons, wheel -> kind=2 (H1)", async () => {
+  const { ctrl, invoke } = makeController({ submit_primitive_input: batch(), submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ input_type: "PrimitiveMouseKey" }) }));
+  assert.equal(ctrl.onEnter("x"), null, "Enter does not submit text during PrimitiveMouseKey");
+  assert.equal(ctrl.onPrimitiveKey({ keyCode: 70, shiftKey: true, ctrlKey: false, altKey: true }), true);
+  await flush();
+  assert.deepEqual(invoke.of("submit_primitive_input")[0], { kind: PRIMITIVE_KIND_KEY, key_or_button: 70, modifiers: 0x50000 });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 2, input_type: "PrimitiveMouseKey" }) }));
+  const r = ctrl.onConsoleMouseDown({ button: 0, x: 11, y: 22 }, { isBacklog: false });
+  assert.equal(r.action, "primitive");
+  await flush();
+  assert.deepEqual(invoke.of("submit_primitive_input")[1], { kind: PRIMITIVE_KIND_MOUSE, key_or_button: MOUSE_BUTTON_MASK[0], x: 11, y: 22 });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 3, input_type: "PrimitiveMouseKey" }) }));
+  assert.equal(ctrl.onConsoleWheel({ deltaY: -100, x: 15, y: 25 }), true);
+  await flush();
+  assert.deepEqual(invoke.of("submit_primitive_input")[2], { kind: PRIMITIVE_KIND_WHEEL, key_or_button: 120, x: 15, y: 25 });
+  assert.equal(keyModifiersMask({ shiftKey: true, ctrlKey: true, altKey: false }), 0x30000);
+  // not waiting → key ignored
+  ctrl.applySnapshot(snapshot());
+  assert.equal(ctrl.onPrimitiveKey({ keyCode: 13 }), false);
+});
+
+test("right click on EnterKey wait → mes_skip; left click → plain; backlog click snaps to bottom first", async () => {
+  const { ctrl, invoke } = makeController({ submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ input_type: "EnterKey" }) }));
+  let r = ctrl.onConsoleMouseDown({ button: 2, x: 0, y: 0 }, { isBacklog: true });
+  assert.equal(r.snapToBottom, true);
+  assert.equal(r.action, "none", "backlog click only snaps back");
+  await flush();
+  assert.equal(invoke.of("submit_text_input").length, 0);
+  r = ctrl.onConsoleMouseDown({ button: 2, x: 0, y: 0 }, { isBacklog: false });
+  assert.equal(r.action, "enter");
+  await flush();
+  assert.deepEqual(invoke.of("submit_text_input")[0], { text: "", mes_skip: true, by_mouse: true });
+  assert.equal(ctrl.state.mesSkip, true);
+  ctrl.state.mesSkip = false;
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 2, input_type: "AnyKey" }) }));
+  ctrl.onConsoleMouseDown({ button: 0, x: 0, y: 0 }, { isBacklog: false });
+  await flush();
+  assert.deepEqual(invoke.of("submit_text_input")[1], { text: "", by_mouse: true });
+  // use_mouse=false disables everything
+  ctrl.applySnapshot(snapshot({ use_mouse: false, pending_input: req({ id: 3, input_type: "EnterKey" }) }));
+  assert.equal(ctrl.onConsoleMouseDown({ button: 0, x: 0, y: 0 }, {}).action, "none");
+});
+
+test("CBG button click submits cbg value; update_host_input queues keys without coalescing & throttles mouse", async () => {
+  const { ctrl, invoke, timers } = makeController({ update_host_input: { cbg_hit: 5 }, submit_text_input: batch() });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ input_type: "IntValue" }) }));
+  await ctrl.updateHostInput({ mouse_x: 1, mouse_y: 2, client_width: 760, client_height: 480 }, { immediate: true });
+  assert.equal(ctrl.state.cbgHit, 5);
+  assert.deepEqual(invoke.of("update_host_input")[0], { mouse_x: 1, mouse_y: 2, client_width: 760, client_height: 480 });
+  // rapid key events within 50ms are queued sequentially and never coalesced
+  ctrl.updateHostInput({ vk: 65, key_down: true });
+  ctrl.updateHostInput({ vk: 65, key_down: false });
+  ctrl.updateHostInput({ vk: 66, key_down: true });
+  await flush();
+  assert.deepEqual(invoke.of("update_host_input").slice(1, 4), [
+    { vk: 65, key_down: true },
+    { vk: 65, key_down: false },
+    { vk: 66, key_down: true },
+  ]);
+  // two quick mouse calls are coalesced into one trailing call
+  ctrl.updateHostInput({ mouse_x: 3 });
+  ctrl.updateHostInput({ mouse_y: 4 });
+  await timers.advance(60);
+  assert.deepEqual(invoke.of("update_host_input")[4], { mouse_x: 3, mouse_y: 4 });
+  ctrl.onConsoleMouseDown({ button: 0, x: 1, y: 2 }, {});
+  await flush();
+  assert.deepEqual(invoke.of("submit_text_input")[0], { text: "5", by_mouse: true });
+});
+
+test("menu actions IPC: goto_title / reboot_game / reload_erb / output_log / minimize_window / get_plain_log", async () => {
+  const { ctrl, invoke } = makeController({
+    goto_title: snapshot({ title: "A" }), reboot_game: snapshot({ title: "B" }), reload_erb: snapshot({ title: "C" }),
+    output_log: { saved_path: "E:\\log.txt" }, minimize_window: null, get_plain_log: "plain!",
+  });
+  await ctrl.gotoTitle(); assert.equal(ctrl.state.snapshot.title, "A");
+  await ctrl.rebootGame(); assert.equal(ctrl.state.snapshot.title, "B");
+  await ctrl.reloadErb(); assert.equal(ctrl.state.snapshot.title, "C");
+  assert.deepEqual(await ctrl.outputLog(), { saved_path: "E:\\log.txt" });
+  await ctrl.minimizeWindow();
+  assert.deepEqual(invoke.of("output_log"), [{}]);
+  assert.deepEqual(invoke.calls.map((c) => c.cmd), ["goto_title", "reboot_game", "reload_erb", "output_log", "minimize_window"]);
+  const cm = createClipboardModel(invoke, async (t) => { cm.copied = t; });
+  assert.equal(await cm.load(), "plain!");
+  await cm.copy();
+  assert.equal(cm.copied, "plain!");
+});
+
+test("detectInvoke: __TAURI_INTERNALS__ preferred, __TAURI__.core fallback, none → null", async () => {
+  assert.equal(detectInvoke({}), null);
+  const a = detectInvoke({ __TAURI_INTERNALS__: { invoke: async (c) => `i:${c}` } });
+  assert.equal(await a("x"), "i:x");
+  const b = detectInvoke({ __TAURI__: { core: { invoke: async (c) => `c:${c}` } } });
+  assert.equal(await b("y"), "c:y");
+});
+
+// ------------------------------------------------------------------ ConfigDialog
+
+const RUST_CONFIG_EDITABLE_KEYS = [
+  "ignore_case", "use_rename_file", "use_replace_file", "use_mouse", "use_menu", "use_debug_command", "allow_multiple_instances",
+  "auto_save", "use_key_macro", "sizable_window", "text_drawing_mode", "window_x", "window_y", "window_pos_x", "window_pos_y",
+  "set_window_pos", "window_maximized", "max_log", "print_c_per_line", "print_c_length", "font_name", "font_size", "line_height",
+  "fore_color", "back_color", "focus_color", "log_color", "fps", "skip_frame", "scroll_height", "infinite_loop_alert_time",
+  "display_warning_level", "display_report", "reduce_argument_on_load", "ignore_uncalled_function", "function_not_found_warning",
+  "function_not_called_warning", "change_master_name_if_debug", "button_wrap", "search_subdirectory", "sort_with_filename", "last_key",
+  "save_data_nos", "warn_back_compatibility", "allow_function_overloading", "warn_function_overloading", "text_editor", "editor_type",
+  "editor_argument", "warn_normal_function_overloading", "compati_error_line", "compati_callname", "use_save_folder", "compati_rand",
+  "compati_function_noignore_case", "system_allow_full_space", "system_save_in_utf8", "compati_linefeed_as_1739", "use_language",
+  "allow_long_input_by_mouse", "compati_call_event", "compati_sp_chara", "system_save_in_binary", "compati_func_arg_optional",
+  "compati_func_arg_auto_convert", "system_ignore_triple_symbol", "times_not_rigorous_calculation", "system_no_target",
+  "system_ignore_string_set",
+];
+
+function sampleConfig() {
+  const cfg = {};
+  for (const f of CONFIG_FIELDS) {
+    cfg[f.key] = { bool: false, int: 1, string: "s", color: C(1, 2, 3), enum: f.options?.[0] }[f.type];
+  }
+  cfg.window_maximized = false; cfg.use_language = "Japanese";
+  Object.assign(cfg, { ic_function: true, ic_variable: true, drawing_param_shape_position_shift: 0, drawable_width: 0, fixed_items: ["WindowMaximixed"] });
+  return cfg;
+}
+
+test("ConfigDialog schema: 4 tabs, covers every editable Config field exactly once, code names match ConfigCode::code_name()", () => {
+  assert.deepEqual(CONFIG_TABS.map((t) => t.title), ["環境 / 表示", "テキスト / 色", "システム / 解析", "互換オプション"]);
+  const keys = CONFIG_FIELDS.map((f) => f.key);
+  assert.equal(new Set(keys).size, keys.length, "no duplicates");
+  assert.deepEqual([...keys].sort(), [...RUST_CONFIG_EDITABLE_KEYS].sort());
+  const code = Object.fromEntries(CONFIG_FIELDS.map((f) => [f.key, f.code]));
+  assert.equal(code.window_maximized, "WindowMaximixed");
+  assert.equal(code.use_language, "useLanguage");
+  assert.equal(code.fps, "FPS");
+  assert.equal(code.compati_callname, "CompatiCALLNAME");
+  assert.equal(code.system_save_in_utf8, "SystemSaveInUTF8");
+});
+
+test("ConfigDialog model: fixed_keys fields are protected; save_config reboot true/false; derived fields pass through", async () => {
+  const cfg = sampleConfig();
+  const invoke = mockInvoke({
+    get_config: { config: cfg, fixed_keys: ["WindowMaximixed", "useLanguage"] },
+    save_config: snapshot({ title: "saved" }),
+  });
+  const m = createConfigModel(invoke);
+  await m.load();
+  const byKey = (k) => CONFIG_FIELDS.find((f) => f.key === k);
+  assert.ok(m.isFixed(byKey("window_maximized")));
+  assert.ok(m.isFixed(byKey("use_language")));
+  assert.ok(!m.isFixed(byKey("max_log")));
+  assert.equal(m.set("window_maximized", true), false, "locked by _fixed.config");
+  assert.equal(m.set("use_language", "Korean"), false);
+  assert.equal(m.get("window_maximized"), false);
+  assert.ok(m.set("max_log", "1234"));
+  assert.ok(m.set("font_name", "Meiryo"));
+  assert.ok(m.set("fore_color", "#ff8000"));
+  assert.ok(m.set("text_drawing_mode", "WinApi"));
+  assert.equal(m.set("text_drawing_mode", "Nope"), false);
+  assert.equal(m.set("max_log", "abc"), false);
+  assert.equal(m.set("unknown_key", 1), false);
+  assert.ok(m.dirty);
+
+  await m.save(false);
+  await m.save(true);
+  const [a, b] = invoke.of("save_config");
+  assert.equal(a.reboot, false);
+  assert.equal(b.reboot, true);
+  assert.equal(a.config.max_log, 1234);
+  assert.equal(a.config.font_name, "Meiryo");
+  assert.deepEqual(a.config.fore_color, C(255, 128, 0));
+  assert.equal(a.config.text_drawing_mode, "WinApi");
+  assert.equal(a.config.window_maximized, false);
+  assert.equal(a.config.ic_function, true, "derived runtime fields preserved");
+  assert.deepEqual(a.config.fixed_items, ["WindowMaximixed"]);
+  assert.equal(cfg.max_log, 1, "original config object not mutated");
+  m.reset();
+  assert.equal(m.get("max_log"), 1);
+});
+
+test("config value coercion helpers", () => {
+  const f = (k) => CONFIG_FIELDS.find((x) => x.key === k);
+  assert.equal(coerceFieldValue(f("max_log"), " 42 "), 42);
+  assert.equal(coerceFieldValue(f("max_log"), ""), undefined);
+  assert.equal(coerceFieldValue(f("max_log"), "3.9"), 3);
+  assert.equal(coerceFieldValue(f("use_mouse"), 1), true);
+  assert.deepEqual(hexToColor("#0a0b0c"), C(10, 11, 12));
+  assert.equal(hexToColor("zzz"), null);
+  assert.equal(colorToHex(C(255, 0, 16)), "#ff0010");
+});
+
+// ------------------------------------------------------------------ DebugDialog
+
+test("DebugDialog model: watch add/edit/delete, get_debug_state, run_debug_command, load/save watch list", async () => {
+  const invoke = mockInvoke({
+    get_debug_state: ({ watch_exprs }) => ({ enabled: true, watches: watch_exprs.map((e) => ({ expr: e, value: `v(${e})` })), trace: "TRACE", console_log: "LOG" }),
+    run_debug_command: { ok: true, message: null, events: [], debug_console_log: "LOG\n> cmd" },
+    load_watch_list: ["A", "B:1"],
+    save_watch_list: true,
+  });
+  const d = createDebugModel(invoke);
+  assert.ok(d.addWatch("FLAG:0"));
+  assert.ok(d.addWatch("  NO  "));
+  assert.equal(d.addWatch("   "), false);
+  assert.ok(d.editWatch(1, "MONEY"));
+  assert.equal(d.editWatch(9, "x"), false);
+  await d.refresh();
+  assert.deepEqual(invoke.of("get_debug_state"), [{ watch_exprs: ["FLAG:0", "MONEY"] }]);
+  assert.deepEqual(d.watches, [{ expr: "FLAG:0", value: "v(FLAG:0)" }, { expr: "MONEY", value: "v(MONEY)" }]);
+  assert.equal(d.enabled, true); assert.equal(d.trace, "TRACE"); assert.equal(d.consoleLog, "LOG");
+  assert.ok(d.removeWatch(0));
+  assert.deepEqual(d.watches.map((w) => w.expr), ["MONEY"]);
+  const res = await d.runCommand("MONEY = 99");
+  assert.deepEqual(invoke.of("run_debug_command"), [{ command: "MONEY = 99", output_debug_console: true }]);
+  assert.equal(res.ok, true);
+  assert.equal(d.consoleLog, "LOG\n> cmd");
+  await d.loadWatchList();
+  assert.deepEqual(d.watches.map((w) => w.expr), ["A", "B:1"]);
+  assert.equal(await d.saveWatchList(), true);
+  assert.deepEqual(invoke.of("save_watch_list"), [{ exprs: ["A", "B:1"] }]);
+});
