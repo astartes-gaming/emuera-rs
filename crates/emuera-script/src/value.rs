@@ -54,6 +54,9 @@ impl fmt::Display for Value {
     }
 }
 
+/// Optional sprite base-dimension resolver callback (`(width, height)`).
+pub type SpriteSizeLookup<'a> = dyn Fn(&str) -> Option<(i32, i32)> + 'a;
+
 /// Decouples expression evaluation from the Phase 4-7 console/GUI subsystems.
 pub trait ConsoleQuery {
     fn line_count(&self) -> i64 {
@@ -135,6 +138,13 @@ pub trait ConsoleQuery {
     fn is_active(&self) -> bool {
         false
     }
+    fn set_anime_timer(&mut self, _ms: i32) {}
+    fn get_key(&self, _vk: i64) -> i64 {
+        0
+    }
+    fn get_key_triggered(&self, _vk: i64) -> i64 {
+        0
+    }
     fn html_get_printed_str(&self, _line_no: i64) -> Result<String, EmueraError> {
         Ok(String::new())
     }
@@ -157,6 +167,21 @@ pub trait ConsoleQuery {
         Ok(())
     }
     fn emit_print_img(&mut self, _name: &str) {}
+    fn emit_print_html_with_lookup(
+        &mut self,
+        html: &str,
+        no_newline: bool,
+        _lookup: Option<&SpriteSizeLookup<'_>>,
+    ) -> Result<(), EmueraError> {
+        self.emit_print_html(html, no_newline)
+    }
+    fn emit_print_img_with_lookup(
+        &mut self,
+        name: &str,
+        _lookup: Option<&SpriteSizeLookup<'_>>,
+    ) {
+        self.emit_print_img(name);
+    }
     fn emit_print_shape(&mut self, _kind: &str, _params: &[i32]) {}
     fn emit_print_temporary_line(&mut self, _text: &str) {}
     fn emit_new_line(&mut self) {}
@@ -256,6 +281,90 @@ pub struct EvalEnvRef<'a> {
     pub position: Option<ScriptPosition>,
 }
 
+/// 5x5 color matrix read from an Int array (`value / 256.0` per element, `Creator.Method.cs:ReadColormatrix`).
+pub type ColorMatrix = [[f32; 5]; 5];
+
+/// Fully evaluated `G*` / `SPRITE*` / `CBG*` / `GSAVE` / `GLOAD` call, dispatched to
+/// [`UserMethodInvoker::call_graphics`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphicsCall {
+    GCreated { id: i64 },
+    GCreate { id: i64, width: i64, height: i64 },
+    GCreateFromFile { id: i64, path: String },
+    GDispose { id: i64 },
+    GWidth { id: i64 },
+    GHeight { id: i64 },
+    GClear { id: i64, argb: i64 },
+    GFillRectangle { id: i64, x: i64, y: i64, w: i64, h: i64 },
+    GSetColor { id: i64, argb: i64, x: i64, y: i64 },
+    GGetColor { id: i64, x: i64, y: i64 },
+    GSetBrush { id: i64, argb: i64 },
+    GSetFont { id: i64, name: String, size: i64 },
+    GSetPen { id: i64, argb: i64, width: i64 },
+    GDrawSprite {
+        id: i64,
+        name: String,
+        x: i64,
+        y: i64,
+        size: Option<(i64, i64)>,
+        color_matrix: Option<ColorMatrix>,
+    },
+    GDrawG {
+        id: i64,
+        src_id: i64,
+        dest_x: i64,
+        dest_y: i64,
+        dest_w: i64,
+        dest_h: i64,
+        src_x: i64,
+        src_y: i64,
+        src_w: i64,
+        src_h: i64,
+        color_matrix: Option<ColorMatrix>,
+    },
+    GDrawGWithMask { id: i64, src_id: i64, mask_id: i64, dest_x: i64, dest_y: i64 },
+    GSave { id: i64, file_no: i64 },
+    GLoad { id: i64, file_no: i64 },
+    SpriteCreate { name: String, gid: i64, rect: Option<(i64, i64, i64, i64)> },
+    SpriteCreated { name: String },
+    SpriteDispose { name: String },
+    SpriteWidth { name: String },
+    SpriteHeight { name: String },
+    SpritePosX { name: String },
+    SpritePosY { name: String },
+    SpriteMove { name: String, x: i64, y: i64 },
+    SpriteSetPos { name: String, x: i64, y: i64 },
+    SpriteGetColor { name: String, x: i64, y: i64 },
+    SpriteAnimeCreate { name: String, width: i64, height: i64 },
+    SpriteAnimeAddFrame {
+        name: String,
+        gid: i64,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        offset_x: i64,
+        offset_y: i64,
+        delay: i64,
+    },
+    CbgSetG { gid: i64, x: i64, y: i64, zdepth: i64 },
+    CbgSetSprite { name: String, x: i64, y: i64, zdepth: i64 },
+    CbgSetBMapG { gid: i64 },
+    CbgSetButtonSprite {
+        button: i64,
+        img_n: String,
+        img_b: String,
+        x: i64,
+        y: i64,
+        zdepth: i64,
+        tooltip: Option<String>,
+    },
+    CbgClear,
+    CbgClearButton,
+    CbgRemoveRange { zmin: i64, zmax: i64 },
+    CbgRemoveBMap,
+}
+
 /// Bridge trait for Phase 3/4 `#FUNCTION`/`#FUNCTIONS` calls and function-scoped private `#DIM` vars.
 pub trait UserMethodInvoker {
     fn call_user_method(
@@ -306,6 +415,19 @@ pub trait UserMethodInvoker {
     fn chk_chara_data(&mut self, _name: &str, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "CHKCHARADATA関数はこのコンテキストでは未実装です".to_string(),
+            position: env.position.clone(),
+        })
+    }
+
+    /// Graphics / sprite / CBG methods (`G*`, `SPRITE*`, `CBG*`, `GSAVE`, `GLOAD`).
+    fn call_graphics(
+        &mut self,
+        call: GraphicsCall,
+        env: &mut EvalEnv<'_>,
+    ) -> Result<i64, EmueraError> {
+        let _ = call;
+        Err(EmueraError::NotImpl {
+            message: "グラフィックス関数はこのコンテキストでは未実装です".to_string(),
             position: env.position.clone(),
         })
     }

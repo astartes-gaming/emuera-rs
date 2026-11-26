@@ -15,7 +15,7 @@ impl TempDir {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
-            let path = std::env::temp_dir().join(format!(
+            let path = PathBuf::from(r"E:\AI_temp").join(format!(
                 "emuera-runtime-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -79,6 +79,7 @@ fn boot_with_console(
     .unwrap();
     assert!(!headers.had_error);
     let game = RuntimeGame {
+        contents: emuera_runtime::ContentStore::default(),
         config,
         replace,
         constant,

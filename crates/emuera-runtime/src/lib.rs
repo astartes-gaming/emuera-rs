@@ -16,7 +16,9 @@ pub use console::{
     ButtonValue, ConsoleAlign, ConsoleStyleState, HeadlessConsole, InputRequest, InputResponse,
     InputType, OutputEvent, RuntimeConsole,
 };
+pub use emuera_content::{CbgState, ContentStore};
 pub use emuera_console::{
+    CbgLayerKind, CbgLayerView, CbgViewSnapshot, SpriteLookup,
     ConsoleConfig, DisplayButton, DisplayLine, DisplayLineAlignment, DisplayPart, FrontendEvent,
     StringMeasure, StringStyle, TooltipSettings, VirtualConsole,
 };

@@ -804,46 +804,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
 }
 
 fn run_game(options: &mut RunOptions, report: &mut RunReport) -> Result<(), Box<dyn std::error::Error>> {
-    let mut loaded = load_game(&options.game_dir, false)?;
-    if options.debug {
-        loaded.diag.min_level = WarningLevel::Info.as_i32();
-    }
-    let program = ErbLoader::load_erb_dir(
-        &options.game_dir.join("erb"),
-        &loaded.config,
-        &loaded.replace,
-        &loaded.rename,
-        &loaded.constant,
-        &mut loaded.var_data,
-        &mut loaded.idents,
-        &mut loaded.diag,
-        ErbLoadOptions {
-            debug_mode: options.debug,
-            analysis_mode: false,
-            force_reduce_all: options.reduce_all,
-        },
-    );
-    if program.is_err() || loaded.erh_result.had_error
-        || loaded.diag.warnings().iter().any(|warning| warning.level >= WarningLevel::Error)
-    {
-        report.warnings = loaded.diag.drain();
-        program?;
-        return Err("script loading reported errors".into());
-    }
-    let (program, _) = program?;
-    let game = RuntimeGame {
-        config: loaded.config,
-        replace: loaded.replace,
-        constant: loaded.constant,
-        var_data: loaded.var_data,
-        idents: loaded.idents,
-        program,
-        diag: loaded.diag,
-        rng: Sfmt19937::from_seed(options.seed as i64),
-        game_dir: options.game_dir.clone(),
-        save_dir: options.save_dir.clone(),
-        debug_mode: options.debug,
-    };
+    let mut game = RuntimeGame::load_with_options(
+        &options.game_dir, options.save_dir.clone(), options.debug, false,
+        options.reduce_all, &mut report.warnings,
+    )?;
+    game.rng = Sfmt19937::from_seed(options.seed as i64);
     let output = Rc::new(Cell::new(None));
     let console = CapturedConsole {
         inner: HeadlessConsole::new(),
@@ -944,6 +909,9 @@ macro_rules! forward_console {
 
 impl ConsoleQuery for CapturedConsole {
     forward_console! {
+        set_anime_timer(self: &mut Self, ms: i32);
+        get_key(self: &Self, vk: i64) -> i64;
+        get_key_triggered(self: &Self, vk: i64) -> i64;
         line_count(self: &Self) -> i64;
         is_timeout(self: &Self) -> i64;
         is_skip(self: &Self) -> bool;
@@ -1011,6 +979,10 @@ impl ConsoleQuery for CapturedConsole {
 
 impl RuntimeConsole for CapturedConsole {
     forward_console! {
+        print_html_with_sprites(self: &mut Self, html: &str, no_newline: bool, sprites: Option<&dyn emuera_runtime::SpriteLookup>) -> Result<(), EmueraError>;
+        print_img_with_sprites(self: &mut Self, name: &str, sprites: Option<&dyn emuera_runtime::SpriteLookup>);
+        emit_cbg_changed(self: &mut Self, snapshot: emuera_runtime::CbgViewSnapshot);
+        emit_set_anime_timer(self: &mut Self, ms: i32);
         as_query_mut(self: &mut Self) -> &mut dyn ConsoleQuery;
         print(self: &mut Self, text: &str);
         print_plain(self: &mut Self, text: &str);

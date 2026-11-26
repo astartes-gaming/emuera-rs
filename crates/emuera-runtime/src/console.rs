@@ -1,6 +1,6 @@
 //! Console and input-request model (`InputRequest.cs`, `EmueraConsole.cs` without any GUI).
 
-use emuera_console::{DisplayLine, DisplayLineAlignment, FrontendEvent, TooltipSettings, VirtualConsole};
+use emuera_console::{CbgViewSnapshot, SpriteLookup, DisplayLine, DisplayLineAlignment, FrontendEvent, TooltipSettings, VirtualConsole};
 use emuera_core::{Config, EmueraError, ReplaceConfig, RgbColor, ScriptPosition, strlen_lang};
 use emuera_script::{ConsoleQuery, TextAlignment};
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,42 @@ pub enum OutputEvent {
     DebugClear,
 }
 
-/// Output sink used by the process. Extends [`ConsoleQuery`] (read-side used by expression eval).
+pub(crate) enum ExecConsole<'a> {
+    Runtime(&'a mut dyn RuntimeConsole),
+    Query(&'a mut dyn ConsoleQuery),
+}
+
+impl<'a> std::ops::Deref for ExecConsole<'a> {
+    type Target = dyn ConsoleQuery + 'a;
+
+    fn deref(&self) -> &Self::Target {
+        match self { Self::Runtime(console) => &**console, Self::Query(console) => &**console }
+    }
+}
+
+impl std::ops::DerefMut for ExecConsole<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self { Self::Runtime(console) => &mut **console, Self::Query(console) => &mut **console }
+    }
+}
+
+pub(crate) struct ContentSprites<'a>(pub &'a emuera_content::ContentStore);
+
+impl SpriteLookup for ContentSprites<'_> {
+    fn sprite_size(&self, name: &str) -> Option<(i32, i32)> {
+        self.0.sprite_base_size(name)
+    }
+}
+
+struct FnSpriteLookup<'a>(&'a emuera_script::SpriteSizeLookup<'a>);
+
+impl SpriteLookup for FnSpriteLookup<'_> {
+    fn sprite_size(&self, name: &str) -> Option<(i32, i32)> {
+        (self.0)(name)
+    }
+}
+
+/// Output sink used by the process.
 pub trait RuntimeConsole: ConsoleQuery {
     fn as_query_mut(&mut self) -> &mut dyn ConsoleQuery;
     fn print(&mut self, text: &str);
@@ -174,6 +209,15 @@ pub trait RuntimeConsole: ConsoleQuery {
     fn print_single_line(&mut self, text: &str);
     fn print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError>;
     fn print_img(&mut self, name: &str);
+    fn print_html_with_sprites(&mut self, html: &str, no_newline: bool, _sprites: Option<&dyn SpriteLookup>) -> Result<(), EmueraError> {
+        self.print_html(html, no_newline)
+    }
+    fn print_img_with_sprites(&mut self, name: &str, _sprites: Option<&dyn SpriteLookup>) {
+        self.print_img(name);
+    }
+    fn emit_cbg_changed(&mut self, _snapshot: CbgViewSnapshot) {}
+    fn emit_set_anime_timer(&mut self, _ms: i32) {}
+
     fn print_shape(&mut self, kind: &str, params: &[i32]);
     fn print_temporary_line(&mut self, text: &str);
     fn new_line(&mut self);
@@ -227,6 +271,7 @@ pub struct HeadlessConsole {
     /// Line currently being built.
     pub current_line: String,
     pub events: Vec<OutputEvent>,
+    frontend_events: Vec<FrontendEvent>,
     pub debug_lines: Vec<String>,
     pub style: ConsoleStyleState,
     pub print_c_col: i32,
@@ -256,6 +301,7 @@ impl Default for HeadlessConsole {
             lines: Vec::new(),
             current_line: String::new(),
             events: Vec::new(),
+            frontend_events: Vec::new(),
             debug_lines: Vec::new(),
             style: ConsoleStyleState::default(),
             print_c_col: 0,
@@ -301,11 +347,12 @@ impl HeadlessConsole {
     }
 
     pub fn frontend_events(&self) -> &[FrontendEvent] {
-        self.inner.frontend_events()
+        &self.frontend_events
     }
 
     pub fn take_frontend_events(&mut self) -> Vec<FrontendEvent> {
-        self.inner.take_frontend_events()
+        self.sync_frontend_events();
+        std::mem::take(&mut self.frontend_events)
     }
 
     pub fn tooltip(&self) -> &TooltipSettings {
@@ -339,6 +386,7 @@ impl HeadlessConsole {
     }
 
     fn sync_output(&mut self) {
+        self.sync_frontend_events();
         self.lines = self.inner.plain_lines();
         self.current_line = if self.inner.line_is_empty() {
             String::new()
@@ -438,7 +486,12 @@ impl HeadlessConsole {
         out
     }
 
+    fn sync_frontend_events(&mut self) {
+        self.frontend_events.extend(self.inner.take_frontend_events());
+    }
+
     pub fn reset(&mut self) {
+        self.frontend_events.clear();
         self.inner.take_all_text();
         self.inner.debug_clear();
         self.inner.take_frontend_events();
@@ -457,6 +510,10 @@ fn rgb(color: i64) -> RgbColor {
 }
 
 impl ConsoleQuery for HeadlessConsole {
+    fn set_anime_timer(&mut self, ms: i32) { self.emit_set_anime_timer(ms); }
+    fn get_key(&self, _vk: i64) -> i64 { 0 }
+    fn get_key_triggered(&self, _vk: i64) -> i64 { 0 }
+
     fn line_count(&self) -> i64 {
         self.inner.logical_line_count() as i64
     }
@@ -475,6 +532,7 @@ impl ConsoleQuery for HeadlessConsole {
 
     fn set_window_title(&mut self, title: &str) {
         self.inner.set_title(title);
+        self.sync_frontend_events();
         self.window_title = Some(title.to_string());
         self.events.push(OutputEvent::SetTitle(title.to_string()));
     }
@@ -574,6 +632,34 @@ impl ConsoleQuery for HeadlessConsole {
         RuntimeConsole::print_img(self, name);
     }
 
+    fn emit_print_html_with_lookup(
+        &mut self,
+        html: &str,
+        no_newline: bool,
+        lookup: Option<&emuera_script::SpriteSizeLookup<'_>>,
+    ) -> Result<(), EmueraError> {
+        let adapter = lookup.map(FnSpriteLookup);
+        RuntimeConsole::print_html_with_sprites(
+            self,
+            html,
+            no_newline,
+            adapter.as_ref().map(|a| a as &dyn SpriteLookup),
+        )
+    }
+
+    fn emit_print_img_with_lookup(
+        &mut self,
+        name: &str,
+        lookup: Option<&emuera_script::SpriteSizeLookup<'_>>,
+    ) {
+        let adapter = lookup.map(FnSpriteLookup);
+        RuntimeConsole::print_img_with_sprites(
+            self,
+            name,
+            adapter.as_ref().map(|a| a as &dyn SpriteLookup),
+        );
+    }
+
     fn emit_print_shape(&mut self, kind: &str, params: &[i32]) {
         RuntimeConsole::print_shape(self, kind, params);
     }
@@ -659,6 +745,7 @@ impl ConsoleQuery for HeadlessConsole {
     fn emit_set_bg_color(&mut self, color: i64) {
         self.style.back_color = Some(color);
         self.inner.set_bg_color(rgb(color));
+        self.sync_frontend_events();
     }
 
     fn emit_reset_bg_color(&mut self) {
@@ -768,9 +855,24 @@ impl RuntimeConsole for HeadlessConsole {
         self.sync_output();
     }
 
+    fn emit_cbg_changed(&mut self, snapshot: CbgViewSnapshot) {
+        self.sync_frontend_events();
+        self.frontend_events.push(FrontendEvent::UpdateCbg(snapshot));
+    }
+
+    fn emit_set_anime_timer(&mut self, ms: i32) {
+        let normalized = if ms <= 0 { 0 } else { ms.max(10) };
+        self.sync_frontend_events();
+        self.frontend_events.push(FrontendEvent::SetAnimeTimer(normalized));
+    }
+
     fn print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError> {
+        self.print_html_with_sprites(html, no_newline, None)
+    }
+
+    fn print_html_with_sprites(&mut self, html: &str, no_newline: bool, sprites: Option<&dyn SpriteLookup>) -> Result<(), EmueraError> {
         self.sync_style();
-        self.inner.print_html(html, no_newline)?;
+        self.inner.print_html_with_sprites(html, no_newline, sprites)?;
         self.events.push(OutputEvent::Html(html.to_string()));
         if self.echo_stdout && !html.is_empty() {
             print!("{html}");
@@ -783,8 +885,12 @@ impl RuntimeConsole for HeadlessConsole {
     }
 
     fn print_img(&mut self, name: &str) {
+        self.print_img_with_sprites(name, None);
+    }
+
+    fn print_img_with_sprites(&mut self, name: &str, sprites: Option<&dyn SpriteLookup>) {
         self.sync_style();
-        self.inner.print_img(name);
+        self.inner.print_img_with_sprites(name, sprites);
         self.events.push(OutputEvent::Image(name.to_string()));
         self.sync_output();
     }
@@ -873,6 +979,7 @@ impl RuntimeConsole for HeadlessConsole {
 
     fn clear_display(&mut self) {
         self.inner.clear_display();
+        self.sync_frontend_events();
         self.sync_output();
         self.events.push(OutputEvent::ClearDisplay);
     }
@@ -890,17 +997,20 @@ impl RuntimeConsole for HeadlessConsole {
 
     fn debug_print(&mut self, text: &str) {
         self.inner.debug_print(text);
+        self.sync_frontend_events();
         self.debug_lines = self.inner.debug_lines().to_vec();
         self.events.push(OutputEvent::Debug(text.to_string()));
     }
 
     fn debug_new_line(&mut self) {
         self.inner.debug_new_line();
+        self.sync_frontend_events();
         self.debug_lines = self.inner.debug_lines().to_vec();
     }
 
     fn debug_clear(&mut self) {
         self.inner.debug_clear();
+        self.sync_frontend_events();
         self.debug_lines.clear();
         self.events.push(OutputEvent::DebugClear);
     }
@@ -918,6 +1028,7 @@ impl RuntimeConsole for HeadlessConsole {
         self.use_user_style = false;
         self.use_set_color_style = true;
         self.inner.reset_style();
+        self.sync_frontend_events();
         self.sync_style();
     }
 
@@ -943,16 +1054,19 @@ impl RuntimeConsole for HeadlessConsole {
         self.tooltip_fg = fg;
         self.tooltip_bg = bg;
         self.inner.set_tooltip_color(rgb(fg), rgb(bg));
+        self.sync_frontend_events();
     }
 
     fn set_tooltip_delay(&mut self, ms: i32) {
         self.tooltip_delay = ms;
         self.inner.set_tooltip_delay(ms);
+        self.sync_frontend_events();
     }
 
     fn set_tooltip_duration(&mut self, ms: i32) {
         self.tooltip_duration = ms;
         self.inner.set_tooltip_duration(ms);
+        self.sync_frontend_events();
     }
 
     fn set_position(&mut self, position: Option<ScriptPosition>, function: &str) {

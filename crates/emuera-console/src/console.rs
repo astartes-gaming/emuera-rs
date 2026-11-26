@@ -3,7 +3,9 @@
 use crate::buffer::PrintStringBuffer;
 use crate::html;
 use crate::measure::{MonospaceStringMeasure, StringMeasure};
-use crate::parts::{DisplayLine, DisplayPart, FrontendEvent, ImagePart, ShapePart};
+use crate::parts::{
+    DisplayLine, DisplayPart, FrontendEvent, ImagePart, ShapePart, SpriteLookup,
+};
 use crate::style::{
     ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle, TooltipSettings,
 };
@@ -266,23 +268,44 @@ impl VirtualConsole {
 
     /// `PrintHtml`: flushes pending text, then appends the parsed lines as produced
     /// (HTML emits its own logical lines, so `no_newline` adds nothing).
-    pub fn print_html(&mut self, html: &str, _no_newline: bool) -> Result<(), EmueraError> {
+    pub fn print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError> {
+        self.print_html_with_sprites(html, no_newline, None)
+    }
+
+    /// [`Self::print_html`] with `<img>` sprite sizes resolved through `sprites`.
+    pub fn print_html_with_sprites(
+        &mut self,
+        html: &str,
+        _no_newline: bool,
+        sprites: Option<&dyn SpriteLookup>,
+    ) -> Result<(), EmueraError> {
         if html.is_empty() {
             return Ok(());
         }
         self.print_flush(false);
-        let lines = html::html_to_display_lines(
+        let lines = html::html_to_display_lines_with_sprites(
             html,
             self.measure.as_ref(),
             &self.config,
             self.generation,
+            sprites,
         )?;
         self.push_lines(lines);
         Ok(())
     }
 
     pub fn print_img(&mut self, name: &str) {
-        let part = ImagePart::new(name, None, 0, 0, 0, &self.config);
+        self.print_img_with_sprites(name, None);
+    }
+
+    /// [`Self::print_img`] using the sprite's real size when `sprites` knows it.
+    pub fn print_img_with_sprites(&mut self, name: &str, sprites: Option<&dyn SpriteLookup>) {
+        let part = match sprites.and_then(|s| s.sprite_size(name)) {
+            Some((w, h)) if h > 0 => {
+                ImagePart::with_sprite_size(name, None, 0, 0, 0, w, h, &self.config)
+            }
+            _ => ImagePart::new(name, None, 0, 0, 0, &self.config),
+        };
         self.buffer.append_part(DisplayPart::Image(part));
     }
 

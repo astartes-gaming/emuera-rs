@@ -266,3 +266,106 @@ fn wave4_parity_regressions_in_virtual_console() {
     assert_eq!(console.plain_lines(), ["pending"]);
 }
 
+
+struct OneSprite;
+impl SpriteLookup for OneSprite {
+    fn sprite_size(&self, name: &str) -> Option<(i32, i32)> {
+        (name == "spr").then_some((40, 20))
+    }
+}
+
+fn first_image(line: &DisplayLine) -> &ImagePart {
+    for button in &line.buttons {
+        for part in &button.parts {
+            if let DisplayPart::Image(img) = part {
+                return img;
+            }
+        }
+    }
+    panic!("no image part");
+}
+
+#[test]
+fn html_img_uses_sprite_lookup_geometry() {
+    let cfg = config();
+    let m = MonospaceStringMeasure::default();
+    let sprites = OneSprite;
+    let lines = html::html_to_display_lines_with_sprites(
+        "<img src='spr'>",
+        &m,
+        &cfg,
+        1,
+        Some(&sprites),
+    )
+    .unwrap();
+    let img = first_image(&lines[0]);
+    assert!(!img.missing);
+    assert_eq!(img.width, 40);
+    // srcb missing/unknown keeps src dimensions.
+    let lines = html::html_to_display_lines_with_sprites(
+        "<img src='spr' srcb='nope'>",
+        &m,
+        &cfg,
+        1,
+        Some(&sprites),
+    )
+    .unwrap();
+    assert!(!first_image(&lines[0]).missing);
+    // Unknown sprite and no lookup both stay "missing".
+    let lines = html::html_to_display_lines_with_sprites("<img src='x'>", &m, &cfg, 1, Some(&sprites)).unwrap();
+    assert!(first_image(&lines[0]).missing);
+    let lines = parse("<img src='spr'>", &cfg);
+    assert!(first_image(&lines[0]).missing);
+
+    let mut console = VirtualConsole::with_config(cfg);
+    console.print_html_with_sprites("<img src='spr'>", false, Some(&sprites)).unwrap();
+    assert!(!first_image(&console.display_lines()[0]).missing);
+}
+
+#[test]
+fn print_img_with_sprites_and_cbg_event_serialization() {
+    let cfg = config();
+    let sprites = OneSprite;
+    let mut console = VirtualConsole::with_config(cfg);
+    console.print_img_with_sprites("spr", Some(&sprites));
+    console.new_line();
+    console.print_img_with_sprites("other", Some(&sprites));
+    console.new_line();
+    let lines = console.display_lines();
+    assert!(!first_image(&lines[0]).missing);
+    assert!(first_image(&lines[1]).missing);
+
+    let snap = CbgViewSnapshot {
+        layers: vec![
+            CbgLayerView {
+                kind: CbgLayerKind::Sprite { name: "spr".into(), button_name: Some("sprb".into()) },
+                x: 1,
+                y: 2,
+                dest_base_pos: (0, 0),
+                zdepth: 3,
+                is_button: true,
+                button_value: 9,
+                tooltip: Some("tip".into()),
+                width: 40,
+                height: 20,
+            },
+            CbgLayerView {
+                kind: CbgLayerKind::Graphics { id: 5 },
+                x: 0,
+                y: 0,
+                dest_base_pos: (0, 0),
+                zdepth: -1,
+                is_button: false,
+                button_value: 0,
+                tooltip: None,
+                width: 10,
+                height: 10,
+            },
+        ],
+        has_button_map: true,
+    };
+    for event in [FrontendEvent::UpdateCbg(snap), FrontendEvent::SetAnimeTimer(-5)] {
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<FrontendEvent>(&json).unwrap(), event);
+    }
+}

@@ -10,7 +10,9 @@
 
 use crate::buffer::buttons_to_display_lines;
 use crate::measure::StringMeasure;
-use crate::parts::{DisplayButton, DisplayLine, DisplayPart, ImagePart, ShapePart, StyledStringPart};
+use crate::parts::{
+    DisplayButton, DisplayLine, DisplayPart, ImagePart, ShapePart, SpriteLookup, StyledStringPart,
+};
 use crate::style::{ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle};
 use emuera_core::lexer::NoMacros;
 use emuera_core::{
@@ -308,6 +310,18 @@ pub fn html_to_display_lines(
     cfg: &ConsoleConfig,
     generation: i64,
 ) -> Result<Vec<DisplayLine>, EmueraError> {
+    html_to_display_lines_with_sprites(html, measure, cfg, generation, None)
+}
+
+/// Like [`html_to_display_lines`], resolving `<img src=...>` through `sprites` so that
+/// known sprites get their real geometry (`ImagePart::with_sprite_size`).
+pub fn html_to_display_lines_with_sprites(
+    html: &str,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    generation: i64,
+    sprites: Option<&dyn SpriteLookup>,
+) -> Result<Vec<DisplayLine>, EmueraError> {
     let gen_value = generation;
     let mut css: Vec<DisplayPart> = Vec::new();
     let mut buttons: Vec<Option<DisplayButton>> = Vec::new();
@@ -358,7 +372,7 @@ pub fn html_to_display_lines(
             st.shift_next();
         } else {
             st.shift_next();
-            let part = tag_analyze(&mut state, &mut st, cfg)?;
+            let part = tag_analyze(&mut state, &mut st, cfg, sprites)?;
             if st.current() != '>' {
                 return Err(EmueraError::code("タグ終端'>'が見つかりません"));
             }
@@ -488,6 +502,7 @@ fn tag_analyze(
     state: &mut State,
     st: &mut StringStream,
     cfg: &ConsoleConfig,
+    sprites: Option<&dyn SpriteLookup>,
 ) -> Result<Option<DisplayPart>, EmueraError> {
     if st.current() == '/' {
         st.shift_next();
@@ -695,14 +710,20 @@ fn tag_analyze(
             let Some(src) = src else {
                 return Err(EmueraError::code(format!("<{tag}>タグにsrc属性が設定されていません")));
             };
-            Ok(Some(DisplayPart::Image(ImagePart::new(
-                &src,
-                srcb.as_deref(),
-                height,
-                width,
-                ypos,
-                cfg,
-            ))))
+            let part = match sprites.and_then(|s| s.sprite_size(&src)) {
+                Some((w, h)) if h > 0 => ImagePart::with_sprite_size(
+                    &src,
+                    srcb.as_deref(),
+                    height,
+                    width,
+                    ypos,
+                    w,
+                    h,
+                    cfg,
+                ),
+                _ => ImagePart::new(&src, srcb.as_deref(), height, width, ypos, cfg),
+            };
+            Ok(Some(DisplayPart::Image(part)))
         }
         "shape" => {
             let Some(mut wc) = wc else {

@@ -132,6 +132,8 @@ pub struct ImagePart {
     pub missing: bool,
     pub dest_x: i32,
     pub dest_y: i32,
+    #[serde(default)]
+    pub dest_w: i32,
     pub dest_h: i32,
 }
 
@@ -184,6 +186,7 @@ impl ImagePart {
             missing: true,
             dest_x: 0,
             dest_y: 0,
+            dest_w: 0,
             dest_h: 0,
         }
     }
@@ -227,6 +230,7 @@ impl ImagePart {
         let top = raw_ypos * fs / 100;
         p.dest_x = 0;
         p.dest_y = top;
+        p.dest_w = width;
         p.dest_h = height;
         if width < 0 {
             p.dest_x = -width;
@@ -792,6 +796,43 @@ impl DisplayLine {
 // Front-end events
 // ---------------------------------------------------------------------------
 
+/// Resolves sprite names to their source pixel size (`ConsoleImagePart` ctor `cImage`).
+pub trait SpriteLookup {
+    fn sprite_size(&self, name: &str) -> Option<(i32, i32)>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CbgLayerKind {
+    Sprite {
+        name: String,
+        button_name: Option<String>,
+    },
+    Graphics {
+        id: i32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbgLayerView {
+    pub kind: CbgLayerKind,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default)]
+    pub dest_base_pos: (i32, i32),
+    pub zdepth: i32,
+    pub is_button: bool,
+    pub button_value: i32,
+    pub tooltip: Option<String>,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CbgViewSnapshot {
+    pub layers: Vec<CbgLayerView>,
+    pub has_button_map: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrontendEvent {
     PrintLines(Vec<DisplayLine>),
@@ -803,6 +844,8 @@ pub enum FrontendEvent {
     SetTooltipStyle(TooltipSettings),
     DebugPrint(String),
     DebugClear,
+    UpdateCbg(CbgViewSnapshot),
+    SetAnimeTimer(i32),
 }
 
 #[cfg(test)]

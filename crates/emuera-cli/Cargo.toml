@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+emuera-content = { path = "../emuera-content" }
 emuera-core = { path = "../emuera-core" }
 emuera-data = { path = "../emuera-data" }
 emuera-script = { path = "../emuera-script" }

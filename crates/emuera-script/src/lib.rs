@@ -46,7 +46,8 @@ pub use program::{
     Program,
 };
 pub use value::{
-    ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, HeadlessConsoleQuery, UserCallArg,
+    ColorMatrix, ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, GraphicsCall,
+    HeadlessConsoleQuery, SpriteSizeLookup, UserCallArg,
     UserMethodInvoker, Value, ValueType,
 };
 pub use var_eval::{set_var_int_at, set_var_str_at};

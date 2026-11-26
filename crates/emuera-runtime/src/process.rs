@@ -6,22 +6,24 @@
 //! original `state.JumpTo(x)` followed by the implicit shift is expressed here as
 //! "continue after `x`" ([`continue_after`]).
 
-use crate::console::{InputRequest, InputResponse, InputType, RuntimeConsole};
+use emuera_content::{CbgState, ContentStore};
+use emuera_console::CbgViewSnapshot;
+use crate::console::{ExecConsole, InputRequest, InputResponse, InputType, RuntimeConsole};
 use crate::save_load::{self, EraDataState};
 use crate::state::{
     BeginType, CallFrame, LoopRuntimeState, PendingScriptInput, PrivateSlot, ProcessState,
     ResolvedRefTarget, SystemStateCode,
 };
 use crate::{exec_ops, system_proc};
-use emuera_core::{Config, DiagnosticSink, EmueraError, ReplaceConfig, ScriptPosition, Sfmt19937};
+use emuera_core::{Config, DiagnosticSink, RenameMap, EmueraError, ReplaceConfig, ScriptPosition, Sfmt19937};
 use emuera_data::{
-    ConstantData, UserDefCharaArray, UserDefScope, UserDefinedVarDef, UserDefinedVarStorage,
+    ConstantData, GameBase, UserDefCharaArray, UserDefScope, UserDefinedVarDef, UserDefinedVarStorage,
     VariableCode, VariableData,
 };
 use emuera_script::var_eval::{get_var_int, get_var_value, plus_var_int, set_var_int, set_var_str};
 use emuera_script::{
-    CallArgValue, ConsoleQuery, ConvertedCallArgs, EvalContext, EvalEnv, EvalEnvRef, Expr,
-    FunctionCode, FunctionLabel, IdentifierDictionary, InstructionArg, InstructionNode, LabelId,
+    CallArgValue, ConvertedCallArgs, EvalContext, EvalEnv, EvalEnvRef, Expr,
+    ErbLoader, ErbLoadOptions, GraphicsCall, HeaderFileLoader, FunctionCode, FunctionLabel, IdentifierDictionary, InstructionArg, InstructionNode, LabelId,
     LineId, LineKind, ParseContext, Program, RefSource, ResolvedVariable, UserCallArg,
     UserMethodInvoker, Value, ValueType, VarTarget, VariableRef, build_instruction_arg,
     convert_call_args,
@@ -32,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 /// All loaded, mutable game data (`GlobalStatic` replacement).
 pub struct RuntimeGame {
+    pub contents: ContentStore,
     pub config: Config,
     pub replace: ReplaceConfig,
     pub constant: ConstantData,
@@ -43,6 +46,80 @@ pub struct RuntimeGame {
     pub game_dir: PathBuf,
     pub save_dir: Option<PathBuf>,
     pub debug_mode: bool,
+}
+
+impl RuntimeGame {
+    pub fn load_from_dir(
+        game_dir: &Path, save_dir: Option<PathBuf>, debug_mode: bool, analysis_mode: bool,
+    ) -> Result<Self, EmueraError> {
+        Self::load_with_options(game_dir, save_dir, debug_mode, analysis_mode, false, &mut Vec::new())
+    }
+
+    pub fn load_with_options(
+        exe_dir: &Path, save_dir: Option<PathBuf>, debug_mode: bool, analysis_mode: bool,
+        force_reduce_all: bool, warnings: &mut Vec<emuera_core::Warning>,
+    ) -> Result<Self, EmueraError> {
+        let csv_dir = exe_dir.join("csv");
+        let erb_dir = exe_dir.join("erb");
+        if !csv_dir.is_dir() {
+            return Err(EmueraError::exe(format!("csv folder not found: {}", csv_dir.display())));
+        }
+        if !erb_dir.is_dir() {
+            return Err(EmueraError::exe(format!("erb folder not found: {}", erb_dir.display())));
+        }
+
+        let mut diag = DiagnosticSink::new(1, analysis_mode);
+        let config = Config::load_from_dir(exe_dir, &csv_dir, analysis_mode, &mut diag)?;
+        diag.min_level = config.display_warning_level;
+
+        let mut replace = ReplaceConfig::default();
+        if config.use_replace_file && !analysis_mode {
+            replace.load_from_file(&csv_dir.join("_Replace.csv"), config.use_language, &mut diag)?;
+        }
+
+        let rename = if config.use_rename_file {
+            RenameMap::load_from_file(&csv_dir.join("_Rename.csv"), config.use_language)?
+        } else {
+            RenameMap::default()
+        };
+
+        if debug_mode {
+            diag.min_level = emuera_core::WarningLevel::Info.as_i32();
+        }
+        let mut contents = ContentStore::default();
+        contents.load_contents(exe_dir, &config, &mut diag)?;
+        let game_base = GameBase::load_from_csv(&csv_dir.join("GAMEBASE.CSV"), &config, &mut diag)?;
+        let constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
+        let mut var_data = VariableData::new(game_base, &constant, &replace);
+        let mut idents = IdentifierDictionary::new(&config, &constant);
+        let erh_result = HeaderFileLoader::load_header_files(
+            &erb_dir,
+            &config,
+            &replace,
+            &rename,
+            &constant,
+            &mut var_data,
+            &mut idents,
+            &mut diag,
+        )?;
+
+        let program = ErbLoader::load_erb_dir(
+            &erb_dir, &config, &replace, &rename, &constant, &mut var_data, &mut idents,
+            &mut diag, ErbLoadOptions { debug_mode, analysis_mode, force_reduce_all },
+        );
+        if program.is_err() || erh_result.had_error
+            || diag.warnings().iter().any(|warning| warning.level >= emuera_core::WarningLevel::Error)
+        {
+            warnings.extend(diag.drain());
+            program?;
+            return Err(EmueraError::exe("script loading reported errors"));
+        }
+        let (program, _) = program?;
+        Ok(Self {
+            config, replace, constant, var_data, idents, program, diag, contents,
+            rng: Sfmt19937::from_seed(1), game_dir: exe_dir.to_owned(), save_dir, debug_mode,
+        })
+    }
 }
 
 /// Why [`Process::run`] returned control to the caller.
@@ -73,6 +150,9 @@ const MAX_METHOD_STACK: usize = 100;
 pub(crate) type ArgCache = HashMap<LineId, InstructionArg>;
 
 pub struct Process {
+    pub cbg: CbgState,
+    anime_start: std::time::Instant,
+    cbg_events: Vec<CbgViewSnapshot>,
     pub(crate) game: RuntimeGame,
     pub(crate) console: Box<dyn RuntimeConsole>,
     pub(crate) state: ProcessState,
@@ -89,6 +169,9 @@ impl Process {
         console.configure(&game.config, &game.replace);
         Self {
             game,
+            cbg: CbgState::default(),
+            anime_start: std::time::Instant::now(),
+            cbg_events: Vec::new(),
             console,
             state: ProcessState::new(),
             pending: None,
@@ -98,6 +181,38 @@ impl Process {
             quit: false,
             arg_cache: ArgCache::new(),
         }
+    }
+
+    pub fn contents(&self) -> &ContentStore { &self.game.contents }
+    pub fn contents_mut(&mut self) -> &mut ContentStore { &mut self.game.contents }
+    pub fn cbg(&self) -> &CbgState { &self.cbg }
+    pub fn cbg_hit_test(&self, mouse_x: i32, mouse_y: i32, client_height: i32) -> i32 {
+        self.cbg.hit_test(mouse_x, mouse_y, client_height, &self.game.contents).unwrap_or(-1)
+    }
+    pub fn now_ms(&self) -> u64 { self.anime_start.elapsed().as_millis() as u64 }
+
+    pub fn goto_title(&mut self) {
+        self.game.contents.unload_graphic_list();
+        // M3 parity: GotoTitle clears display & unloads graphics objects, keeping CBG CSV sprites.
+        self.console.emit_cbg_changed(cbg_view(&self.cbg, &self.game.contents));
+        self.console.clear_display();
+        self.console.reset_style();
+        self.pending = None;
+        self.last_response = None;
+        self.quit = false;
+        self.state.pending_input_kind = None;
+        self.state.begin_forced(BeginType::Title);
+    }
+
+    pub fn unload_all_contents(&mut self) {
+        self.game.contents.unload_contents();
+        self.clear_cbg();
+    }
+
+    fn clear_cbg(&mut self) {
+        self.cbg.clear();
+        self.cbg_events.clear();
+        self.console.emit_cbg_changed(CbgViewSnapshot::default());
     }
 
     /// Forces `BEGIN TITLE` (system start).
@@ -137,11 +252,15 @@ impl Process {
 
     /// One scheduling step: either a system-flow step (no active call) or one script line.
     pub(crate) fn step(&mut self) -> Result<StepResult, EmueraError> {
-        if self.state.script_end() {
+        let result = if self.state.script_end() {
             system_proc::run_system_step(self)
         } else {
             self.exec_script_step()
+        };
+        for snapshot in self.cbg_events.drain(..) {
+            self.console.emit_cbg_changed(snapshot);
         }
+        result
     }
 
     /// Executes one script line (or consumes the answer to a pending script input first).
@@ -231,7 +350,9 @@ impl Process {
     }
 
     fn exec_env_and_cache(&mut self) -> (ExecEnv<'_>, &mut ArgCache) {
+        let now_ms = self.now_ms();
         let RuntimeGame {
+            contents,
             config,
             replace,
             constant,
@@ -253,7 +374,11 @@ impl Process {
             idents,
             program,
             diag,
-            console: self.console.as_query_mut(),
+            console: ExecConsole::Runtime(self.console.as_mut()),
+            contents,
+            cbg: &mut self.cbg,
+            cbg_events: &mut self.cbg_events,
+            now_ms,
             state: &mut self.state,
             game_dir: game_dir.as_path(),
             save_dir: save_dir.as_deref(),
@@ -384,7 +509,11 @@ pub(crate) struct ExecEnv<'a> {
     pub idents: &'a IdentifierDictionary,
     pub program: &'a Program,
     pub diag: &'a mut DiagnosticSink,
-    pub console: &'a mut dyn ConsoleQuery,
+    pub console: ExecConsole<'a>,
+    pub contents: &'a mut ContentStore,
+    pub cbg: &'a mut CbgState,
+    pub cbg_events: &'a mut Vec<CbgViewSnapshot>,
+    pub now_ms: u64,
     pub state: &'a mut ProcessState,
     pub game_dir: &'a Path,
     pub save_dir: Option<&'a Path>,
@@ -438,6 +567,11 @@ impl ExecEnv<'_> {
         let save_base = self.save_dir.unwrap_or(self.game_dir);
         let mut invoker = RuntimeMethodInvoker {
             program: self.program,
+            contents: self.contents,
+            cbg: self.cbg,
+            cbg_events: self.cbg_events,
+            now_ms: self.now_ms,
+            game_dir: self.game_dir,
             state: &mut *self.state,
             save_dir: self.save_dir,
             debug_mode: self.debug_mode,
@@ -458,7 +592,13 @@ impl ExecEnv<'_> {
             game_dir: Some(save_base),
             position,
         };
-        f(&mut ctx)
+        let result = f(&mut ctx);
+        if let ExecConsole::Runtime(console) = &mut self.console {
+            for snapshot in self.cbg_events.drain(..) {
+                console.emit_cbg_changed(snapshot);
+            }
+        }
+        result
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -550,6 +690,11 @@ impl ExecEnv<'_> {
 
 /// Re-entrant [`UserMethodInvoker`] backing `#FUNCTION`/`#FUNCTIONS`, `#DIM`, `CHKDATA`, etc.
 pub(crate) struct RuntimeMethodInvoker<'a> {
+    contents: &'a mut ContentStore,
+    cbg: &'a mut CbgState,
+    cbg_events: &'a mut Vec<CbgViewSnapshot>,
+    now_ms: u64,
+    game_dir: &'a Path,
     pub program: &'a Program,
     pub state: &'a mut ProcessState,
     pub save_dir: Option<&'a Path>,
@@ -568,9 +713,13 @@ impl RuntimeMethodInvoker<'_> {
             idents: env.idents,
             program: self.program,
             diag: &mut *env.diag,
-            console: &mut *env.console,
+            console: ExecConsole::Query(&mut *env.console),
+            contents: self.contents,
+            cbg: self.cbg,
+            cbg_events: self.cbg_events,
+            now_ms: self.now_ms,
             state: &mut *self.state,
-            game_dir: env.game_dir.unwrap_or_else(|| Path::new(".")),
+            game_dir: self.game_dir,
             save_dir: self.save_dir,
             debug_mode: self.debug_mode,
             next_request_id: &mut *self.next_request_id,
@@ -584,7 +733,333 @@ impl RuntimeMethodInvoker<'_> {
     }
 }
 
+fn graphics_id(value: i64) -> Result<i32, EmueraError> {
+    i32::try_from(value).ok().filter(|id| *id >= 0)
+        .ok_or_else(|| EmueraError::code(format!("Graphics ID out of range: {value}")))
+}
+
+fn coordinate(value: i64) -> Result<i32, EmueraError> {
+    i32::try_from(value).map_err(|_| EmueraError::code(format!("Coordinate out of range: {value}")))
+}
+
+fn graphics_rect(x: i64, y: i64, w: i64, h: i64) -> Result<emuera_content::Rect, EmueraError> {
+    if w == 0 || h == 0 {
+        return Err(EmueraError::code("Graphics rectangle must have nonzero dimensions"));
+    }
+    Ok(emuera_content::Rect::new(coordinate(x)?, coordinate(y)?, coordinate(w)?, coordinate(h)?))
+}
+
+fn image_size(value: i64) -> Result<i32, EmueraError> {
+    if !(1..=i64::from(emuera_content::MAX_IMAGE_SIZE)).contains(&value) {
+        return Err(EmueraError::code(format!("Image dimension out of range: {value}")));
+    }
+    Ok(value as i32)
+}
+
+fn argb(value: i64) -> Result<u32, EmueraError> {
+    u32::try_from(value).map_err(|_| EmueraError::code(format!("ARGB color out of range: {value}")))
+}
+
+fn graphics_size(contents: &ContentStore, id: i32) -> Option<(i32, i32)> {
+    contents.graphics(id)?.bitmap().map(|image| (image.width() as i32, image.height() as i32))
+}
+
+fn in_image(x: i32, y: i32, (w, h): (i32, i32)) -> bool {
+    (0..w).contains(&x) && (0..h).contains(&y)
+}
+
+fn sprite_position(sprite: &mut emuera_content::Sprite) -> &mut (i32, i32) {
+    use emuera_content::Sprite::*;
+    match sprite {
+        SpriteF(sprite) => &mut sprite.dest_base_pos,
+        SpriteG(sprite) => &mut sprite.dest_base_pos,
+        SpriteAnime(sprite) => &mut sprite.dest_base_pos,
+    }
+}
+
+impl RuntimeMethodInvoker<'_> {
+    fn execute_graphics(&mut self, call: GraphicsCall, env: &EvalEnv<'_>) -> Result<i64, EmueraError> {
+        use emuera_content::{Rect, Sprite, SpriteAnime as Animation, SpriteG, SpriteSource, load_image_from_path};
+        use GraphicsCall::*;
+
+        if env.config.text_drawing_mode == emuera_core::TextDrawingMode::WinApi
+            && !matches!(call, CbgClear | CbgRemoveRange { .. } | CbgClearButton | CbgRemoveBMap |
+                CbgSetSprite { .. } | SpriteCreated { .. } | SpriteWidth { .. } | SpriteHeight { .. } |
+                SpritePosX { .. } | SpritePosY { .. } | SpriteMove { .. } | SpriteSetPos { .. } |
+                SpriteGetColor { .. } | SpriteDispose { .. })
+        {
+            return Err(EmueraError::code("Graphics method unavailable in WINAPI drawing mode"));
+        }
+
+        let save_base = self.save_dir.unwrap_or(self.game_dir);
+        let contents = &mut *self.contents;
+        match call {
+            GCreated { id } | GWidth { id } | GHeight { id } => {
+                let Some((w, h)) = graphics_size(contents, graphics_id(id)?) else { return Ok(0) };
+                Ok(match call { GWidth { .. } => i64::from(w), GHeight { .. } => i64::from(h), _ => 1 })
+            }
+            GCreate { id, width, height } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_some() { return Ok(0) }
+                contents.graphics_mut(id).g_create(image_size(width)?, image_size(height)?)?;
+                Ok(1)
+            }
+            GCreateFromFile { id, path } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_some() { return Ok(0) }
+                let Ok(image) = load_image_from_path(self.game_dir.join("resources").join(path)) else { return Ok(0) };
+                if image_size(i64::from(image.width())).is_err() || image_size(i64::from(image.height())).is_err() {
+                    return Ok(0);
+                }
+                contents.graphics_mut(id).g_create_from_image(image);
+                Ok(1)
+            }
+            GDispose { id } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                contents.graphics_mut(id).g_dispose();
+                Ok(1)
+            }
+            GGetColor { id, x, y } => {
+                let id = graphics_id(id)?;
+                let Some(size) = graphics_size(contents, id) else { return Ok(-1) };
+                let (x, y) = (coordinate(x)?, coordinate(y)?);
+                if !in_image(x, y, size) { return Ok(-1) }
+                Ok(i64::from(contents.graphics(id).expect("created graphics").g_get_color(x, y)))
+            }
+            GClear { id, .. } | GFillRectangle { id, .. } | GSetColor { id, .. } |
+            GSetBrush { id, .. } | GSetFont { id, .. } | GSetPen { id, .. } => {
+                let id = graphics_id(id)?;
+                let Some(size) = graphics_size(contents, id) else { return Ok(0) };
+                let image = contents.graphics_mut(id);
+                match call {
+                    GClear { argb: color, .. } => image.g_clear(argb(color)?),
+                    GFillRectangle { x, y, w, h, .. } => image.g_fill_rectangle(
+                        graphics_rect(x, y, w, h)?, 0xff00_0000 | env.config.back_color.to_packed_i64() as u32,
+                    ),
+                    GSetColor { argb: color, x, y, .. } => {
+                        let color = argb(color)?;
+                        let (x, y) = (coordinate(x)?, coordinate(y)?);
+                        if !in_image(x, y, size) { return Ok(0) }
+                        image.g_set_color(color, x, y);
+                    }
+                    GSetBrush { argb: color, .. } => image.brush = Some(argb(color)?),
+                    GSetFont { name, size, .. } => {
+                        let Ok(size) = i32::try_from(size) else { return Ok(0) };
+                        if size <= 0 { return Ok(0) }
+                        image.font = Some((name, size));
+                    }
+                    GSetPen { argb: color, width, .. } => image.pen = Some((argb(color)?, coordinate(width)?)),
+                    _ => unreachable!(),
+                }
+                Ok(1)
+            }
+            GDrawSprite { id, name, x, y, size, color_matrix } => {
+                let id = graphics_id(id)?;
+                let Some((w, h)) = contents.sprite_size(&name) else { return Ok(0) };
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let dest = match size {
+                    Some((w, h)) => graphics_rect(x, y, w, h)?,
+                    None => Rect::new(coordinate(x)?, coordinate(y)?, w, h),
+                };
+                contents.draw_sprite(id, &name, dest, color_matrix.as_ref(), self.now_ms);
+                Ok(1)
+            }
+            GDrawG { id, src_id, dest_x, dest_y, dest_w, dest_h, src_x, src_y, src_w, src_h, color_matrix } => {
+                let (id, src_id) = (graphics_id(id)?, graphics_id(src_id)?);
+                if graphics_size(contents, id).is_none() || graphics_size(contents, src_id).is_none() {
+                    return Ok(0);
+                }
+                let dest = graphics_rect(dest_x, dest_y, dest_w, dest_h)?;
+                let src = graphics_rect(src_x, src_y, src_w, src_h)?;
+                contents.draw_graphics(id, src_id, dest, src, color_matrix.as_ref());
+                Ok(1)
+            }
+            GDrawGWithMask { id, src_id, mask_id, dest_x, dest_y } => {
+                let (id, src_id, mask_id) = (graphics_id(id)?, graphics_id(src_id)?, graphics_id(mask_id)?);
+                let Some((dw, dh)) = graphics_size(contents, id) else { return Ok(0) };
+                let Some((sw, sh)) = graphics_size(contents, src_id) else { return Ok(0) };
+                let (x, y) = (coordinate(dest_x)?, coordinate(dest_y)?);
+                if graphics_size(contents, mask_id) != Some((sw, sh))
+                    || x < 0 || y < 0 || x > dw - sw || y > dh - sh
+                {
+                    return Ok(0);
+                }
+                contents.draw_graphics_with_mask(id, src_id, mask_id, x, y);
+                Ok(1)
+            }
+            GSave { id, file_no } | GLoad { id, file_no } => {
+                let id = graphics_id(id)?;
+                if !(0..=i64::from(i32::MAX)).contains(&file_no) { return Ok(0) }
+                let saving = matches!(call, GSave { .. });
+                if graphics_size(contents, id).is_some() != saving { return Ok(0) }
+                let dir = save_load::resolve_sav_dir(save_base, env.config);
+                let path = dir.join(format!("img{file_no:04}.png"));
+                if saving {
+                    let saved = std::fs::create_dir_all(dir).is_ok()
+                        && contents.graphics(id).expect("created graphics").g_save_png(path).is_ok();
+                    return Ok(i64::from(saved));
+                }
+                let Ok(image) = load_image_from_path(path) else { return Ok(0) };
+                if image_size(i64::from(image.width())).is_err() || image_size(i64::from(image.height())).is_err() {
+                    return Ok(0);
+                }
+                contents.graphics_mut(id).g_create_from_image(image);
+                Ok(1)
+            }
+            SpriteCreate { name, gid, rect } => {
+                if name.is_empty() || contents.sprite_size(&name).is_some() { return Ok(0) }
+                let gid = graphics_id(gid)?;
+                let Some((w, h)) = graphics_size(contents, gid) else { return Ok(0) };
+                let rect = match rect {
+                    Some((x, y, rw, rh)) => {
+                        let rect = graphics_rect(x, y, rw, rh)?;
+                        // M1 parity: Creator.Method.cs:3465 checks only the far edge (X+W, Y+H) in [0, size].
+                        if !end_fits(x, rw, w) || !end_fits(y, rh, h) {
+                            return Err(EmueraError::code("Sprite rectangle outside graphics image"));
+                        }
+                        rect
+                    }
+                    None => Rect::new(0, 0, w, h),
+                };
+                let sprite = SpriteG::new(contents.graphics(gid).expect("created graphics"), rect);
+                contents.insert_sprite(&name, Sprite::SpriteG(sprite));
+                Ok(1)
+            }
+            SpriteCreated { name } => Ok(i64::from(contents.sprite_size(&name).is_some())),
+            SpriteDispose { name } => Ok(i64::from(
+                contents.sprite_size(&name).is_some() && contents.sprite_dispose(&name),
+            )),
+            SpriteWidth { ref name } | SpriteHeight { ref name } => {
+                let (w, h) = contents.sprite_size(name).unwrap_or_default();
+                Ok(i64::from(if matches!(call, SpriteWidth { .. }) { w } else { h }))
+            }
+            SpritePosX { ref name } | SpritePosY { ref name } => {
+                if contents.sprite_size(name).is_none() { return Ok(0) }
+                let (x, y) = *sprite_position(contents.sprite_mut(name).expect("created sprite"));
+                Ok(i64::from(if matches!(call, SpritePosX { .. }) { x } else { y }))
+            }
+            SpriteMove { ref name, x, y } | SpriteSetPos { ref name, x, y } => {
+                if contents.sprite_size(name).is_none() { return Ok(0) }
+                let (x, y) = (coordinate(x)?, coordinate(y)?);
+                let pos = sprite_position(contents.sprite_mut(name).expect("created sprite"));
+                *pos = if matches!(call, SpriteMove { .. }) {
+                    (pos.0.wrapping_add(x), pos.1.wrapping_add(y))
+                } else { (x, y) };
+                Ok(1)
+            }
+            SpriteGetColor { name, x, y } => {
+                let Some(size) = contents.sprite_size(&name) else { return Ok(-1) };
+                let (x, y) = (coordinate(x)?, coordinate(y)?);
+                if !in_image(x, y, size) { return Ok(-1) }
+                contents.sprite_get_color(&name, x, y).map(i64::from)
+            }
+            SpriteAnimeCreate { name, width, height } => {
+                if name.is_empty() || contents.sprite_size(&name).is_some() { return Ok(0) }
+                contents.insert_sprite(&name, Sprite::SpriteAnime(Animation::new(image_size(width)?, image_size(height)?)));
+                Ok(1)
+            }
+            SpriteAnimeAddFrame { name, gid, x, y, w, h, offset_x, offset_y, delay } => {
+                let gid = graphics_id(gid)?;
+                let Some((gw, gh)) = graphics_size(contents, gid) else { return Ok(0) };
+                if w <= 0 || h <= 0 || !fits_axis(x, w, gw) || !fits_axis(y, h, gh)
+                    || !(1..=i64::from(i32::MAX)).contains(&delay)
+                { return Ok(0) }
+                let epoch = contents.graphics(gid).expect("created graphics").epoch;
+                let Some(Sprite::SpriteAnime(sprite)) = contents.sprite_mut(&name) else { return Ok(0) };
+                sprite.add_frame(SpriteSource::Graphics { id: gid, epoch },
+                    graphics_rect(x, y, w, h)?, (coordinate(offset_x)?, coordinate(offset_y)?), delay as i32);
+                Ok(1)
+            }
+            CbgSetG { .. } | CbgSetSprite { .. } | CbgSetBMapG { .. } | CbgSetButtonSprite { .. } |
+            CbgClear | CbgClearButton | CbgRemoveRange { .. } | CbgRemoveBMap => self.execute_cbg(call),
+        }
+    }
+
+    fn execute_cbg(&mut self, call: GraphicsCall) -> Result<i64, EmueraError> {
+        use GraphicsCall::*;
+        let cbg = &mut *self.cbg;
+        let contents = &*self.contents;
+        match call {
+            CbgClear => cbg.clear(),
+            CbgClearButton => cbg.clear_button(),
+            CbgRemoveRange { zmin, zmax } => cbg.clear_range(zmin as i32, zmax as i32),
+            CbgRemoveBMap => cbg.clear_bmap(),
+            CbgSetBMapG { gid } => {
+                let gid = graphics_id(gid)?;
+                let Some(g) = contents.graphics(gid).filter(|g| g.is_created()) else { return Ok(0) };
+                cbg.set_button_map_with_epoch(gid, g.epoch);
+            }
+            CbgSetG { gid, x, y, zdepth } => {
+                let gid = graphics_id(gid)?;
+                let Some(g) = contents.graphics(gid).filter(|g| g.is_created()) else { return Ok(0) };
+                cbg.set_graphics_with_epoch(gid, Some(g.epoch), coordinate(x)?, coordinate(y)?, coordinate(zdepth)?)?;
+            }
+            CbgSetSprite { name, x, y, zdepth } => {
+                if contents.sprite_size(&name).is_none() { return Ok(0) }
+                cbg.set_sprite(&name, coordinate(x)?, coordinate(y)?, coordinate(zdepth)?)?;
+            }
+            CbgSetButtonSprite { button, img_n, img_b, x, y, zdepth, tooltip } => {
+                if !(0..=0xff_ffff).contains(&button) { return Ok(0) }
+                let (x, y, zdepth) = (coordinate(x)?, coordinate(y)?, coordinate(zdepth)?);
+                if zdepth == 0 { return Err(EmueraError::code("CBG zdepth 0 is reserved for text")) }
+                let normal = contents.sprite_size(&img_n).map(|_| img_n.as_str());
+                let highlighted = contents.sprite_size(&img_b).map(|_| img_b.as_str());
+                cbg.set_button_sprite(button as i32, normal, highlighted, x, y, zdepth, tooltip.as_deref())?;
+            }
+            _ => unreachable!(),
+        }
+        self.cbg_events.push(cbg_view(cbg, contents));
+        Ok(1)
+    }
+}
+
+fn fits_axis(start: i64, length: i64, size: i32) -> bool {
+    let bounds = 0..=i64::from(size);
+    bounds.contains(&start) && start.checked_add(length).is_some_and(|end| bounds.contains(&end))
+}
+
+fn end_fits(start: i64, length: i64, size: i32) -> bool {
+    let bounds = 0..=i64::from(size);
+    start.checked_add(length).is_some_and(|end| bounds.contains(&end))
+}
+
+fn cbg_view(cbg: &CbgState, contents: &ContentStore) -> CbgViewSnapshot {
+    use emuera_console::{CbgLayerKind, CbgLayerView};
+    let layers = cbg.entries().iter().filter(|entry| entry.zdepth != 0).map(|entry| {
+        let (kind, size, dest_base_pos) = if let Some(id) = entry.graphics_id {
+            let size = contents
+                .graphics(id)
+                .filter(|g| g.is_created() && entry.graphics_epoch.is_none_or(|e| g.epoch == e))
+                .and_then(|g| g.bitmap())
+                .map(|b| (b.width() as i32, b.height() as i32));
+            (CbgLayerKind::Graphics { id }, size, (0, 0))
+        } else {
+            let name = entry.sprite.clone().unwrap_or_default();
+            let size = contents.sprite_base_size(&name)
+                .or_else(|| contents.sprite_base_size(entry.highlighted_sprite.as_deref()?));
+            let pos = contents.sprite_pos(&name).unwrap_or((0, 0));
+            (CbgLayerKind::Sprite { name, button_name: entry.highlighted_sprite.clone() }, size, pos)
+        };
+        let (width, height) = size.unwrap_or_default();
+        CbgLayerView {
+            kind, x: entry.x, y: entry.y, dest_base_pos, zdepth: entry.zdepth,
+            is_button: entry.button.is_some(), button_value: entry.button.unwrap_or_default(),
+            tooltip: entry.tooltip.clone(), width, height,
+        }
+    }).collect();
+    CbgViewSnapshot { layers, has_button_map: cbg.has_active_button_map(contents) }
+}
+
 impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
+    fn call_graphics(
+        &mut self,
+        call: GraphicsCall,
+        env: &mut EvalEnv<'_>,
+    ) -> Result<i64, EmueraError> {
+        self.execute_graphics(call, env).map_err(|err| attach_pos(err, env.position.as_ref()))
+    }
+
     /// `Process.GetValue(SuperUserDefinedMethodTerm)`.
     fn call_user_method(
         &mut self,
@@ -3969,5 +4444,105 @@ fn ref_lengths(
             .and_then(|f| f.privates.get(name))
             .map(|s| s.lengths.clone())
             .ok_or_else(|| EmueraError::code(format!("参照先の変数{name}は既に解放されています"))),
+    }
+}
+
+#[cfg(test)]
+mod phase7_tests {
+    use super::*;
+    use crate::{DisplayPart, FrontendEvent, HeadlessConsole};
+
+    fn game() -> RuntimeGame {
+        let config = Config::default();
+        let constant = ConstantData::default();
+        let replace = ReplaceConfig::default();
+        RuntimeGame {
+            contents: ContentStore::default(),
+            var_data: VariableData::new(GameBase::default(), &constant, &replace),
+            idents: IdentifierDictionary::new(&config, &constant),
+            config, replace, constant,
+            program: Program::default(),
+            diag: DiagnosticSink::new(0, false),
+            rng: Sfmt19937::from_seed(1),
+            game_dir: PathBuf::from("."),
+            save_dir: None,
+            debug_mode: false,
+        }
+    }
+
+    fn eval(process: &mut Process, src: &str) -> Result<i64, EmueraError> {
+        process.with_eval_ctx(|ctx| {
+            let mut parse = ParseContext {
+                config: ctx.config,
+                constant: ctx.constant,
+                idents: ctx.idents,
+                diag: ctx.diag,
+                allow_private_vars: None,
+                position: None,
+            };
+            let expr = parse_expression_str(src, &mut parse)?;
+            eval_int(&expr, ctx)
+        })
+    }
+
+    #[test]
+    fn winapi_blocks_graphics_and_allows_sprite_queries_and_cbg_clear() {
+        let mut game = game();
+        game.config.text_drawing_mode = emuera_core::TextDrawingMode::WinApi;
+        let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+        assert_eq!(eval(&mut process, "SPRITECREATED(\"missing\")").unwrap(), 0);
+        assert_eq!(eval(&mut process, "CBGCLEAR()").unwrap(), 1);
+        assert!(eval(&mut process, "GCREATED(0)").unwrap_err().to_string().contains("WINAPI"));
+    }
+
+    #[test]
+    fn title_discards_dynamic_graphics_and_detaches_cbg_graphics() {
+        let mut process = Process::new(game(), Box::new(HeadlessConsole::new()));
+        assert_eq!(eval(&mut process, "GCREATE(1, 4, 2)").unwrap(), 1);
+        assert_eq!(eval(&mut process, "SPRITECREATE(\"image\", 1)").unwrap(), 1);
+        assert_eq!(eval(&mut process, "CBGSETG(1, 0, 0, 10)").unwrap(), 1);
+        assert_eq!(process.cbg().entries().len(), 2);
+        process.goto_title();
+        // M3 parity: CBG entries stay across GotoTitle while graphics slots become detached/uncreated.
+        assert_eq!(process.cbg().entries().len(), 2);
+        assert_eq!(eval(&mut process, "GCREATED(1)").unwrap(), 0);
+        assert_eq!(eval(&mut process, "SPRITECREATED(\"image\")").unwrap(), 0);
+    }
+
+    #[test]
+    fn headless_console_resolves_images_and_publishes_events() {
+        let mut game = game();
+        let graphics = game.contents.graphics_mut(1);
+        graphics.g_create(4, 2).unwrap();
+        let sprite = emuera_content::SpriteG::new(graphics, emuera_content::Rect::new(0, 0, 4, 2));
+        game.contents.insert_sprite("test", emuera_content::Sprite::SpriteG(sprite));
+        let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+        let mut console = HeadlessConsole::new();
+        {
+            let mut env = process.exec_env();
+            env.console = ExecConsole::Runtime(&mut console);
+            exec_ops::exec_non_flow_instruction(
+                &mut env, FunctionCode::PRINT_IMG, &InstructionArg::RawStr("test".into()),
+            ).unwrap();
+            env.console.emit_new_line();
+            exec_ops::exec_non_flow_instruction(
+                &mut env, FunctionCode::HTML_PRINT, &InstructionArg::HtmlPrint {
+                    html: Expr::Str("<img src='test'>".into()),
+                    no_newline: None,
+                },
+            ).unwrap();
+        }
+        console.emit_cbg_changed(CbgViewSnapshot::default());
+        console.emit_set_anime_timer(40);
+        assert_eq!(console.display_lines().len(), 2);
+        for line in console.display_lines() {
+            let DisplayPart::Image(image) = &line.buttons[0].parts[0] else { panic!("expected image") };
+            assert!(!image.missing);
+            assert_eq!(image.width, image.dest_h * 2);
+        }
+        assert!(console.frontend_events().ends_with(&[
+            FrontendEvent::UpdateCbg(CbgViewSnapshot::default()),
+            FrontendEvent::SetAnimeTimer(40),
+        ]));
     }
 }

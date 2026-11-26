@@ -5,7 +5,7 @@ use emuera_core::{
 };
 use emuera_data::{ConstantData, GameBase, VariableCode, VariableData};
 use emuera_script::{
-    ConsoleQuery, EvalContext, HeaderFileLoader, HeaderLoadResult, HeadlessConsoleQuery,
+    ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, GraphicsCall, UserCallArg, UserMethodInvoker, HeaderFileLoader, HeaderLoadResult, HeadlessConsoleQuery,
     IdentifierDictionary, ParseContext, Value, eval_case_match, eval_expr, eval_str_form,
     parse_case_expressions, parse_expression_str, parse_str_form_str, restructure,
 };
@@ -730,4 +730,236 @@ fn savetext_loadtext_argument_checks() {
         let msg = format!("{:?}", env.eval(src).unwrap_err());
         assert!(!msg.contains("引数の数"), "{src}: {msg}");
     }
+}
+
+#[derive(Default)]
+struct GfxRecorder {
+    calls: Vec<GraphicsCall>,
+}
+
+impl UserMethodInvoker for GfxRecorder {
+    fn call_user_method(
+        &mut self,
+        _name: &str,
+        _args: &[Option<UserCallArg>],
+        _env: &mut EvalEnv<'_>,
+    ) -> Result<Value, EmueraError> {
+        unreachable!()
+    }
+    fn get_private_var(&self, _: &str, _: &[i64], _: &EvalEnvRef<'_>) -> Result<Value, EmueraError> {
+        unreachable!()
+    }
+    fn set_private_var(
+        &mut self,
+        _: &str,
+        _: &[i64],
+        _: Value,
+        _: &mut EvalEnv<'_>,
+    ) -> Result<(), EmueraError> {
+        unreachable!()
+    }
+    fn plus_private_var(
+        &mut self,
+        _: &str,
+        _: &[i64],
+        _: i64,
+        _: &mut EvalEnv<'_>,
+    ) -> Result<i64, EmueraError> {
+        unreachable!()
+    }
+    fn private_var_lengths(&self, _: &str, _: &EvalEnvRef<'_>) -> Result<Vec<usize>, EmueraError> {
+        unreachable!()
+    }
+    fn call_graphics(
+        &mut self,
+        call: GraphicsCall,
+        _env: &mut EvalEnv<'_>,
+    ) -> Result<i64, EmueraError> {
+        self.calls.push(call);
+        Ok(7)
+    }
+}
+
+#[derive(Default)]
+struct AnimeConsole {
+    timer: Option<i32>,
+}
+impl ConsoleQuery for AnimeConsole {
+    fn set_anime_timer(&mut self, ms: i32) {
+        self.timer = Some(ms);
+    }
+    fn get_key(&self, vk: i64) -> i64 {
+        vk + 1
+    }
+    fn get_key_triggered(&self, vk: i64) -> i64 {
+        vk + 2
+    }
+}
+
+impl TestEnv {
+    fn eval_gfx(&mut self, src: &str, inv: &mut GfxRecorder) -> Result<Value, EmueraError> {
+        let mut console = HeadlessConsoleQuery::default();
+        let ast = {
+            let mut pctx = ParseContext {
+                config: &self.config,
+                constant: &self.constant,
+                idents: &self.idents,
+                diag: &mut self.diag,
+                allow_private_vars: None,
+                position: None,
+            };
+            parse_expression_str(src, &mut pctx)?
+        };
+        let mut ectx = EvalContext {
+            config: &self.config,
+            replace: &self.replace,
+            constant: &self.constant,
+            vars: &mut self.var_data,
+            rng: &mut self.rng,
+            idents: &self.idents,
+            diag: &mut self.diag,
+            console: &mut console,
+            user_methods: Some(inv),
+            current_function_key: None,
+            private_var_defs: None,
+            game_dir: Some(&self.dir),
+            position: None,
+        };
+        let folded = restructure(ast, &mut ectx)?;
+        eval_expr(&folded, &mut ectx)
+    }
+}
+
+#[test]
+fn graphics_method_arity_and_type_checks() {
+    let erh = "#DIM CM, 8, 8\r\n#DIM CM3, 2, 8, 8\r\n#DIM ONED, 8\r\n";
+    let mut env = TestEnv::new("gfx_args", Some(("g.erh", erh)));
+    let mut inv = GfxRecorder::default();
+    let ok = [
+        "GSETCOLOR(1, 0xFF0000, 2, 3)",
+        "GSETBRUSH(1, 5)",
+        "GSETFONT(1, \"f\", 12)",
+        "GSETPEN(1, 5, 2)",
+        "GDRAWSPRITE(1, \"s\")",
+        "GDRAWSPRITE(1, \"s\", 1, 2)",
+        "GDRAWSPRITE(1, \"s\", 1, 2, 3, 4)",
+        "GDRAWSPRITE(1, \"s\", 1, 2, 3, 4, CM)",
+        "GDRAWSPRITE(1, \"s\", 1, 2, 3, 4, CM3)",
+        "GDRAWG(1, 2, 0, 0, 1, 1, 0, 0, 1, 1)",
+        "GDRAWG(1, 2, 0, 0, 1, 1, 0, 0, 1, 1, CM)",
+        "GDRAWGWITHMASK(1, 2, 3, 4, 5)",
+        "SPRITECREATE(\"n\", 1)",
+        "SPRITECREATE(\"n\", 1, 0, 0, 5, 5)",
+        "CBGSETBMAPG(3)",
+        "CBGREMOVEBMAP()",
+        "CBGSETBUTTONSPRITE(1, \"a\", \"b\", 0, 0, 1)",
+        "CBGSETBUTTONSPRITE(1, \"a\", \"b\", 0, 0, 1, \"tip\")",
+    ];
+    for src in ok {
+        // CM:0:0 style whole-array references evaluate their (absent) indices lazily; use explicit windows.
+        let src = src.replace(", CM)", ", CM:0:0)").replace(", CM3)", ", CM3:0:0:0)");
+        assert_eq!(env.eval_gfx(&src, &mut inv).unwrap(), Value::Int(7), "{src}");
+    }
+    assert_eq!(inv.calls.len(), ok.len());
+    let bad = [
+        "GSETCOLOR(1, 2)",
+        "GSETBRUSH(1, 2, 3)",
+        "GSETFONT(1, \"f\")",
+        "GSETFONT(1, \"f\", 2, 3)",
+        "GSETPEN(1, 2)",
+        "GDRAWSPRITE(1, \"s\", 1)",
+        "GDRAWSPRITE(1, \"s\", 1, 2, 3)",
+        "GDRAWSPRITE(1, \"s\", , 2)",
+        "GDRAWSPRITE(1, \"s\", 1, 2, 3, 4, ONED:0)",
+        "GDRAWSPRITE(1, \"s\", 1, 2, 3, 4, 5)",
+        "GDRAWG(1, 2, 0, 0, 1, 1, 0, 0, 1)",
+        "GDRAWG(1, 2, 0, , 1, 1, 0, 0, 1, 1)",
+        "GDRAWG(1, 2, 0, 0, 1, 1, 0, 0, 1, 1, ONED:0)",
+        "GDRAWGWITHMASK(1, 2, 3, 4, 5, 6, 7)",
+        "GDRAWGWITHMASK(1, 2, 3)",
+        "SPRITECREATE(\"n\", 1, 0)",
+        "SPRITECREATE(\"n\", 1, 0, 0, 5)",
+        "SPRITECREATE(\"n\", 1, 0, , 5, 5)",
+        "CBGSETBMAPG(1, 2, 3, 4)",
+        "CBGREMOVEBMAP(1)",
+        "CBGSETBUTTONSPRITE(1, \"a\", \"b\", 0, 0)",
+        "CBGSETBUTTONSPRITE(1, \"a\", \"b\", , 0, 1)",
+        "CBGSETBUTTONSPRITE(1, \"a\", \"b\", 0, 0, 1, 2)",
+    ];
+    for src in bad {
+        let r = env.eval_gfx(src, &mut inv);
+        assert!(r.is_err() && !matches!(r, Err(EmueraError::NotImpl { .. })), "{src}: {r:?}");
+    }
+}
+
+#[test]
+fn gdrawsprite_gdrawg_color_matrix_and_restructure() {
+    let erh = "#DIM CM, 8, 8\r\n#DIM CM3, 2, 8, 8\r\n#DIM SMALL, 4, 4\r\n";
+    let mut env = TestEnv::new("gfx_cm", Some(("g.erh", erh)));
+    {
+        let Some(emuera_data::UserDefinedVarStorage::Int2D(a)) =
+            env.var_data.user_def_storage.get_mut("CM")
+        else {
+            panic!("CM must be Int2D");
+        };
+        for x in 0..5 {
+            for y in 0..5 {
+                *a.get_mut(1 + x, 2 + y).unwrap() = (x * 5 + y) as i64 * 128;
+            }
+        }
+        let Some(emuera_data::UserDefinedVarStorage::Int3D(b)) =
+            env.var_data.user_def_storage.get_mut("CM3")
+        else {
+            panic!("CM3 must be Int3D");
+        };
+        *b.get_mut(1, 3, 3).unwrap() = 256;
+        *b.get_mut(1, 7, 7).unwrap() = 512;
+    }
+    let mut inv = GfxRecorder::default();
+    env.eval_gfx("GDRAWSPRITE(1, \"s\", 1, 2, 3, 4, CM:1:2)", &mut inv).unwrap();
+    let GraphicsCall::GDrawSprite { x, y, size, color_matrix: Some(cm), .. } = &inv.calls[0] else {
+        panic!("{:?}", inv.calls[0]);
+    };
+    assert_eq!((*x, *y, *size), (1, 2, Some((3, 4))));
+    assert_eq!(cm[0][0], 0.0);
+    assert_eq!(cm[0][1], 0.5);
+    assert_eq!(cm[4][4], 12.0);
+    env.eval_gfx("GDRAWG(1, 2, 0, 0, 1, 1, 0, 0, 1, 1, CM3:1:3:3)", &mut inv).unwrap();
+    let GraphicsCall::GDrawG { color_matrix: Some(cm), .. } = &inv.calls[1] else {
+        panic!();
+    };
+    assert_eq!(cm[0][0], 1.0);
+    assert_eq!(cm[4][4], 2.0);
+    // Out of range windows are rejected
+    assert!(env.eval_gfx("GDRAWSPRITE(1, \"s\", 0, 0, 1, 1, CM:4:0)", &mut inv).is_err());
+    assert!(env.eval_gfx("GDRAWSPRITE(1, \"s\", 0, 0, 1, 1, CM:0:4)", &mut inv).is_err());
+    assert!(env.eval_gfx("GDRAWSPRITE(1, \"s\", 0, 0, 1, 1, SMALL:0:0)", &mut inv).is_err());
+    assert!(env.eval_gfx("GDRAWSPRITE(1, \"s\", 0, 0, 1, 1, CM3:2:0:0)", &mut inv).is_err());
+    assert!(env.eval_gfx("GDRAWSPRITE(1, \"s\", 0, 0, 1, 1, CM3:0:4:0)", &mut inv).is_err());
+    assert_eq!(inv.calls.len(), 2);
+    env.eval_gfx("GDRAWSPRITE(1, \"s\")", &mut inv).unwrap();
+    assert!(matches!(
+        &inv.calls[2],
+        GraphicsCall::GDrawSprite { x: 0, y: 0, size: None, color_matrix: None, .. }
+    ));
+}
+
+#[test]
+fn anime_timer_and_key_methods() {
+    let mut env = TestEnv::new("anime", None);
+    let mut con = AnimeConsole::default();
+    assert_eq!(env.eval_with_console("SETANIMETIMER(16)", &mut con).unwrap(), Value::Int(1));
+    assert_eq!(con.timer, Some(16));
+    assert_eq!(env.eval_with_console("SETANIMETIMER(-5)", &mut con).unwrap(), Value::Int(1));
+    assert_eq!(con.timer, Some(-5));
+    assert!(env.eval_with_console("SETANIMETIMER(32768)", &mut con).is_err());
+    assert!(env.eval_with_console("SETANIMETIMER(-2147483649)", &mut con).is_err());
+    assert_eq!(con.timer, Some(-5));
+    assert_eq!(env.eval_with_console("GETKEY(10)", &mut con).unwrap(), Value::Int(11));
+    assert_eq!(env.eval_with_console("GETKEYTRIGGERED(10)", &mut con).unwrap(), Value::Int(12));
+    assert_eq!(env.eval_int("GETKEY(10)"), 0);
+    assert!(matches!(
+        env.eval("SPRITECREATE(\"n\", 1)"),
+        Err(EmueraError::NotImpl { .. })
+    ));
 }

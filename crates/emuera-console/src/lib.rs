@@ -18,8 +18,9 @@ pub use button_parser::{ButtonPrimitive, split, split_button};
 pub use console::VirtualConsole;
 pub use measure::{MonospaceStringMeasure, StringMeasure};
 pub use parts::{
-    ButtonValue, DisplayButton, DisplayLine, DisplayPart, FrontendEvent, ImagePart, ShapeKind,
-    ShapePart, StyledStringPart, color_to_html_string,
+    ButtonValue, CbgLayerKind, CbgLayerView, CbgViewSnapshot, DisplayButton, DisplayLine,
+    DisplayPart, FrontendEvent, ImagePart, ShapeKind, ShapePart, SpriteLookup, StyledStringPart,
+    color_to_html_string,
 };
 pub use style::{
     ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle, TooltipSettings,

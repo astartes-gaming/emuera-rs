@@ -10,6 +10,7 @@ use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::value::{EvalContext, Value, ValueType};
 use emuera_core::EmueraError;
+pub use crate::value::{ColorMatrix, GraphicsCall};
 use id::BuiltinMethodId;
 
 pub fn check_builtin_args(

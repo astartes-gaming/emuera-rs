@@ -175,8 +175,14 @@ pub(crate) fn exec_non_flow_instruction(
         }
         RESETCOLOR => env.console.emit_reset_color(),
         RESETBGCOLOR => env.console.emit_reset_bg_color(),
-        FONTBOLD => env.console.emit_set_font_style(env.console.font_style() | 1),
-        FONTITALIC => env.console.emit_set_font_style(env.console.font_style() | 2),
+        FONTBOLD => {
+            let style = env.console.font_style() | 1;
+            env.console.emit_set_font_style(style);
+        }
+        FONTITALIC => {
+            let style = env.console.font_style() | 2;
+            env.console.emit_set_font_style(style);
+        }
         FONTREGULAR => env.console.emit_set_font_style(0),
         FONTSTYLE => {
             let style = ints(env, arg)?.first().copied().unwrap_or(0) & 0xf;
@@ -370,12 +376,28 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
             let (html, no_newline) = env.with_eval_ctx(position(env), |ctx| {
                 Ok::<_, EmueraError>((emuera_script::eval_str(html, ctx)?, no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
             })?;
-            env.console.emit_print_html(&html, no_newline)?;
+            let contents = &*env.contents;
+            match &mut env.console {
+                crate::console::ExecConsole::Runtime(console) => console.print_html_with_sprites(
+                    &html, no_newline, Some(&crate::console::ContentSprites(contents)),
+                )?,
+                crate::console::ExecConsole::Query(console) => console.emit_print_html_with_lookup(
+                    &html, no_newline, Some(&|s| contents.sprite_base_size(s)),
+                )?,
+            }
         }
         (PRINT_IMG | DRAWLINEFORM | CUSTOMDRAWLINE | REUSELASTLINE, _) => {
             let s = text(env, arg)?;
+            let contents = &*env.contents;
             match code {
-                PRINT_IMG => env.console.emit_print_img(&s),
+                PRINT_IMG => match &mut env.console {
+                    crate::console::ExecConsole::Runtime(console) => console.print_img_with_sprites(
+                        &s, Some(&crate::console::ContentSprites(contents)),
+                    ),
+                    crate::console::ExecConsole::Query(console) => console.emit_print_img_with_lookup(
+                        &s, Some(&|name| contents.sprite_base_size(name)),
+                    ),
+                },
                 DRAWLINEFORM | CUSTOMDRAWLINE => {
                     env.console.emit_draw_custom_line(&s, env.config)?;
                     env.console.emit_new_line();
@@ -719,7 +741,11 @@ mod tests {
             idents: &idents,
             program: &Program::default(),
             diag: &mut DiagnosticSink::new(0, false),
-            console: &mut console,
+            console: crate::console::ExecConsole::Runtime(&mut console),
+            contents: &mut emuera_content::ContentStore::default(),
+            cbg: &mut emuera_content::CbgState::default(),
+            cbg_events: &mut Vec::new(),
+            now_ms: 0,
             state: &mut state,
             game_dir: Path::new("."),
             save_dir: None,

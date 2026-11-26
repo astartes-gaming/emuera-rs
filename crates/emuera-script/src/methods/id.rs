@@ -225,7 +225,7 @@ define_builtin_methods! {
     (GDispose, "GDISPOSE", Int, false, false),
     (GClear, "GCLEAR", Int, false, false),
     (GFillRectangle, "GFILLRECTANGLE", Int, false, false),
-    (GDrawSprite, "GDRAWSPRITE", Int, false, false),
+    (GDrawSprite, "GDRAWSPRITE", Int, false, true),
     (GSetColor, "GSETCOLOR", Int, false, false),
     (GDrawG, "GDRAWG", Int, false, true),
     (GDrawGWithMask, "GDRAWGWITHMASK", Int, false, false),
