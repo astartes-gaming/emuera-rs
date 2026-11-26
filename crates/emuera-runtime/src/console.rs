@@ -1,6 +1,7 @@
 //! Console and input-request model (`InputRequest.cs`, `EmueraConsole.cs` without any GUI).
 
-use emuera_core::{Config, EmueraError, ScriptPosition, encode_era_str, strlen_lang};
+use emuera_console::{DisplayLine, DisplayLineAlignment, FrontendEvent, TooltipSettings, VirtualConsole};
+use emuera_core::{Config, EmueraError, ReplaceConfig, RgbColor, ScriptPosition, strlen_lang};
 use emuera_script::{ConsoleQuery, TextAlignment};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -171,7 +172,7 @@ pub trait RuntimeConsole: ConsoleQuery {
     fn print(&mut self, text: &str);
     fn print_plain(&mut self, text: &str);
     fn print_single_line(&mut self, text: &str);
-    fn print_html(&mut self, html: &str, no_newline: bool);
+    fn print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError>;
     fn print_img(&mut self, name: &str);
     fn print_shape(&mut self, kind: &str, params: &[i32]);
     fn print_temporary_line(&mut self, text: &str);
@@ -179,7 +180,7 @@ pub trait RuntimeConsole: ConsoleQuery {
     /// `PRINTC` / `PRINTLC`: pads to `config.print_c_length` and wraps every `print_c_per_line`.
     fn print_c(&mut self, text: &str, right_align: bool, config: &Config);
     fn draw_line(&mut self, config: &Config);
-    fn draw_custom_line(&mut self, pattern: &str, config: &Config);
+    fn draw_custom_line(&mut self, pattern: &str, config: &Config) -> Result<(), EmueraError>;
     fn set_draw_line_str(&mut self, s: Option<String>);
     fn print_button(&mut self, text: &str, value: ButtonValue);
     fn clear_display(&mut self);
@@ -203,11 +204,24 @@ pub trait RuntimeConsole: ConsoleQuery {
     fn last_line_is_temporary(&self) -> bool {
         false
     }
+    /// Applies a fresh config snapshot (front ends with a layout engine override this).
+    fn configure(&mut self, _config: &Config, _replace: &ReplaceConfig) {}
+    /// Advances button generation state when entering a wait for input (`EmueraConsole.newGeneration`).
+    fn on_wait_input(&mut self, _req: &InputRequest) {}
+    /// `PRINTBUTTONC` / `PRINTBUTTONLC`: pads to `print_c_length` then prints the button.
+    fn print_button_c(&mut self, text: &str, value: ButtonValue, right_align: bool, config: &Config) {
+        let pad = (config.print_c_length.max(0) as usize)
+            .saturating_sub(strlen_lang(text, config.use_language));
+        let padding = " ".repeat(pad);
+        let s = if right_align { padding + text } else { text.to_string() + &padding };
+        self.print_button(&s, value);
+    }
 }
 
 /// In-memory console used by tests, the CLI and headless runs.
 #[derive(Debug, Clone)]
 pub struct HeadlessConsole {
+    inner: VirtualConsole,
     /// Completed lines.
     pub lines: Vec<String>,
     /// Line currently being built.
@@ -235,7 +249,10 @@ pub struct HeadlessConsole {
 
 impl Default for HeadlessConsole {
     fn default() -> Self {
+        let inner = VirtualConsole::new();
+        let tooltip = *inner.tooltip();
         Self {
+            inner,
             lines: Vec::new(),
             current_line: String::new(),
             events: Vec::new(),
@@ -251,10 +268,10 @@ impl Default for HeadlessConsole {
             is_skip: false,
             use_user_style: false,
             use_set_color_style: true,
-            tooltip_fg: 0,
-            tooltip_bg: 0xFFFFFF,
-            tooltip_delay: 0,
-            tooltip_duration: 0,
+            tooltip_fg: tooltip.fore_color.to_packed_i64(),
+            tooltip_bg: tooltip.back_color.to_packed_i64(),
+            tooltip_delay: tooltip.delay_ms,
+            tooltip_duration: tooltip.duration_ms,
             temporary_line: None,
             last_line_is_temporary: false,
         }
@@ -269,6 +286,129 @@ impl HeadlessConsole {
     pub fn with_echo(mut self, echo: bool) -> Self {
         self.echo_stdout = echo;
         self
+    }
+
+    pub fn virtual_console(&self) -> &VirtualConsole {
+        &self.inner
+    }
+
+    pub fn virtual_console_mut(&mut self) -> &mut VirtualConsole {
+        &mut self.inner
+    }
+
+    pub fn display_lines(&self) -> &[DisplayLine] {
+        self.inner.display_lines()
+    }
+
+    pub fn frontend_events(&self) -> &[FrontendEvent] {
+        self.inner.frontend_events()
+    }
+
+    pub fn take_frontend_events(&mut self) -> Vec<FrontendEvent> {
+        self.inner.take_frontend_events()
+    }
+
+    pub fn tooltip(&self) -> &TooltipSettings {
+        self.inner.tooltip()
+    }
+
+    fn sync_style(&mut self) {
+        match self.style.fore_color {
+            Some(color) => self.inner.set_color(rgb(color)),
+            None => self.inner.reset_color(),
+        }
+        match self.style.back_color {
+            Some(color) if self.inner.bg_color() != rgb(color) => self.inner.set_bg_color(rgb(color)),
+            None if self.inner.bg_color() != self.inner.config().back_color => self.inner.reset_bg_color(),
+            _ => {}
+        }
+        let focus = self.style.focus_color.map_or(self.inner.config().focus_color, rgb);
+        self.inner.set_focus_color(focus);
+        if self.inner.style().font_name.as_deref() != self.style.font_name.as_deref() {
+            self.inner.set_font_name(self.style.font_name.as_deref());
+        }
+        self.inner.set_font_style(self.style.font_style);
+        self.inner.set_alignment(match self.style.align {
+            ConsoleAlign::Left => DisplayLineAlignment::Left,
+            ConsoleAlign::Center => DisplayLineAlignment::Center,
+            ConsoleAlign::Right => DisplayLineAlignment::Right,
+        });
+        self.inner.set_redraw(self.style.redraw);
+        self.inner.set_use_user_style(self.use_user_style);
+        self.inner.set_use_set_color_style(self.use_set_color_style);
+    }
+
+    fn sync_output(&mut self) {
+        self.lines = self.inner.plain_lines();
+        self.current_line = if self.inner.line_is_empty() {
+            String::new()
+        } else {
+            self.lines.pop().unwrap_or_default()
+        };
+        self.last_line_is_temporary = self.inner.last_line_is_temporary();
+        self.temporary_line = self.last_line_is_temporary.then(|| self.lines.last().cloned()).flatten();
+    }
+
+    fn record_print(&mut self, text: &str) {
+        self.events.push(OutputEvent::Print(text.to_string()));
+        if self.echo_stdout {
+            print!("{text}");
+        }
+    }
+
+    fn record_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.record_print(text);
+        if text.contains('\n') {
+            self.print_c_col = 0;
+            self.sync_output();
+        } else {
+            self.current_line.push_str(text);
+        }
+    }
+
+    fn padded_column(&self, text: &str, right_align: bool) -> String {
+        let config = self.inner.config();
+        let width = config.print_c_length.max(0) as usize;
+        let len = strlen_lang(text, config.use_language);
+        let padding = " ".repeat((width + usize::from(!right_align)).saturating_sub(len));
+        if right_align {
+            padding + text
+        } else {
+            text.to_string() + &padding
+        }
+    }
+
+    fn record_button(&mut self, text: &str, value: ButtonValue) {
+        self.events.push(OutputEvent::Button {
+            text: text.to_string(),
+            value,
+        });
+        if self.echo_stdout {
+            print!("{text}");
+        }
+    }
+
+    fn record_column(&mut self) {
+        self.sync_output();
+    }
+
+    fn record_new_line(&mut self) {
+        self.print_c_col = 0;
+        self.events.push(OutputEvent::NewLine);
+        if self.echo_stdout {
+            println!();
+        }
+    }
+
+    fn record_bar(&mut self, bar: String) {
+        if self.echo_stdout {
+            print!("{bar}");
+        }
+        self.events.push(OutputEvent::DrawLine(bar));
+        self.sync_output();
     }
 
     /// All text so far (completed lines plus the pending partial line), `\n`-joined.
@@ -290,12 +430,19 @@ impl HeadlessConsole {
         if !self.current_line.is_empty() {
             out.push(std::mem::take(&mut self.current_line));
         }
+        self.inner.take_all_text();
         self.events.clear();
         self.print_c_col = 0;
+        self.temporary_line = None;
+        self.last_line_is_temporary = false;
         out
     }
 
     pub fn reset(&mut self) {
+        self.inner.take_all_text();
+        self.inner.debug_clear();
+        self.inner.take_frontend_events();
+        self.last_line_is_temporary = false;
         self.lines.clear();
         self.current_line.clear();
         self.events.clear();
@@ -305,9 +452,13 @@ impl HeadlessConsole {
     }
 }
 
+fn rgb(color: i64) -> RgbColor {
+    RgbColor::new((color >> 16) as u8, (color >> 8) as u8, color as u8)
+}
+
 impl ConsoleQuery for HeadlessConsole {
     fn line_count(&self) -> i64 {
-        self.lines.len() as i64
+        self.inner.logical_line_count() as i64
     }
 
     fn is_timeout(&self) -> i64 {
@@ -323,12 +474,17 @@ impl ConsoleQuery for HeadlessConsole {
     }
 
     fn set_window_title(&mut self, title: &str) {
+        self.inner.set_title(title);
         self.window_title = Some(title.to_string());
         self.events.push(OutputEvent::SetTitle(title.to_string()));
     }
 
     fn draw_line_str(&self) -> Option<&str> {
         self.draw_line_str.as_deref()
+    }
+
+    fn get_st_bar(&self, pattern: &str, _config: &Config) -> String {
+        self.inner.get_st_bar(pattern)
     }
 
     fn color(&self, config: &Config) -> i64 {
@@ -369,22 +525,21 @@ impl ConsoleQuery for HeadlessConsole {
     }
 
     fn line_is_empty(&self) -> bool {
-        self.current_line.is_empty()
+        self.inner.line_is_empty()
     }
 
     fn html_get_printed_str(&self, line_no: i64) -> Result<String, EmueraError> {
-        if line_no < 0 {
-            return Ok(String::new());
-        }
-        let idx = self.lines.len().checked_sub(1 + line_no as usize);
-        Ok(idx
-            .and_then(|i| self.lines.get(i))
-            .cloned()
-            .unwrap_or_default())
+        self.inner.html_get_printed_str(line_no)
     }
 
     fn html_pop_printing_str(&mut self) -> Result<String, EmueraError> {
-        Ok(std::mem::take(&mut self.current_line))
+        let had_pending_output = !self.inner.line_is_empty();
+        let result = self.inner.html_pop_printing_str();
+        if had_pending_output {
+            self.print_c_col = 0;
+        }
+        self.sync_output();
+        result
     }
 
     fn current_file(&self) -> &str {
@@ -411,8 +566,8 @@ impl ConsoleQuery for HeadlessConsole {
         RuntimeConsole::print_single_line(self, text);
     }
 
-    fn emit_print_html(&mut self, html: &str, no_newline: bool) {
-        RuntimeConsole::print_html(self, html, no_newline);
+    fn emit_print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError> {
+        RuntimeConsole::print_html(self, html, no_newline)
     }
 
     fn emit_print_img(&mut self, name: &str) {
@@ -439,8 +594,20 @@ impl ConsoleQuery for HeadlessConsole {
         RuntimeConsole::draw_line(self, config);
     }
 
-    fn emit_draw_custom_line(&mut self, pattern: &str, config: &Config) {
-        RuntimeConsole::draw_custom_line(self, pattern, config);
+    fn emit_draw_custom_line(&mut self, pattern: &str, config: &Config) -> Result<(), EmueraError> {
+        RuntimeConsole::draw_custom_line(self, pattern, config)
+    }
+
+    fn emit_print_button_c_int(&mut self, text: &str, value: i64, right_align: bool, config: &Config) {
+        RuntimeConsole::print_button_c(self, text, ButtonValue::Int(value), right_align, config);
+    }
+
+    fn emit_print_button_c_str(&mut self, text: &str, value: &str, right_align: bool, config: &Config) {
+        RuntimeConsole::print_button_c(self, text, ButtonValue::Str(value.to_string()), right_align, config);
+    }
+
+    fn last_line_is_empty(&self) -> bool {
+        self.inner.last_line_is_empty()
     }
 
     fn emit_set_draw_line_str(&mut self, s: Option<String>) {
@@ -481,30 +648,37 @@ impl ConsoleQuery for HeadlessConsole {
 
     fn emit_set_color(&mut self, color: i64) {
         self.style.fore_color = Some(color);
+        self.sync_style();
     }
 
     fn emit_reset_color(&mut self) {
         self.style.fore_color = None;
+        self.sync_style();
     }
 
     fn emit_set_bg_color(&mut self, color: i64) {
         self.style.back_color = Some(color);
+        self.inner.set_bg_color(rgb(color));
     }
 
     fn emit_reset_bg_color(&mut self) {
         self.style.back_color = None;
+        self.inner.reset_bg_color();
     }
 
     fn emit_set_focus_color(&mut self, color: i64) {
         self.style.focus_color = Some(color);
+        self.sync_style();
     }
 
     fn emit_set_font(&mut self, name: Option<&str>) {
         self.style.font_name = name.filter(|s| !s.is_empty()).map(ToString::to_string);
+        self.sync_style();
     }
 
     fn emit_set_font_style(&mut self, style: i64) {
         self.style.font_style = style;
+        self.sync_style();
     }
 
     fn emit_set_alignment(&mut self, align: TextAlignment) {
@@ -513,10 +687,12 @@ impl ConsoleQuery for HeadlessConsole {
             TextAlignment::Center => ConsoleAlign::Center,
             TextAlignment::Right => ConsoleAlign::Right,
         };
+        self.sync_style();
     }
 
     fn emit_set_redraw(&mut self, redraw: bool) {
         self.style.redraw = redraw;
+        self.sync_style();
     }
 
     fn emit_reset_style(&mut self) {
@@ -571,159 +747,160 @@ impl RuntimeConsole for HeadlessConsole {
     }
 
     fn print(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.last_line_is_temporary = false;
-        self.current_line.push_str(text);
-        self.events.push(OutputEvent::Print(text.to_string()));
-        if self.echo_stdout {
-            print!("{text}");
-        }
+        self.sync_style();
+        self.inner.print(text);
+        self.record_text(text);
     }
 
     fn print_plain(&mut self, text: &str) {
-        self.print(text);
+        self.sync_style();
+        self.inner.print_plain(text);
+        self.record_text(text);
     }
 
     fn print_single_line(&mut self, text: &str) {
-        self.print(text);
-        self.new_line();
+        self.sync_style();
+        self.inner.print_single_line(text);
+        if !text.is_empty() {
+            self.record_print(text);
+        }
+        self.record_new_line();
+        self.sync_output();
     }
 
-    fn print_html(&mut self, html: &str, no_newline: bool) {
-        self.last_line_is_temporary = false;
-        if !html.is_empty() {
-            self.current_line.push_str(html);
-        }
+    fn print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError> {
+        self.sync_style();
+        self.inner.print_html(html, no_newline)?;
         self.events.push(OutputEvent::Html(html.to_string()));
         if self.echo_stdout && !html.is_empty() {
             print!("{html}");
         }
-        if !no_newline {
-            self.new_line();
+        if !no_newline && !html.is_empty() {
+            self.record_new_line();
         }
+        self.sync_output();
+        Ok(())
     }
 
     fn print_img(&mut self, name: &str) {
+        self.sync_style();
+        self.inner.print_img(name);
         self.events.push(OutputEvent::Image(name.to_string()));
+        self.sync_output();
     }
 
     fn print_shape(&mut self, kind: &str, params: &[i32]) {
+        self.sync_style();
+        self.inner.print_shape(kind, params);
         self.events.push(OutputEvent::Shape {
             kind: kind.to_string(),
             params: params.to_vec(),
         });
+        self.sync_output();
     }
 
     fn print_temporary_line(&mut self, text: &str) {
-        self.last_line_is_temporary = true;
-        self.temporary_line = Some(text.to_string());
-        self.current_line = text.to_string();
-        self.events
-            .push(OutputEvent::TemporaryLine(text.to_string()));
+        self.sync_style();
+        self.inner.print_temporary_line(text);
+        self.events.push(OutputEvent::TemporaryLine(text.to_string()));
+        self.sync_output();
     }
 
     fn new_line(&mut self) {
-        self.last_line_is_temporary = false;
-        let line = std::mem::take(&mut self.current_line);
-        self.lines.push(line);
-        self.print_c_col = 0;
-        self.events.push(OutputEvent::NewLine);
-        if self.echo_stdout {
-            println!();
-        }
+        self.sync_style();
+        self.inner.new_line();
+        self.record_new_line();
+        self.sync_output();
     }
 
-    fn print_c(&mut self, text: &str, right_align: bool, config: &Config) {
+    fn print_c(&mut self, text: &str, right_align: bool, _config: &Config) {
         if text.is_empty() {
             return;
         }
-        let width = config.print_c_length.max(0) as usize;
-        let len = strlen_lang(text, config.use_language);
-        let padded = if right_align && len < width {
-            format!("{}{text}", " ".repeat(width - len))
-        } else if !right_align && len < width + 1 {
-            format!("{text}{}", " ".repeat(width + 1 - len))
-        } else {
-            text.to_string()
-        };
-        self.print(&padded);
-        self.print_c_col += 1;
-        if config.print_c_per_line > 0 && self.print_c_col >= config.print_c_per_line {
-            self.new_line();
-        }
+        self.sync_style();
+        let padded = self.padded_column(text, right_align);
+        self.inner.print_c(text, right_align);
+        self.record_print(&padded);
+        self.record_column();
     }
 
-    fn draw_line(&mut self, config: &Config) {
-        let pat = self
-            .draw_line_str
-            .clone()
-            .unwrap_or_else(|| ConsoleQuery::get_st_bar(self, "-", config));
-        self.draw_custom_line(&pat, config);
+    fn draw_line(&mut self, _config: &Config) {
+        self.sync_style();
+        let bar = self.inner.draw_line_str().map_or_else(
+            || self.inner.get_st_bar(&self.inner.config().draw_line_string),
+            str::to_owned,
+        );
+        self.inner.print_bar();
+        self.record_bar(bar);
     }
 
-    fn draw_custom_line(&mut self, pattern: &str, config: &Config) {
-        self.last_line_is_temporary = false;
-        if !self.current_line.is_empty() {
-            self.new_line();
-        }
-        let bar = if pattern.is_empty() {
-            String::new()
-        } else {
-            ConsoleQuery::get_st_bar(self, pattern, config)
-        };
-        self.lines.push(bar.clone());
-        self.events.push(OutputEvent::DrawLine(bar.clone()));
-        if self.echo_stdout {
-            println!("{bar}");
-        }
+    fn draw_custom_line(&mut self, pattern: &str, _config: &Config) -> Result<(), EmueraError> {
+        self.sync_style();
+        let bar = self.inner.get_st_bar(pattern);
+        self.inner.print_custom_bar(pattern)?;
+        self.record_bar(bar);
+        Ok(())
     }
 
     fn set_draw_line_str(&mut self, s: Option<String>) {
-        self.draw_line_str = s;
+        self.inner.set_st_bar(s);
+        self.draw_line_str = self.inner.draw_line_str().map(str::to_owned);
     }
 
     fn print_button(&mut self, text: &str, value: ButtonValue) {
-        self.last_line_is_temporary = false;
-        self.current_line.push_str(text);
-        self.events.push(OutputEvent::Button {
-            text: text.to_string(),
-            value,
-        });
-        if self.echo_stdout {
-            print!("{text}");
+        self.sync_style();
+        match &value {
+            ButtonValue::Int(n) => self.inner.print_button_int(text, *n),
+            ButtonValue::Str(s) => self.inner.print_button_str(text, s),
         }
+        self.record_button(text, value);
+        self.sync_output();
+    }
+
+    fn print_button_c(&mut self, text: &str, value: ButtonValue, right_align: bool, _config: &Config) {
+        if text.is_empty() {
+            return;
+        }
+        self.sync_style();
+        let padded = self.padded_column(text, right_align);
+        match &value {
+            ButtonValue::Int(n) => self.inner.print_button_c_int(text, *n, right_align),
+            ButtonValue::Str(s) => self.inner.print_button_c_str(text, s, right_align),
+        }
+        self.record_button(&padded, value);
+        self.record_column();
     }
 
     fn clear_display(&mut self) {
-        self.last_line_is_temporary = false;
-        self.lines.clear();
-        self.current_line.clear();
+        self.inner.clear_display();
+        self.sync_output();
         self.events.push(OutputEvent::ClearDisplay);
     }
 
     fn clear_lines(&mut self, count: usize) {
-        self.last_line_is_temporary = false;
-        let keep = self.lines.len().saturating_sub(count);
-        self.lines.truncate(keep);
+        self.inner.delete_line(count);
+        self.sync_output();
         self.events.push(OutputEvent::ClearLines(count));
     }
 
     fn clear_text_box(&mut self) {
+        self.inner.clear_text_box();
         self.events.push(OutputEvent::ClearTextBox);
     }
 
     fn debug_print(&mut self, text: &str) {
-        self.debug_lines.push(text.to_string());
+        self.inner.debug_print(text);
+        self.debug_lines = self.inner.debug_lines().to_vec();
         self.events.push(OutputEvent::Debug(text.to_string()));
     }
 
     fn debug_new_line(&mut self) {
-        self.debug_lines.push(String::new());
+        self.inner.debug_new_line();
+        self.debug_lines = self.inner.debug_lines().to_vec();
     }
 
     fn debug_clear(&mut self) {
+        self.inner.debug_clear();
         self.debug_lines.clear();
         self.events.push(OutputEvent::DebugClear);
     }
@@ -740,14 +917,18 @@ impl RuntimeConsole for HeadlessConsole {
         self.style = ConsoleStyleState::default();
         self.use_user_style = false;
         self.use_set_color_style = true;
+        self.inner.reset_style();
+        self.sync_style();
     }
 
     fn set_use_user_style(&mut self, v: bool) {
         self.use_user_style = v;
+        self.inner.set_use_user_style(v);
     }
 
     fn set_use_set_color_style(&mut self, v: bool) {
         self.use_set_color_style = v;
+        self.inner.set_use_set_color_style(v);
     }
 
     fn set_is_timeout(&mut self, timeout: bool) {
@@ -761,14 +942,17 @@ impl RuntimeConsole for HeadlessConsole {
     fn set_tooltip_color(&mut self, fg: i64, bg: i64) {
         self.tooltip_fg = fg;
         self.tooltip_bg = bg;
+        self.inner.set_tooltip_color(rgb(fg), rgb(bg));
     }
 
     fn set_tooltip_delay(&mut self, ms: i32) {
         self.tooltip_delay = ms;
+        self.inner.set_tooltip_delay(ms);
     }
 
     fn set_tooltip_duration(&mut self, ms: i32) {
         self.tooltip_duration = ms;
+        self.inner.set_tooltip_duration(ms);
     }
 
     fn set_position(&mut self, position: Option<ScriptPosition>, function: &str) {
@@ -780,24 +964,24 @@ impl RuntimeConsole for HeadlessConsole {
     fn output_log(
         &self,
         path: &Path,
-        _hide_info: bool,
+        hide_info: bool,
         config: &Config,
     ) -> Result<bool, EmueraError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| EmueraError::exe(e.to_string()))?;
-        }
-        let mut text = self.lines.join("\n");
-        if !self.current_line.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&self.current_line);
-        }
-        let bytes = encode_era_str(&text, config.system_save_in_utf8, config.use_language);
-        match std::fs::write(path, bytes) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        }
+        self.inner.output_log(path, hide_info, config)
+    }
+
+    fn configure(&mut self, config: &Config, replace: &ReplaceConfig) {
+        self.inner.configure(config, replace);
+        self.draw_line_str = self.inner.draw_line_str().map(str::to_owned);
+        self.sync_style();
+    }
+
+    fn on_wait_input(&mut self, req: &InputRequest) {
+        let is_int = matches!(req.input_type, InputType::IntValue | InputType::IntButton);
+        let is_str = req.input_type == InputType::StrValue;
+        let line = self.position.as_ref().map(|p| (p.filename.clone(), p.line_no));
+        self.inner
+            .new_generation(req.need_value, is_int, is_str, line);
     }
 
     fn last_line_is_temporary(&self) -> bool {

@@ -93,6 +93,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "emuera-console"
+version = "0.1.0"
+dependencies = [
+ "emuera-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "emuera-core"
 version = "0.1.0"
 dependencies = [
@@ -115,6 +125,7 @@ name = "emuera-runtime"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "emuera-console",
  "emuera-core",
  "emuera-data",
  "emuera-script",

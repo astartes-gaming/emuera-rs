@@ -1,0 +1,1685 @@
+//! HTML printing (`HtmlManager.cs`).
+//!
+//! Faithful port of Emuera 1.824's "pseudo HTML": `Escape`, `Unescape`, `HtmlTagSplit`,
+//! `Html2PlainText`, `Html2DisplayLine` (with `tagAnalyze`, `cssToButton`,
+//! `stringToColorInt32`) and `DisplayLine2Html`.
+//!
+//! Attribute lists are tokenised with the real [`LexicalAnalyzer`] (macros off,
+//! assignment and single-quoted strings allowed) exactly like the C# code, so quoting and
+//! `\` escapes inside attribute values behave the same.
+
+use crate::buffer::buttons_to_display_lines;
+use crate::measure::StringMeasure;
+use crate::parts::{DisplayButton, DisplayLine, DisplayPart, ImagePart, ShapePart, StyledStringPart};
+use crate::style::{ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle};
+use emuera_core::lexer::NoMacros;
+use emuera_core::{
+    EmueraError, LexAnalyzeFlag, LexEndWith, LexOptions, LexicalAnalyzer, OperatorCode,
+    RgbColor, StringStream, Word, WordCollection, lookup_named_color,
+};
+
+// ---------------------------------------------------------------------------
+// .NET number parsing helpers
+// ---------------------------------------------------------------------------
+
+/// .NET `char.IsWhiteSpace` subset accepted by `NumberStyles.Integer`.
+fn is_dotnet_number_space(c: char) -> bool {
+    matches!(c, '\u{9}'..='\u{D}' | ' ')
+}
+
+/// `Int64.TryParse` / `Int32.TryParse` with `NumberStyles.Integer`: surrounding whitespace,
+/// optional leading sign, decimal digits, range-checked against `[min, max]`.
+fn dotnet_try_parse(s: &str, min: i128, max: i128) -> Option<i128> {
+    let t = s.trim_matches(is_dotnet_number_space);
+    let (neg, digits) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i128 = 0;
+    for b in digits.bytes() {
+        v = v.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+        if v > max - min {
+            return None;
+        }
+    }
+    let v = if neg { -v } else { v };
+    (min..=max).contains(&v).then_some(v)
+}
+
+/// `int.TryParse(s, out int)`.
+fn dotnet_i32_try_parse(s: &str) -> Option<i32> {
+    dotnet_try_parse(s, i128::from(i32::MIN), i128::from(i32::MAX)).map(|v| v as i32)
+}
+
+/// `Int64.TryParse(s, out long)`.
+fn dotnet_i64_try_parse(s: &str) -> Option<i64> {
+    dotnet_try_parse(s, i128::from(i64::MIN), i128::from(i64::MAX)).map(|v| v as i64)
+}
+
+/// `Convert.ToInt32(s, radix)` for radix 10 or 16 (`ParseNumbers.StringToInt`, `IsTight`):
+/// no whitespace, optional sign (`-` only in base 10), optional `0x` prefix in base 16,
+/// base-16 values are parsed as `u32` and reinterpreted as `i32`. `None` = exception.
+fn convert_to_int32(s: &str, radix: u32) -> Option<i32> {
+    let mut rest = s;
+    let mut neg = false;
+    if let Some(r) = rest.strip_prefix('-') {
+        if radix != 10 {
+            return None;
+        }
+        neg = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('+') {
+        rest = r;
+    }
+    if radix == 16 && rest.len() >= 2 && (rest.starts_with("0x") || rest.starts_with("0X")) {
+        rest = &rest[2..];
+    }
+    if rest.is_empty() || !rest.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    if radix == 16 {
+        let v = u32::from_str_radix(rest, 16).ok()?;
+        Some(v as i32)
+    } else {
+        let v = rest.parse::<i64>().ok()?;
+        let v = if neg { -v } else { v };
+        i32::try_from(v).ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Escape / Unescape / split / plain text
+// ---------------------------------------------------------------------------
+
+/// `HtmlManager.Escape`: `& > < " '` become `&amp; &gt; &lt; &quot; &apos;`.
+pub fn escape(input: &str) -> String {
+    let mut b = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => b.push_str("&amp;"),
+            '>' => b.push_str("&gt;"),
+            '<' => b.push_str("&lt;"),
+            '"' => b.push_str("&quot;"),
+            '\'' => b.push_str("&apos;"),
+            other => b.push(other),
+        }
+    }
+    b
+}
+
+/// `HtmlManager.Unescape`: named references (`nbsp amp gt lt quot apos`, case-insensitive),
+/// `&#nn;` and `&#xnn;`. Code points above `0xFFFF` (and lone surrogates, which a Rust
+/// `char` cannot hold) are rejected like the C# code.
+pub fn unescape(input: &str) -> Result<String, EmueraError> {
+    if !input.contains('&') {
+        return Ok(input.to_string());
+    }
+    let mut b = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < input.len() {
+        let Some(rel) = input[index..].find('&') else {
+            b.push_str(&input[index..]);
+            break;
+        };
+        let amp = index + rel;
+        b.push_str(&input[index..amp]);
+        let semi = match input[amp..].find(';') {
+            None => return Err(EmueraError::code("'&'に対応する';'がみつかりません")),
+            Some(1) => return Err(EmueraError::code("'&'と';'が連続しています")),
+            Some(r) => amp + r,
+        };
+        let row = &input[amp + 1..semi];
+        index = semi + 1;
+        let word = row.to_lowercase();
+        match word.as_str() {
+            "nbsp" => b.push(' '),
+            "amp" => b.push('&'),
+            "gt" => b.push('>'),
+            "lt" => b.push('<'),
+            "quot" => b.push('"'),
+            "apos" => b.push('\''),
+            _ => {
+                let bad = || EmueraError::code(format!("\"&{row};\"は適切な文字参照ではありません"));
+                let Some(num) = word.strip_prefix('#') else {
+                    return Err(bad());
+                };
+                let (radix, digits) = match num.strip_prefix('x') {
+                    Some(hex) => (16, hex),
+                    None => (10, num),
+                };
+                let unicode = convert_to_int32(digits, radix).ok_or_else(bad)?;
+                let out_of_range = || {
+                    EmueraError::code(format!(
+                        "\"&{row};\"はUnicodeの範囲外です(サロゲートペアは使えません)"
+                    ))
+                };
+                if !(0..=0xFFFF).contains(&unicode) {
+                    return Err(out_of_range());
+                }
+                let ch = char::from_u32(unicode as u32).ok_or_else(out_of_range)?;
+                b.push(ch);
+            }
+        }
+    }
+    Ok(b)
+}
+
+/// `HtmlManager.HtmlTagSplit`: splits into raw text runs and `<...>` tags (each tag runs from
+/// a `<` to the next `>`). `None` when a `<` has no closing `>`.
+pub fn html_tag_split(tag: &str) -> Option<Vec<String>> {
+    let mut list = Vec::new();
+    let mut rest = tag;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            list.push(rest.to_string());
+            break;
+        };
+        if lt > 0 {
+            list.push(rest[..lt].to_string());
+            rest = &rest[lt..];
+        }
+        let gt = rest.find('>')?;
+        list.push(rest[..=gt].to_string());
+        rest = &rest[gt + 1..];
+    }
+    Some(list)
+}
+
+/// `HtmlManager.Html2PlainText`: `Regex.Replace(str, "\<[^<]*\>", "")` then [`unescape`].
+///
+/// The greedy `[^<]*` means each match runs from a `<` to the *last* `>` before the next `<`.
+pub fn html_to_plain_text(html: &str) -> Result<String, EmueraError> {
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        let rest = &html[i..];
+        if let Some(after) = rest.strip_prefix('<') {
+            let span = after.find('<').map_or(after, |p| &after[..p]);
+            if let Some(gt) = span.rfind('>') {
+                i += gt + 2;
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap_or('\0');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    unescape(&out)
+}
+
+// ---------------------------------------------------------------------------
+// Html2DisplayLine
+// ---------------------------------------------------------------------------
+
+/// `HtmlAnalzeStateFontTag`. Colours are packed `0xRRGGBB`, `-1` = unset.
+#[derive(Debug, Clone)]
+struct FontTag {
+    color: i32,
+    bcolor: i32,
+    font_name: Option<String>,
+}
+
+/// `HtmlAnalzeStateButtonTag`.
+#[derive(Debug, Clone)]
+struct ButtonTag {
+    is_button: bool,
+    is_button_tag: bool,
+    value_int: i64,
+    value_str: Option<String>,
+    title: Option<String>,
+    is_integer: bool,
+    point_x: i32,
+    point_x_locked: bool,
+}
+
+/// `HtmlAnalzeState`.
+#[derive(Debug, Clone)]
+struct State {
+    line_head: bool,
+    font_style: i64,
+    font_tags: Vec<FontTag>,
+    flag_nobr: bool,
+    flag_p: bool,
+    flag_nobr_closed: bool,
+    flag_p_closed: bool,
+    alignment: DisplayLineAlignment,
+    last_button_tag: Option<ButtonTag>,
+    current_button_tag: Option<ButtonTag>,
+    flag_br: bool,
+    flag_button: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            line_head: true,
+            font_style: FontStyleFlags::REGULAR,
+            font_tags: Vec::new(),
+            flag_nobr: false,
+            flag_p: false,
+            flag_nobr_closed: false,
+            flag_p_closed: false,
+            alignment: DisplayLineAlignment::Left,
+            last_button_tag: None,
+            current_button_tag: None,
+            flag_br: false,
+            flag_button: false,
+        }
+    }
+
+    /// `GetSS`.
+    fn style(&self, cfg: &ConsoleConfig) -> StringStyle {
+        let mut c = cfg.fore_color;
+        let mut b = cfg.focus_color;
+        let mut font_name = None;
+        let mut color_changed = false;
+        if let Some(font) = self.font_tags.last() {
+            font_name = font.font_name.as_deref();
+            if font.color >= 0 {
+                color_changed = true;
+                c = unpack_color(font.color);
+            }
+            if font.bcolor >= 0 {
+                b = unpack_color(font.bcolor);
+            }
+        }
+        StringStyle::with_color_state(c, color_changed, b, self.font_style, font_name, cfg)
+    }
+}
+
+fn unpack_color(v: i32) -> RgbColor {
+    RgbColor::new(((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8)
+}
+
+fn text_part(text: String, state: &State, cfg: &ConsoleConfig) -> DisplayPart {
+    DisplayPart::Text(StyledStringPart::new(text, state.style(cfg), cfg))
+}
+
+/// `HtmlManager.Html2DisplayLine`.
+///
+/// Buttons take `generation` (C#: `Generation = parent.NewButtonGeneration`).
+pub fn html_to_display_lines(
+    html: &str,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    generation: i64,
+) -> Result<Vec<DisplayLine>, EmueraError> {
+    let gen_value = generation;
+    let mut css: Vec<DisplayPart> = Vec::new();
+    let mut buttons: Vec<Option<DisplayButton>> = Vec::new();
+    let mut st = StringStream::new(html);
+    let has_comment = html.contains("<!--");
+    let has_return = html.contains('\n');
+    let mut state = State::new();
+    while !st.eos() {
+        let mut found = st.find_char('<');
+        if has_return
+            && let Some(r) = st.find_char('\n')
+            && found.is_none_or(|f| f > r)
+        {
+            found = Some(r);
+        }
+        match found {
+            None => {
+                let txt = unescape(&st.substring_from_current())?;
+                css.push(text_part(txt, &state, cfg));
+                if state.flag_p_closed {
+                    return Err(EmueraError::code("</p>の後にテキストがあります"));
+                }
+                if state.flag_nobr_closed {
+                    return Err(EmueraError::code("</nobr>の後にテキストがあります"));
+                }
+                break;
+            }
+            Some(f) if f > 0 => {
+                let txt = unescape(&st.substring(st.position(), f))?;
+                css.push(text_part(txt, &state, cfg));
+                state.line_head = false;
+                st.jump(f);
+            }
+            Some(_) => {}
+        }
+        // Comment tags are special-cased.
+        if has_comment && st.current_equal_to("<!--") {
+            st.jump(4);
+            let Some(end) = st.find_str("-->") else {
+                return Err(EmueraError::code("コメンdト終了タグ\"-->\"がみつかりません"));
+            };
+            st.jump(end + 3);
+            continue;
+        }
+        if has_return && st.current() == '\n' {
+            // A newline in the text behaves as <br>.
+            state.flag_br = true;
+            st.shift_next();
+        } else {
+            st.shift_next();
+            let part = tag_analyze(&mut state, &mut st, cfg)?;
+            if st.current() != '>' {
+                return Err(EmueraError::code("タグ終端'>'が見つかりません"));
+            }
+            if let Some(p) = part {
+                css.push(p);
+            }
+            st.shift_next();
+        }
+
+        if state.flag_br {
+            state.last_button_tag = state.current_button_tag.clone();
+            if !css.is_empty() {
+                buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value)));
+            }
+            buttons.push(None);
+        }
+        if state.flag_button && !css.is_empty() {
+            buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value)));
+        }
+        state.flag_br = false;
+        state.flag_button = false;
+        state.last_button_tag = state.current_button_tag.clone();
+    }
+    // </nobr> and </p> may be omitted.
+    if state.current_button_tag.is_some()
+        || state.font_style != FontStyleFlags::REGULAR
+        || !state.font_tags.is_empty()
+    {
+        return Err(EmueraError::code("閉じられていないタグがあります"));
+    }
+    if !css.is_empty() {
+        buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value)));
+    }
+
+    if buttons.iter().flatten().any(|b| b.point_x_locked) {
+        if !state.flag_nobr {
+            return Err(EmueraError::code(
+                "<nobr>が設定されていない行ではpos属性は使用できません",
+            ));
+        }
+        if state.alignment != DisplayLineAlignment::Left {
+            return Err(EmueraError::code(
+                "alignがleftでない行ではpos属性は使用できません",
+            ));
+        }
+    }
+    let mut lines = buttons_to_display_lines(buttons, measure, cfg, state.flag_nobr, false);
+    for line in &mut lines {
+        line.set_alignment(state.alignment, cfg);
+    }
+    Ok(lines)
+}
+
+/// `cssToButton`: turns the pending parts into one button, using `LastButtonTag`.
+fn css_to_button(
+    css: &mut Vec<DisplayPart>,
+    state: &State,
+    cfg: &ConsoleConfig,
+    generation: i64,
+) -> DisplayButton {
+    let parts = std::mem::take(css);
+    let mut ret = match &state.last_button_tag {
+        Some(tag) if tag.is_button => {
+            let value = tag.value_str.clone().unwrap_or_default();
+            if tag.is_integer {
+                DisplayButton::new_int_str(parts, tag.value_int, value, generation)
+            } else {
+                DisplayButton::new_str(parts, value, generation)
+            }
+        }
+        _ => DisplayButton::new(parts),
+    };
+    if let Some(tag) = &state.last_button_tag {
+        ret.title = tag.title.clone();
+        if tag.point_x_locked {
+            ret.lock_point_x(tag.point_x, cfg);
+        }
+    }
+    ret
+}
+
+fn tag_error(st: &StringStream) -> EmueraError {
+    EmueraError::code(format!(
+        "html文字列\"{}\"のタグ解析中にエラーが発生しました",
+        st.row_string()
+    ))
+}
+
+fn dup_attr(tag: &str, name: &str) -> EmueraError {
+    EmueraError::code(format!("<{tag}>タグに{name}属性が2度以上指定されています"))
+}
+
+fn unknown_attr(tag: &str, name: &str) -> EmueraError {
+    EmueraError::code(format!("<{tag}>タグの属性名{name}は解釈できません"))
+}
+
+fn no_attr(tag: &str) -> EmueraError {
+    EmueraError::code(format!("<{tag}>タグに属性が設定されていません"))
+}
+
+/// Reads one `name = 'value'` triple. `None` = malformed (the C# `goto error`).
+/// Returns `(name, raw value)`.
+fn read_attr(wc: &mut WordCollection) -> Option<(String, String)> {
+    let word = match wc.current().map(|e| &e.word) {
+        Some(Word::Identifier(s)) => Some(s.clone()),
+        _ => None,
+    };
+    wc.shift_next();
+    let op = matches!(
+        wc.current().map(|e| &e.word),
+        Some(Word::Operator(OperatorCode::Assignment))
+    );
+    wc.shift_next();
+    let attr = match wc.current().map(|e| &e.word) {
+        Some(Word::LiteralStr(s)) => Some(s.clone()),
+        _ => None,
+    };
+    wc.shift_next();
+    match (word, op, attr) {
+        (Some(w), true, Some(a)) => Some((w, a)),
+        _ => None,
+    }
+}
+
+/// `tagAnalyze`: `st` points just past `<`; on return it must point at `>`.
+fn tag_analyze(
+    state: &mut State,
+    st: &mut StringStream,
+    cfg: &ConsoleConfig,
+) -> Result<Option<DisplayPart>, EmueraError> {
+    if st.current() == '/' {
+        st.shift_next();
+        let Some(found) = st.find_char('>') else {
+            st.seek_end();
+            return Ok(None); // the caller reports the missing '>'
+        };
+        let tag = st.substring(st.position(), found).trim().to_string();
+        st.jump(found);
+        let lower = tag.to_lowercase();
+        let end_style = match lower.as_str() {
+            "b" => Some(FontStyleFlags::BOLD),
+            "i" => Some(FontStyleFlags::ITALIC),
+            "u" => Some(FontStyleFlags::UNDERLINE),
+            "s" => Some(FontStyleFlags::STRIKEOUT),
+            _ => None,
+        };
+        if let Some(es) = end_style {
+            if state.font_style & es == 0 {
+                return Err(EmueraError::code(format!("</{tag}>の前に<{tag}>がありません")));
+            }
+            state.font_style ^= es;
+            return Ok(None);
+        }
+        match lower.as_str() {
+            "p" => {
+                if !state.flag_p || state.flag_p_closed {
+                    return Err(EmueraError::code("</p>の前に<p>がありません"));
+                }
+                state.flag_p_closed = true;
+            }
+            "nobr" => {
+                if !state.flag_nobr || state.flag_nobr_closed {
+                    return Err(EmueraError::code("</nobr>の前に<nobr>がありません"));
+                }
+                state.flag_nobr_closed = true;
+            }
+            "font" => {
+                if state.font_tags.pop().is_none() {
+                    return Err(EmueraError::code("</font>の前に<font>がありません"));
+                }
+            }
+            "button" => {
+                if !state.current_button_tag.as_ref().is_some_and(|t| t.is_button_tag) {
+                    return Err(EmueraError::code("</button>の前に<button>がありません"));
+                }
+                state.current_button_tag = None;
+                state.flag_button = true;
+            }
+            "nonbutton" => {
+                if !state.current_button_tag.as_ref().is_some_and(|t| !t.is_button_tag) {
+                    return Err(EmueraError::code(
+                        "</nonbutton>の前に<nonbutton>がありません",
+                    ));
+                }
+                state.current_button_tag = None;
+                state.flag_button = true;
+            }
+            _ => {
+                return Err(EmueraError::code(format!("終了タグ</{tag}>は解釈できません")));
+            }
+        }
+        return Ok(None);
+    }
+
+    // Start tag. Macros are never expanded here.
+    let opts = LexOptions {
+        use_macro: false,
+        ..LexOptions::default()
+    };
+    let tag = LexicalAnalyzer::read_single_identifier(st, &opts)?;
+    LexicalAnalyzer::skip_white_space(st, &opts);
+    let mut wc: Option<WordCollection> = None;
+    if st.current() != '>' {
+        wc = Some(LexicalAnalyzer::analyse(
+            st,
+            LexEndWith::GreaterThan,
+            LexAnalyzeFlag::ALLOW_ASSIGNMENT.union(LexAnalyzeFlag::ALLOW_SINGLE_QUOTATION_STR),
+            &opts,
+            &NoMacros,
+            None,
+        )?);
+    }
+    if tag.is_empty() {
+        return Err(tag_error(st));
+    }
+    let lower = tag.to_lowercase();
+    let new_style = match lower.as_str() {
+        "b" => Some(FontStyleFlags::BOLD),
+        "i" => Some(FontStyleFlags::ITALIC),
+        "u" => Some(FontStyleFlags::UNDERLINE),
+        "s" => Some(FontStyleFlags::STRIKEOUT),
+        _ => None,
+    };
+    if let Some(ns) = new_style {
+        if wc.is_some() {
+            return Err(EmueraError::code(format!("<{tag}>タグにに属性が設定されています")));
+        }
+        if state.font_style & ns != 0 {
+            return Err(EmueraError::code(format!("<{tag}>が二重に使われています")));
+        }
+        state.font_style |= ns;
+        return Ok(None);
+    }
+    match lower.as_str() {
+        "br" => {
+            if wc.is_some() {
+                return Err(EmueraError::code(format!("<{tag}>タグにに属性が設定されています")));
+            }
+            state.flag_br = true;
+            Ok(None)
+        }
+        "nobr" => {
+            if wc.is_some() {
+                return Err(EmueraError::code(format!("<{tag}>タグに属性が設定されています")));
+            }
+            if !state.line_head {
+                return Err(EmueraError::code("<nobr>が行頭以外で使われています"));
+            }
+            if state.flag_nobr {
+                return Err(EmueraError::code("<nobr>が2度以上使われています"));
+            }
+            state.flag_nobr = true;
+            Ok(None)
+        }
+        "p" => {
+            let Some(mut wc) = wc else {
+                return Err(EmueraError::code(format!("<{tag}>タグに属性が設定されていません")));
+            };
+            if !state.line_head {
+                return Err(EmueraError::code("<p>が行頭以外で使われています"));
+            }
+            // C# checks FlagNobr here (not FlagP): kept as-is for compatibility.
+            if state.flag_nobr {
+                return Err(EmueraError::code("<p>が2度以上使われています"));
+            }
+            let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+            if !wc.eol() {
+                return Err(tag_error(st));
+            }
+            if !name.eq_ignore_ascii_case("align") {
+                return Err(EmueraError::code(format!("<p>タグの属性名{name}は解釈できません")));
+            }
+            let value = unescape(&raw)?;
+            state.alignment = match value.to_lowercase().as_str() {
+                "left" => DisplayLineAlignment::Left,
+                "center" => DisplayLineAlignment::Center,
+                "right" => DisplayLineAlignment::Right,
+                _ => return Err(EmueraError::code(format!("属性値{raw}は解釈できません"))),
+            };
+            state.flag_p = true;
+            Ok(None)
+        }
+        "img" => {
+            let Some(mut wc) = wc else {
+                return Err(no_attr(&tag));
+            };
+            let mut src: Option<String> = None;
+            let mut srcb: Option<String> = None;
+            let (mut height, mut width, mut ypos) = (0i32, 0i32, 0i32);
+            while !wc.eol() {
+                let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+                let value = unescape(&raw)?;
+                let parse_num = |attr: &str| {
+                    dotnet_i32_try_parse(&value).ok_or_else(|| {
+                        EmueraError::code(format!(
+                            "<{tag}>タグの{attr}属性の属性値が数値として解釈できません"
+                        ))
+                    })
+                };
+                match name.to_lowercase().as_str() {
+                    "src" => {
+                        if src.is_some() {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        src = Some(value);
+                    }
+                    "srcb" => {
+                        if srcb.is_some() {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        srcb = Some(value);
+                    }
+                    "height" => {
+                        if height != 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        height = parse_num("height")?;
+                    }
+                    "width" => {
+                        if width != 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        width = parse_num("width")?;
+                    }
+                    "ypos" => {
+                        if ypos != 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        ypos = parse_num("ypos")?;
+                    }
+                    _ => return Err(unknown_attr(&tag, &name)),
+                }
+            }
+            let Some(src) = src else {
+                return Err(EmueraError::code(format!("<{tag}>タグにsrc属性が設定されていません")));
+            };
+            Ok(Some(DisplayPart::Image(ImagePart::new(
+                &src,
+                srcb.as_deref(),
+                height,
+                width,
+                ypos,
+                cfg,
+            ))))
+        }
+        "shape" => {
+            let Some(mut wc) = wc else {
+                return Err(no_attr(&tag));
+            };
+            let mut param: Option<Vec<i32>> = None;
+            let mut shape_type: Option<String> = None;
+            let mut color = -1i32;
+            let mut bcolor = -1i32;
+            while !wc.eol() {
+                let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+                let value = unescape(&raw)?;
+                match name.to_lowercase().as_str() {
+                    "color" => {
+                        if color >= 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        color = string_to_color_i32(&value)?;
+                    }
+                    "bcolor" => {
+                        if bcolor >= 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        bcolor = string_to_color_i32(&value)?;
+                    }
+                    "type" => {
+                        if shape_type.is_some() {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        shape_type = Some(value);
+                    }
+                    "param" => {
+                        if param.is_some() {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        let parsed = value
+                            .split(',')
+                            .map(dotnet_i32_try_parse)
+                            .collect::<Option<Vec<i32>>>()
+                            .ok_or_else(|| {
+                                EmueraError::code(format!(
+                                    "<{tag}>タグの{name}属性の属性値が数値として解釈できません"
+                                ))
+                            })?;
+                        param = Some(parsed);
+                    }
+                    _ => return Err(unknown_attr(&tag, &name)),
+                }
+            }
+            let Some(param) = param else {
+                return Err(EmueraError::code(format!(
+                    "<{tag}>タグにparam属性が設定されていません"
+                )));
+            };
+            let Some(shape_type) = shape_type else {
+                return Err(EmueraError::code(format!(
+                    "<{tag}>タグにtype属性が設定されていません"
+                )));
+            };
+            let c = if color >= 0 { unpack_color(color) } else { cfg.fore_color };
+            let b = if bcolor >= 0 { unpack_color(bcolor) } else { cfg.focus_color };
+            Ok(Some(DisplayPart::Shape(ShapePart::create(
+                &shape_type,
+                &param,
+                c,
+                b,
+                color >= 0,
+                cfg,
+            ))))
+        }
+        "button" | "nonbutton" => {
+            if state.current_button_tag.is_some() {
+                return Err(EmueraError::code("<button>又は<nonbutton>が入れ子にされています"));
+            }
+            let is_button = lower == "button";
+            let mut btn = ButtonTag {
+                is_button: true,
+                is_button_tag: true,
+                value_int: 0,
+                value_str: None,
+                title: None,
+                is_integer: false,
+                point_x: 0,
+                point_x_locked: false,
+            };
+            let mut value: Option<String> = None;
+            if let Some(mut wc) = wc {
+                while !wc.eol() {
+                    let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+                    let attr_value = unescape(&raw)?;
+                    match name.to_lowercase().as_str() {
+                        "value" => {
+                            if !is_button {
+                                return Err(EmueraError::code(format!(
+                                    "<{tag}>タグにvalue属性が設定されています"
+                                )));
+                            }
+                            if value.is_some() {
+                                return Err(dup_attr(&tag, &name));
+                            }
+                            value = Some(attr_value);
+                        }
+                        "title" => {
+                            if btn.title.is_some() {
+                                return Err(dup_attr(&tag, &name));
+                            }
+                            btn.title = Some(attr_value);
+                        }
+                        "pos" => {
+                            if btn.point_x_locked {
+                                return Err(dup_attr(&tag, &name));
+                            }
+                            let pos = dotnet_i32_try_parse(&attr_value).ok_or_else(|| {
+                                EmueraError::code(format!(
+                                    "<{tag}>タグのpos属性の属性値が数値として解釈できません"
+                                ))
+                            })?;
+                            btn.point_x = pos;
+                            btn.point_x_locked = true;
+                        }
+                        _ => return Err(unknown_attr(&tag, &name)),
+                    }
+                }
+            }
+            if is_button {
+                let parsed = value.as_deref().and_then(dotnet_i64_try_parse);
+                btn.is_integer = parsed.is_some();
+                btn.value_int = parsed.unwrap_or(0);
+                btn.value_str = value.clone();
+            }
+            btn.is_button = value.is_some();
+            btn.is_button_tag = is_button;
+            state.current_button_tag = Some(btn);
+            state.flag_button = true;
+            Ok(None)
+        }
+        "font" => {
+            let Some(mut wc) = wc else {
+                return Err(no_attr(&tag));
+            };
+            let mut font = FontTag {
+                color: -1,
+                bcolor: -1,
+                font_name: None,
+            };
+            while !wc.eol() {
+                let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+                let value = unescape(&raw)?;
+                match name.to_lowercase().as_str() {
+                    "color" => {
+                        if font.color >= 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        font.color = string_to_color_i32(&value)?;
+                    }
+                    "bcolor" => {
+                        if font.bcolor >= 0 {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        font.bcolor = string_to_color_i32(&value)?;
+                    }
+                    "face" => {
+                        if font.font_name.is_some() {
+                            return Err(dup_attr(&tag, &name));
+                        }
+                        font.font_name = Some(value);
+                    }
+                    _ => return Err(unknown_attr(&tag, &name)),
+                }
+            }
+            // Inside another <font>, unset attributes inherit from the outer tag.
+            if let Some(old) = state.font_tags.last() {
+                if font.color < 0 {
+                    font.color = old.color;
+                }
+                if font.bcolor < 0 {
+                    font.bcolor = old.bcolor;
+                }
+                if font.font_name.is_none() {
+                    font.font_name = old.font_name.clone();
+                }
+            }
+            state.font_tags.push(font);
+            Ok(None)
+        }
+        _ => Err(tag_error(st)),
+    }
+}
+
+/// `stringToColorInt32`: `#RRGGBB` or a .NET colour name, packed as `0xRRGGBB`.
+fn string_to_color_i32(s: &str) -> Result<i32, EmueraError> {
+    if s.is_empty() {
+        return Err(EmueraError::code("色を表す単語又は#RRGGBB値が必要です"));
+    }
+    if let Some(value) = s.strip_prefix('#') {
+        // In C# the range error is thrown inside the try and replaced by the catch.
+        return match convert_to_int32(value, 16) {
+            Some(i) if (0..=0xFF_FFFF).contains(&i) => Ok(i),
+            _ => Err(EmueraError::code(format!("{value}は数値として解釈できません"))),
+        };
+    }
+    if let Some(packed) = lookup_named_color(s) {
+        return Ok((packed & 0xFF_FFFF) as i32);
+    }
+    if s.eq_ignore_ascii_case("transparent") {
+        return Err(EmueraError::code("無色透明(Transparent)は色として指定できません"));
+    }
+    if convert_to_int32(s, 16).is_some() {
+        return Err(EmueraError::code(format!(
+            "指定された色名\"{s}\"は無効な色名です(16進数で色を指定する場合には数値の前に#が必要です)"
+        )));
+    }
+    Err(EmueraError::code(format!("指定された色名\"{s}\"は無効な色名です")))
+}
+
+// ---------------------------------------------------------------------------
+// DisplayLine2Html
+// ---------------------------------------------------------------------------
+
+fn hex6(c: RgbColor) -> String {
+    format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+}
+
+fn font_changed(style: &StringStyle, cfg: &ConsoleConfig) -> bool {
+    let name_default = style
+        .font_name
+        .as_deref()
+        .is_none_or(|n| n == cfg.font_name);
+    !(name_default && !style.color_changed && style.button_color == cfg.focus_color)
+}
+
+/// `getStringStyleStartingTag`.
+fn style_start_tag(style: &StringStyle, cfg: &ConsoleConfig) -> String {
+    let changed = font_changed(style, cfg);
+    if !changed && style.font_style == FontStyleFlags::REGULAR {
+        return String::new();
+    }
+    let mut b = String::new();
+    if changed {
+        b.push_str("<font");
+        if let Some(n) = style.font_name.as_deref()
+            && n != cfg.font_name
+        {
+            b.push_str(" face='");
+            b.push_str(&escape(n));
+            b.push('\'');
+        }
+        if style.color_changed {
+            b.push_str(" color='#");
+            b.push_str(&hex6(style.color));
+            b.push('\'');
+        }
+        if style.button_color != cfg.focus_color {
+            b.push_str(" bcolor='#");
+            b.push_str(&hex6(style.button_color));
+            b.push('\'');
+        }
+        b.push('>');
+    }
+    let fs = style.font_style;
+    if FontStyleFlags::is_strikeout(fs) {
+        b.push_str("<s>");
+    }
+    if FontStyleFlags::is_underline(fs) {
+        b.push_str("<u>");
+    }
+    if FontStyleFlags::is_italic(fs) {
+        b.push_str("<i>");
+    }
+    if FontStyleFlags::is_bold(fs) {
+        b.push_str("<b>");
+    }
+    b
+}
+
+/// `getClosingStyleStartingTag`.
+fn style_end_tag(style: &StringStyle, cfg: &ConsoleConfig) -> String {
+    let changed = font_changed(style, cfg);
+    if !changed && style.font_style == FontStyleFlags::REGULAR {
+        return String::new();
+    }
+    let mut b = String::new();
+    let fs = style.font_style;
+    if FontStyleFlags::is_bold(fs) {
+        b.push_str("</b>");
+    }
+    if FontStyleFlags::is_italic(fs) {
+        b.push_str("</i>");
+    }
+    if FontStyleFlags::is_underline(fs) {
+        b.push_str("</u>");
+    }
+    if FontStyleFlags::is_strikeout(fs) {
+        b.push_str("</s>");
+    }
+    if changed {
+        b.push_str("</font>");
+    }
+    b
+}
+
+/// `HtmlManager.DisplayLine2Html`. `need_p_and_nobr` wraps the result in
+/// `<p align='..'><nobr>..</nobr></p>` using the first line's alignment.
+pub fn display_lines_to_html(
+    lines: &[DisplayLine],
+    need_p_and_nobr: bool,
+    cfg: &ConsoleConfig,
+) -> String {
+    let Some(first) = lines.first() else {
+        return String::new();
+    };
+    let mut b = String::new();
+    if need_p_and_nobr {
+        b.push_str(match first.align {
+            DisplayLineAlignment::Left => "<p align='left'>",
+            DisplayLineAlignment::Center => "<p align='center'>",
+            DisplayLineAlignment::Right => "<p align='right'>",
+        });
+        b.push_str("<nobr>");
+    }
+    for (i, line) in lines.iter().enumerate() {
+        if i != 0 {
+            b.push_str("<br>");
+        }
+        for button in &line.buttons {
+            let title = button
+                .title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(escape);
+            let has_tag = button.is_button || title.is_some() || button.point_x_locked;
+            if has_tag {
+                if button.is_button {
+                    b.push_str("<button value='");
+                    b.push_str(&escape(button.input_str.as_deref().unwrap_or("")));
+                    b.push('\'');
+                } else {
+                    b.push_str("<nonbutton");
+                }
+                if let Some(t) = &title {
+                    b.push_str(" title='");
+                    b.push_str(t);
+                    b.push('\'');
+                }
+                if button.point_x_locked {
+                    b.push_str(" pos='");
+                    b.push_str(&button.relative_point_x.to_string());
+                    b.push('\'');
+                }
+                b.push('>');
+            }
+            for part in &button.parts {
+                match part {
+                    DisplayPart::Text(t) => {
+                        b.push_str(&style_start_tag(&t.style, cfg));
+                        b.push_str(&escape(&t.text));
+                        b.push_str(&style_end_tag(&t.style, cfg));
+                    }
+                    DisplayPart::Image(img) => b.push_str(&img.alt_text),
+                    DisplayPart::Shape(s) => b.push_str(&s.alt_text),
+                }
+            }
+            if has_tag {
+                b.push_str(if button.is_button {
+                    "</button>"
+                } else {
+                    "</nonbutton>"
+                });
+            }
+        }
+    }
+    if need_p_and_nobr {
+        b.push_str("</nobr></p>");
+    }
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measure::MonospaceStringMeasure;
+    use crate::parts::ShapeKind;
+
+    fn cfg() -> ConsoleConfig {
+        ConsoleConfig {
+            font_size: 20,
+            window_x: 400,
+            ..ConsoleConfig::default()
+        }
+    }
+
+    fn parse(html: &str) -> Result<Vec<DisplayLine>, EmueraError> {
+        html_to_display_lines(html, &MonospaceStringMeasure::default(), &cfg(), 5)
+    }
+
+    fn err_msg(r: Result<Vec<DisplayLine>, EmueraError>) -> String {
+        match r {
+            Err(EmueraError::Code { message, .. }) => message,
+            other => panic!("expected code error, got {other:?}"),
+        }
+    }
+
+    fn unesc_err(s: &str) -> String {
+        match unescape(s) {
+            Err(EmueraError::Code { message, .. }) => message,
+            other => panic!("expected code error, got {other:?}"),
+        }
+    }
+
+    fn all_buttons(lines: &[DisplayLine]) -> Vec<&DisplayButton> {
+        lines.iter().flat_map(|l| l.buttons.iter()).collect()
+    }
+
+    fn first_text(lines: &[DisplayLine]) -> &StyledStringPart {
+        for b in all_buttons(lines) {
+            for p in &b.parts {
+                if let DisplayPart::Text(t) = p {
+                    return t;
+                }
+            }
+        }
+        panic!("no text part");
+    }
+
+    // ----- number helpers -----
+
+    #[test]
+    fn dotnet_parsers() {
+        assert_eq!(dotnet_i32_try_parse(" 12 "), Some(12));
+        assert_eq!(dotnet_i32_try_parse("+7"), Some(7));
+        assert_eq!(dotnet_i32_try_parse("-7"), Some(-7));
+        assert_eq!(dotnet_i32_try_parse("2147483648"), None);
+        assert_eq!(dotnet_i32_try_parse("-2147483648"), Some(i32::MIN));
+        assert_eq!(dotnet_i32_try_parse(""), None);
+        assert_eq!(dotnet_i32_try_parse("1a"), None);
+        assert_eq!(dotnet_i64_try_parse("9223372036854775807"), Some(i64::MAX));
+        assert_eq!(dotnet_i64_try_parse("9223372036854775808"), None);
+        assert_eq!(convert_to_int32("41", 16), Some(0x41));
+        assert_eq!(convert_to_int32("0x41", 16), Some(0x41));
+        assert_eq!(convert_to_int32("FFFFFFFF", 16), Some(-1));
+        assert_eq!(convert_to_int32("100000000", 16), None);
+        assert_eq!(convert_to_int32("-1", 16), None);
+        assert_eq!(convert_to_int32("-1", 10), Some(-1));
+        assert_eq!(convert_to_int32(" 1", 10), None);
+        assert_eq!(convert_to_int32("", 10), None);
+    }
+
+    // ----- escape / unescape -----
+
+    #[test]
+    fn escape_all_specials() {
+        assert_eq!(escape("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+        assert_eq!(escape("あいう"), "あいう");
+        assert_eq!(escape(""), "");
+    }
+
+    #[test]
+    fn unescape_named_and_numeric() {
+        assert_eq!(unescape("plain").unwrap(), "plain");
+        assert_eq!(
+            unescape("&amp;&gt;&lt;&quot;&apos;&nbsp;").unwrap(),
+            "&><\"' "
+        );
+        assert_eq!(unescape("&AMP;&Lt;").unwrap(), "&<");
+        assert_eq!(unescape("x&#65;y&#x42;&#X43;").unwrap(), "xAyBC");
+        assert_eq!(unescape("&#x3042;").unwrap(), "あ");
+        assert_eq!(unescape("&#xFFFF;").unwrap(), "\u{FFFF}");
+        assert_eq!(unescape(&escape("<a href='x'>&")).unwrap(), "<a href='x'>&");
+    }
+
+    #[test]
+    fn unescape_errors() {
+        assert_eq!(unesc_err("a&b"), "'&'に対応する';'がみつかりません");
+        assert_eq!(unesc_err("a&;"), "'&'と';'が連続しています");
+        assert_eq!(unesc_err("&foo;"), "\"&foo;\"は適切な文字参照ではありません");
+        assert_eq!(unesc_err("&#;"), "\"&#;\"は適切な文字参照ではありません");
+        assert_eq!(unesc_err("&#xZZ;"), "\"&#xZZ;\"は適切な文字参照ではありません");
+        assert_eq!(
+            unesc_err("&#x10000;"),
+            "\"&#x10000;\"はUnicodeの範囲外です(サロゲートペアは使えません)"
+        );
+        assert_eq!(
+            unesc_err("&#-1;"),
+            "\"&#-1;\"はUnicodeの範囲外です(サロゲートペアは使えません)"
+        );
+        assert!(unesc_err("&#xD800;").contains("範囲外"));
+        assert!(unesc_err("&#99999999999;").contains("適切な文字参照ではありません"));
+    }
+
+    // ----- split / plain text -----
+
+    #[test]
+    fn tag_split() {
+        assert_eq!(
+            html_tag_split("ab<b>cd</b>ef").unwrap(),
+            vec!["ab", "<b>", "cd", "</b>", "ef"]
+        );
+        assert_eq!(html_tag_split("<br><br>").unwrap(), vec!["<br>", "<br>"]);
+        assert_eq!(html_tag_split("").unwrap(), Vec::<String>::new());
+        assert_eq!(html_tag_split("a<b<c>d").unwrap(), vec!["a", "<b<c>", "d"]);
+        assert_eq!(html_tag_split("x>y").unwrap(), vec!["x>y"]);
+        assert!(html_tag_split("ab<cd").is_none());
+    }
+
+    #[test]
+    fn plain_text() {
+        assert_eq!(
+            html_to_plain_text("<p align='left'>a<b>b</b>&amp;</p>").unwrap(),
+            "ab&"
+        );
+        // greedy [^<]*: runs to the last '>' before the next '<'
+        assert_eq!(html_to_plain_text("<a>b>c<d>").unwrap(), "c");
+        assert_eq!(html_to_plain_text("<a>b>c").unwrap(), "c");
+        assert_eq!(html_to_plain_text("x<y>z>").unwrap(), "x");
+        assert_eq!(html_to_plain_text("a<b").unwrap(), "a<b");
+        assert_eq!(html_to_plain_text("あ<i>い</i>").unwrap(), "あい");
+        assert!(html_to_plain_text("&bad;").is_err());
+    }
+
+    // ----- Html2DisplayLine -----
+
+    #[test]
+    fn simple_text_and_br() {
+        let lines = parse("ab<br>cd").unwrap();
+        let text: Vec<String> = all_buttons(&lines).iter().map(|b| b.to_plain_text()).collect();
+        assert_eq!(text, vec!["ab", "cd"]);
+        assert!(parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn newline_is_br_and_cr_is_kept() {
+        let lines = parse("a\nb").unwrap();
+        let text: Vec<String> = all_buttons(&lines).iter().map(|b| b.to_plain_text()).collect();
+        assert_eq!(text, vec!["a", "b"]);
+        let lines = parse("a\r\nb").unwrap();
+        assert_eq!(all_buttons(&lines)[0].to_plain_text(), "a\r");
+    }
+
+    #[test]
+    fn comments_are_stripped() {
+        let lines = parse("a<!-- <b> x -->b").unwrap();
+        assert_eq!(lines[0].to_plain_text(), "ab");
+        assert_eq!(
+            err_msg(parse("a<!-- open")),
+            "コメンdト終了タグ\"-->\"がみつかりません"
+        );
+    }
+
+    #[test]
+    fn entities_in_text() {
+        assert_eq!(parse("&lt;x&gt;").unwrap()[0].to_plain_text(), "<x>");
+        assert!(err_msg(parse("&zz;")).contains("適切な文字参照"));
+    }
+
+    #[test]
+    fn font_styles() {
+        let lines = parse("<b><i><u><s>x</s></u></i></b>").unwrap();
+        assert_eq!(first_text(&lines).style.font_style, 15);
+        assert_eq!(err_msg(parse("<b><b>x</b></b>")), "<b>が二重に使われています");
+        assert_eq!(err_msg(parse("x</i>")), "</i>の前に<i>がありません");
+        assert_eq!(err_msg(parse("<u>x")), "閉じられていないタグがあります");
+        assert_eq!(err_msg(parse("<b x='1'>")), "<b>タグにに属性が設定されています");
+        assert_eq!(err_msg(parse("<br x='1'>")), "<br>タグにに属性が設定されています");
+    }
+
+    #[test]
+    fn font_tag_colors_and_inheritance() {
+        let c = cfg();
+        let lines = parse("<font color='#FF0000' face='Foo'><font bcolor='blue'>x</font></font>")
+            .unwrap();
+        let t = first_text(&lines);
+        assert_eq!(t.style.color, RgbColor::new(255, 0, 0));
+        assert!(t.style.color_changed);
+        assert_eq!(t.style.button_color, RgbColor::new(0, 0, 255));
+        assert_eq!(t.style.font_name.as_deref(), Some("Foo"));
+        let plain = parse("x").unwrap();
+        let p = first_text(&plain);
+        assert_eq!(p.style.color, c.fore_color);
+        assert!(!p.style.color_changed);
+        assert_eq!(p.style.font_name.as_deref(), Some(c.font_name.as_str()));
+        let named = parse("<font color='Red'>x</font>").unwrap();
+        assert_eq!(first_text(&named).style.color, RgbColor::new(255, 0, 0));
+    }
+
+    #[test]
+    fn font_tag_errors() {
+        assert_eq!(err_msg(parse("<font>x</font>")), "<font>タグに属性が設定されていません");
+        assert_eq!(err_msg(parse("x</font>")), "</font>の前に<font>がありません");
+        assert_eq!(
+            err_msg(parse("<font color='red' color='blue'>x</font>")),
+            "<font>タグにcolor属性が2度以上指定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<font size='3'>x</font>")),
+            "<font>タグの属性名sizeは解釈できません"
+        );
+        assert_eq!(
+            err_msg(parse("<font color='transparent'>x</font>")),
+            "無色透明(Transparent)は色として指定できません"
+        );
+        assert_eq!(
+            err_msg(parse("<font color='FF0000'>x</font>")),
+            "指定された色名\"FF0000\"は無効な色名です(16進数で色を指定する場合には数値の前に#が必要です)"
+        );
+        assert_eq!(
+            err_msg(parse("<font color='nocolor'>x</font>")),
+            "指定された色名\"nocolor\"は無効な色名です"
+        );
+        assert_eq!(
+            err_msg(parse("<font color='#1000000'>x</font>")),
+            "1000000は数値として解釈できません"
+        );
+        assert_eq!(
+            err_msg(parse("<font color='#GG'>x</font>")),
+            "GGは数値として解釈できません"
+        );
+        assert_eq!(
+            err_msg(parse("<font color=''>x</font>")),
+            "色を表す単語又は#RRGGBB値が必要です"
+        );
+        assert!(err_msg(parse("<font color=red>x</font>")).contains("タグ解析中にエラー"));
+    }
+
+    #[test]
+    fn p_alignment() {
+        let c = cfg();
+        let lines = parse("<p align='right'>abcd</p>").unwrap();
+        assert_eq!(lines[0].align, DisplayLineAlignment::Right);
+        assert_eq!(lines[0].buttons[0].point_x, c.window_x - 40);
+        let lines = parse("<p align='CENTER'>ab").unwrap();
+        assert_eq!(lines[0].align, DisplayLineAlignment::Center);
+        assert_eq!(err_msg(parse("<p>x")), "<p>タグに属性が設定されていません");
+        assert_eq!(err_msg(parse("x<p align='left'>")), "<p>が行頭以外で使われています");
+        assert_eq!(err_msg(parse("<nobr><p align='left'>")), "<p>が2度以上使われています");
+        assert_eq!(err_msg(parse("<p align='top'>x")), "属性値topは解釈できません");
+        assert_eq!(err_msg(parse("<p valign='top'>x")), "<p>タグの属性名valignは解釈できません");
+        assert!(err_msg(parse("<p align='left' x='y'>x")).contains("タグ解析中にエラー"));
+        assert_eq!(err_msg(parse("x</p>")), "</p>の前に<p>がありません");
+        assert_eq!(
+            err_msg(parse("<p align='left'>x</p></p>")),
+            "</p>の前に<p>がありません"
+        );
+        assert_eq!(
+            err_msg(parse("<p align='left'>x</p>y")),
+            "</p>の後にテキストがあります"
+        );
+    }
+
+    #[test]
+    fn nobr_rules() {
+        assert!(parse("<nobr>abc</nobr>").is_ok());
+        assert_eq!(err_msg(parse("a<nobr>")), "<nobr>が行頭以外で使われています");
+        assert_eq!(err_msg(parse("<nobr><nobr>")), "<nobr>が2度以上使われています");
+        assert_eq!(err_msg(parse("<nobr x='1'>")), "<nobr>タグに属性が設定されています");
+        assert_eq!(err_msg(parse("x</nobr>")), "</nobr>の前に<nobr>がありません");
+        assert_eq!(
+            err_msg(parse("<nobr>x</nobr>y")),
+            "</nobr>の後にテキストがあります"
+        );
+    }
+
+    #[test]
+    fn buttons_int_str_and_64bit() {
+        let lines = parse("a<button value='12'>b</button><button value='go'>c</button>").unwrap();
+        let bs = all_buttons(&lines);
+        assert_eq!(bs.len(), 3);
+        assert!(!bs[0].is_button);
+        assert!(bs[1].is_button && bs[1].is_integer);
+        assert_eq!(bs[1].input_int, 12);
+        assert_eq!(bs[1].input_str.as_deref(), Some("12"));
+        assert_eq!(bs[1].generation, 5);
+        assert!(bs[2].is_button && !bs[2].is_integer);
+        assert_eq!(bs[2].input_str.as_deref(), Some("go"));
+
+        let big = parse("<button value='9223372036854775807'>x</button>").unwrap();
+        let b = all_buttons(&big)[0];
+        assert!(b.is_integer);
+        assert_eq!(b.input_int, i64::MAX);
+        let neg = parse("<button value=' -5000000000 '>x</button>").unwrap();
+        let b = all_buttons(&neg)[0];
+        assert!(b.is_integer);
+        assert_eq!(b.input_int, -5_000_000_000);
+        assert_eq!(b.input_str.as_deref(), Some(" -5000000000 "));
+        let over = parse("<button value='9223372036854775808'>x</button>").unwrap();
+        assert!(!all_buttons(&over)[0].is_integer);
+
+        let esc = parse("<button value='&lt;&amp;' title='t&quot;'>x</button>").unwrap();
+        let b = all_buttons(&esc)[0];
+        assert_eq!(b.input_str.as_deref(), Some("<&"));
+        assert_eq!(b.title.as_deref(), Some("t\""));
+
+        let novalue = parse("<button title='tt'>x</button>").unwrap();
+        let b = all_buttons(&novalue)[0];
+        assert!(!b.is_button);
+        assert_eq!(b.title.as_deref(), Some("tt"));
+    }
+
+    #[test]
+    fn generation_is_not_advanced() {
+        let lines = html_to_display_lines(
+            "<button value='1'>x</button>",
+            &MonospaceStringMeasure::default(),
+            &cfg(),
+            42,
+        )
+        .unwrap();
+        assert_eq!(all_buttons(&lines)[0].generation, 42);
+    }
+
+    #[test]
+    fn nonbutton_and_button_errors() {
+        let lines = parse("<nonbutton title='hint'>x</nonbutton>").unwrap();
+        let b = all_buttons(&lines)[0];
+        assert!(!b.is_button);
+        assert_eq!(b.title.as_deref(), Some("hint"));
+        assert!(parse("<nonbutton>x</nonbutton>").is_ok());
+        assert_eq!(
+            err_msg(parse("<nonbutton value='1'>x</nonbutton>")),
+            "<nonbutton>タグにvalue属性が設定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<button value='1'><button value='2'>")),
+            "<button>又は<nonbutton>が入れ子にされています"
+        );
+        assert_eq!(
+            err_msg(parse("<button value='1' value='2'>x</button>")),
+            "<button>タグにvalue属性が2度以上指定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<button title='1' title='2'>x</button>")),
+            "<button>タグにtitle属性が2度以上指定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<button foo='1'>x</button>")),
+            "<button>タグの属性名fooは解釈できません"
+        );
+        assert_eq!(err_msg(parse("x</button>")), "</button>の前に<button>がありません");
+        assert_eq!(
+            err_msg(parse("<nonbutton>x</button>")),
+            "</button>の前に<button>がありません"
+        );
+        assert_eq!(
+            err_msg(parse("<button value='1'>x</nonbutton>")),
+            "</nonbutton>の前に<nonbutton>がありません"
+        );
+        assert_eq!(err_msg(parse("<button value='1'>x")), "閉じられていないタグがあります");
+    }
+
+    #[test]
+    fn pos_attribute_constraints() {
+        let c = cfg();
+        let lines = parse("<nobr>a<nonbutton pos='200'>b</nonbutton>").unwrap();
+        let b = all_buttons(&lines)[1];
+        assert!(b.point_x_locked);
+        assert_eq!(b.relative_point_x, 200);
+        assert_eq!(b.point_x, 200 * c.font_size / 100);
+        assert_eq!(
+            err_msg(parse("<button value='1' pos='10'>b</button>")),
+            "<nobr>が設定されていない行ではpos属性は使用できません"
+        );
+        assert_eq!(
+            err_msg(parse("<button value='1' pos='x'>b</button>")),
+            "<button>タグのpos属性の属性値が数値として解釈できません"
+        );
+        assert_eq!(
+            err_msg(parse("<button pos='1' pos='2'>b</button>")),
+            "<button>タグにpos属性が2度以上指定されています"
+        );
+    }
+
+    #[test]
+    fn pos_requires_left_alignment() {
+        // <p> before <nobr> is accepted by the C# checks (it tests FlagNobr only).
+        assert_eq!(
+            err_msg(parse("<p align='right'><nobr><button value='1' pos='10'>b</button>")),
+            "alignがleftでない行ではpos属性は使用できません"
+        );
+        assert!(parse("<p align='left'><nobr><button value='1' pos='10'>b</button>").is_ok());
+    }
+
+    #[test]
+    fn img_tag() {
+        let lines = parse("<img src='pic' srcb='picb' height='150' width='-20' ypos='5'>").unwrap();
+        let p = &all_buttons(&lines)[0].parts[0];
+        let DisplayPart::Image(img) = p else {
+            panic!("not image")
+        };
+        assert_eq!(img.resource_name, "pic");
+        assert_eq!(img.button_resource_name.as_deref(), Some("picb"));
+        assert_eq!((img.raw_height, img.raw_width, img.raw_ypos), (150, -20, 5));
+        assert_eq!(err_msg(parse("<img>")), "<img>タグに属性が設定されていません");
+        assert_eq!(
+            err_msg(parse("<img srcb='a'>")),
+            "<img>タグにsrc属性が設定されていません"
+        );
+        assert_eq!(
+            err_msg(parse("<img src='a' src='b'>")),
+            "<img>タグにsrc属性が2度以上指定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<img src='a' height='x'>")),
+            "<img>タグのheight属性の属性値が数値として解釈できません"
+        );
+        assert_eq!(
+            err_msg(parse("<img src='a' width='1' width='2'>")),
+            "<img>タグにwidth属性が2度以上指定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<img src='a' alt='b'>")),
+            "<img>タグの属性名altは解釈できません"
+        );
+    }
+
+    #[test]
+    fn shape_tag() {
+        let lines = parse("<shape type='rect' param='0, 0, 100, 50' color='#00FF00'>").unwrap();
+        let DisplayPart::Shape(s) = &all_buttons(&lines)[0].parts[0] else {
+            panic!("not shape")
+        };
+        assert_eq!(s.kind, ShapeKind::Rect);
+        assert_eq!(s.params, vec![0, 0, 100, 50]);
+        assert_eq!(s.color, RgbColor::new(0, 255, 0));
+        assert!(s.color_changed);
+        let lines = parse("<shape type='space' param='100'>").unwrap();
+        let DisplayPart::Shape(s) = &all_buttons(&lines)[0].parts[0] else {
+            panic!("not shape")
+        };
+        assert_eq!(s.kind, ShapeKind::Space);
+        assert!(!s.color_changed);
+        assert_eq!(err_msg(parse("<shape>")), "<shape>タグに属性が設定されていません");
+        assert_eq!(
+            err_msg(parse("<shape type='rect'>")),
+            "<shape>タグにparam属性が設定されていません"
+        );
+        assert_eq!(
+            err_msg(parse("<shape param='1'>")),
+            "<shape>タグにtype属性が設定されていません"
+        );
+        assert_eq!(
+            err_msg(parse("<shape type='rect' param='1,a'>")),
+            "<shape>タグのparam属性の属性値が数値として解釈できません"
+        );
+        assert_eq!(
+            err_msg(parse("<shape type='a' type='b' param='1'>")),
+            "<shape>タグにtype属性が2度以上指定されています"
+        );
+        assert_eq!(
+            err_msg(parse("<shape type='rect' param='1' x='1'>")),
+            "<shape>タグの属性名xは解釈できません"
+        );
+    }
+
+    #[test]
+    fn malformed_tags() {
+        assert!(err_msg(parse("<unknown>")).contains("タグ解析中にエラー"));
+        assert!(err_msg(parse("<>")).contains("タグ解析中にエラー"));
+        // C#: Analyse runs on the empty rest and yields an (empty, non-null) collection.
+        assert_eq!(err_msg(parse("ab<b")), "<b>タグにに属性が設定されています");
+        assert_eq!(err_msg(parse("<font color='red'")), "タグ終端'>'が見つかりません");
+        assert_eq!(err_msg(parse("ab</b")), "タグ終端'>'が見つかりません");
+        assert_eq!(err_msg(parse("x</div>")), "終了タグ</div>は解釈できません");
+        assert!(err_msg(parse("<font color='red' bcolor>x</font>")).contains("タグ解析中"));
+    }
+
+    #[test]
+    fn double_quoted_attributes() {
+        let lines = parse("<button value=\"7\">x</button>").unwrap();
+        assert_eq!(all_buttons(&lines)[0].input_int, 7);
+    }
+
+    #[test]
+    fn wrapping_without_nobr() {
+        // 400 px window, 10 px per half-width char: buffer layout decides the lines.
+        let long = "a".repeat(10);
+        let lines = parse(&long).unwrap();
+        assert_eq!(lines.iter().map(DisplayLine::to_plain_text).collect::<String>(), long);
+    }
+
+    // ----- DisplayLine2Html -----
+
+    #[test]
+    fn to_html_empty() {
+        assert_eq!(display_lines_to_html(&[], true, &cfg()), "");
+    }
+
+    /// Builds display lines by hand (one line per `<br>`-separated chunk) so these tests do
+    /// not depend on the buffer's line-breaking.
+    fn lines_from_chunks(chunks: &[&str], align: DisplayLineAlignment) -> Vec<DisplayLine> {
+        let c = cfg();
+        chunks
+            .iter()
+            .map(|chunk| {
+                let buttons: Vec<DisplayButton> = all_buttons(&parse(chunk).unwrap())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let mut line = DisplayLine::new(buttons, true, false);
+                line.set_alignment(align, &c);
+                line
+            })
+            .collect()
+    }
+
+    #[test]
+    fn to_html_plain_and_multiline() {
+        let c = cfg();
+        let lines = lines_from_chunks(&["a&lt;b", "c"], DisplayLineAlignment::Left);
+        assert_eq!(display_lines_to_html(&lines, false, &c), "a&lt;b<br>c");
+        assert_eq!(
+            display_lines_to_html(&lines, true, &c),
+            "<p align='left'><nobr>a&lt;b<br>c</nobr></p>"
+        );
+        let right = lines_from_chunks(&["x"], DisplayLineAlignment::Right);
+        assert_eq!(
+            display_lines_to_html(&right, true, &c),
+            "<p align='right'><nobr>x</nobr></p>"
+        );
+    }
+
+    #[test]
+    fn to_html_multiline_roundtrip() {
+        let c = cfg();
+        let lines = lines_from_chunks(
+            &["a<button value='1'>b</button>", "<u>c</u>"],
+            DisplayLineAlignment::Center,
+        );
+        let html = display_lines_to_html(&lines, true, &c);
+        assert_eq!(
+            html,
+            "<p align='center'><nobr>a<button value='1'>b</button><br><u>c</u></nobr></p>"
+        );
+        let again = parse(&html).unwrap();
+        let texts: Vec<String> = all_buttons(&again).iter().map(|b| b.to_plain_text()).collect();
+        assert_eq!(texts, vec!["a", "b", "c"]);
+        assert!(again.iter().all(|l| l.align == DisplayLineAlignment::Center));
+    }
+
+    #[test]
+    fn to_html_styles_and_buttons() {
+        let c = cfg();
+        let src = "<p align='center'><nobr><button value='5' title='t&apos;'>\
+                   <font color='#FF0000' bcolor='#000001' face='Foo'><b><s>x</s></b></font>\
+                   </button>";
+        let lines = parse(src).unwrap();
+        let html = display_lines_to_html(&lines, true, &c);
+        assert_eq!(
+            html,
+            "<p align='center'><nobr><button value='5' title='t&apos;'>\
+             <font face='Foo' color='#FF0000' bcolor='#000001'><s><b>x</b></s></font>\
+             </button></nobr></p>"
+        );
+    }
+
+    #[test]
+    fn to_html_nonbutton_pos_img_shape() {
+        let c = cfg();
+        let lines = parse(
+            "<nobr><nonbutton pos='300'>z</nonbutton><img src='p'><shape type='space' param='10'>",
+        )
+        .unwrap();
+        let html = display_lines_to_html(&lines, false, &c);
+        assert_eq!(
+            html,
+            "<nonbutton pos='300'>z</nonbutton><img src='p'><shape type='space' param='10'>"
+        );
+    }
+
+    #[test]
+    fn html_roundtrip() {
+        let c = cfg();
+        let src = "<p align='right'><nobr>a<button value='go' title='hi'>\
+                   <font color='#123456'><i>b</i></font></button>c</nobr></p>";
+        let lines = parse(src).unwrap();
+        let html = display_lines_to_html(&lines, true, &c);
+        assert_eq!(html, src);
+        let again = parse(&html).unwrap();
+        assert_eq!(display_lines_to_html(&again, true, &c), html);
+        assert_eq!(html_to_plain_text(&html).unwrap(), "abc");
+    }
+}

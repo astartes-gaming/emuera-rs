@@ -1,3 +1,4 @@
+pub mod color;
 pub mod config;
 pub mod encoding;
 pub mod error;
@@ -7,6 +8,7 @@ pub mod rename;
 pub mod rng;
 pub mod stream;
 
+pub use color::lookup_named_color;
 pub use config::{
     Config, DebugConfig, DisplayWarningFlag, ErbConfigValue, ReduceArgumentOnLoadFlag,
     ReplaceConfig, RgbColor, TextDrawingMode, TextEditorType, UseLanguage,

@@ -16,6 +16,10 @@ pub use console::{
     ButtonValue, ConsoleAlign, ConsoleStyleState, HeadlessConsole, InputRequest, InputResponse,
     InputType, OutputEvent, RuntimeConsole,
 };
+pub use emuera_console::{
+    ConsoleConfig, DisplayButton, DisplayLine, DisplayLineAlignment, DisplayPart, FrontendEvent,
+    StringMeasure, StringStyle, TooltipSettings, VirtualConsole,
+};
 pub use process::{Process, RunOutcome, RuntimeGame};
 pub use save_load::{EraDataResult, EraDataState, EraSaveFileType};
 pub use state::{

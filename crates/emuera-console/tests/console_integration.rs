@@ -1,0 +1,268 @@
+use emuera_console::html::{
+    display_lines_to_html, escape, html_tag_split, html_to_display_lines, html_to_plain_text,
+    unescape,
+};
+use emuera_console::*;
+use emuera_core::{RgbColor, lookup_named_color};
+
+fn config() -> ConsoleConfig {
+    ConsoleConfig {
+        font_size: 20,
+        drawable_width: 40,
+        ..ConsoleConfig::default()
+    }
+}
+
+fn parse(html: &str, cfg: &ConsoleConfig) -> Vec<DisplayLine> {
+    html_to_display_lines(html, &MonospaceStringMeasure::default(), cfg, 7).unwrap()
+}
+
+#[test]
+fn html_tags_preserve_display_metadata_and_entities() {
+    let cfg = config();
+    let lines = parse(
+        "<p align='left'><nobr><!-- skip --><button value='42' title='A&amp;B' pos='25'><font face='Test' color='Red' bcolor='#123456'><b><i><u><s>&nbsp;&#65;&#x42;</s></u></i></b></font></button><nonbutton title='hint' pos='200'>x</nonbutton></nobr></p>",
+        &cfg,
+    );
+    let button = &lines[0].buttons[0];
+    assert!(button.is_button && button.is_integer && button.point_x_locked);
+    assert_eq!((button.input_int, button.relative_point_x), (42, 25));
+    assert_eq!(button.title.as_deref(), Some("A&B"));
+    let DisplayPart::Text(part) = &button.parts[0] else {
+        panic!("expected styled text");
+    };
+    assert_eq!(part.text, " AB");
+    assert_eq!(part.style.font_name.as_deref(), Some("Test"));
+    assert_eq!(part.style.font_style, 15);
+    assert_eq!(lookup_named_color("Red"), Some(0xff0000));
+    assert_eq!(part.style.color, RgbColor::new(255, 0, 0));
+    assert_eq!(part.style.button_color, RgbColor::new(0x12, 0x34, 0x56));
+    let hint = &lines[0].buttons[1];
+    assert!(!hint.is_button && hint.point_x_locked);
+    assert_eq!(hint.title.as_deref(), Some("hint"));
+    assert_eq!(hint.relative_point_x, 200);
+
+    for (align, expected) in [
+        ("left", DisplayLineAlignment::Left),
+        ("center", DisplayLineAlignment::Center),
+        ("right", DisplayLineAlignment::Right),
+    ] {
+        let lines = parse(&format!("<p align='{align}'>a<br>b</p>"), &cfg);
+        assert_eq!(lines.iter().map(DisplayLine::to_plain_text).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(lines.iter().all(|line| line.align == expected && line.is_logical_line));
+    }
+
+    let lines = parse("<img src='pic' srcb='hover' height='150' width='-20' ypos='5'><shape type='rect' param='0,0,100,50' color='#00FF00' bcolor='Blue'>", &cfg);
+    let parts: Vec<_> = lines.iter().flat_map(|line| &line.buttons).flat_map(|button| &button.parts).collect();
+    let [DisplayPart::Image(image), DisplayPart::Shape(shape)] = parts.as_slice() else {
+        panic!("expected image and shape");
+    };
+    assert_eq!(image.resource_name, "pic");
+    assert_eq!(image.button_resource_name.as_deref(), Some("hover"));
+    assert_eq!((image.raw_height, image.raw_width, image.raw_ypos), (150, -20, 5));
+    assert_eq!(shape.kind, ShapeKind::Rect);
+    assert_eq!(shape.params, [0, 0, 100, 50]);
+    assert_eq!(shape.color, RgbColor::new(0, 255, 0));
+    assert_eq!(shape.button_color, RgbColor::new(0, 0, 255));
+}
+
+#[test]
+fn html_text_helpers_and_invalid_markup() {
+    assert_eq!(unescape(&escape("<>&\"'")).unwrap(), "<>&\"'");
+    assert_eq!(unescape("&nbsp;&#65;&#x42;").unwrap(), " AB");
+    assert_eq!(html_to_plain_text("a<b>b</b>&amp;").unwrap(), "ab&");
+    assert_eq!(html_tag_split("a<br><b>x</b>").unwrap(), ["a", "<br>", "<b>", "x", "</b>"]);
+    assert!(html_tag_split("a<b").is_none());
+    for html in [
+        "<button value='1' pos='10'>x</button>",
+        "<p align='right'><nobr><button value='1' pos='10'>x</button></nobr></p>",
+        "<b>x",
+        "<font color='#GG0000'>x</font>",
+        "<font color='unknown-color'>x</font>",
+        "<nobr><nobr>x</nobr></nobr>",
+    ] {
+        assert!(html_to_display_lines(html, &MonospaceStringMeasure::default(), &config(), 0).is_err(), "{html}");
+    }
+}
+
+#[test]
+fn buttons_preserve_signed_64_bit_values() {
+    for value in [i64::MAX, i64::MIN + 1, 5_000_000_000] {
+        let text = format!("[{value}] choice");
+        let primitives = split_button(&text);
+        assert_eq!(primitives.len(), 1);
+        assert!(primitives[0].can_select);
+        assert_eq!(primitives[0].input, value);
+        let lines = parse(&format!("<nobr><button value='{value}'>choice</button></nobr>"), &config());
+        let button = &lines[0].buttons[0];
+        assert!(button.is_button && button.is_integer);
+        assert_eq!(button.input_int, value);
+    }
+}
+
+#[test]
+fn buffer_caps_text_and_coalesces_styles() {
+    let cfg = config();
+    let style = StringStyle::from_config(&cfg);
+    let mut buffer = PrintStringBuffer::new(cfg);
+    buffer.append_text(&"a".repeat(1999), style.clone(), false, 0);
+    buffer.append_text("bDROP", style.clone(), false, 0);
+    buffer.append_text("ignored", style, false, 0);
+    let lines = buffer.flush_single_line(&MonospaceStringMeasure::default(), false);
+    let parts = &lines[0].buttons[0].parts;
+    assert_eq!(parts.len(), 1);
+    let text = lines[0].to_plain_text();
+    assert_eq!(&text[..2000], format!("{}b", "a".repeat(1999)));
+    assert!(text[2000..].contains("2000"));
+    assert!(!text.contains("DROP") && !text.contains("ignored"));
+}
+
+#[test]
+fn buffer_wraps_buttons_and_preserves_locked_positions() {
+    let measure = MonospaceStringMeasure::default();
+    for (button_wrap, legacy, selectable, expected) in [
+        (false, false, true, ["abcd", "ef"]),
+        (true, false, true, ["abc", "def"]),
+        (true, false, false, ["abcd", "ef"]),
+        (true, true, false, ["abc", "def"]),
+    ] {
+        let cfg = ConsoleConfig {
+            button_wrap,
+            compati_linefeed_as_1739: legacy,
+            ..config()
+        };
+        let mut buffer = PrintStringBuffer::new(cfg.clone());
+        let style = StringStyle::from_config(&cfg);
+        buffer.append_plain_text("abc", style.clone());
+        if selectable {
+            buffer.append_button_int("def", 1, style, 0);
+        } else {
+            buffer.append_button_str("def", "", style, 0);
+        }
+        let mut lines = buffer.flush_single_line(&measure, false);
+        let mut buttons = std::mem::take(&mut lines[0].buttons);
+        buttons[1].is_button = selectable;
+        let lines = buttons_to_display_lines(buttons.into_iter().map(Some).collect(), &measure, &cfg, false, false);
+        assert_eq!(lines.iter().map(DisplayLine::to_plain_text).collect::<Vec<_>>(), expected);
+        assert!(lines[0].is_logical_line && !lines[1].is_logical_line);
+    }
+    let cfg = ConsoleConfig { button_wrap: true, ..config() };
+    let mut locked = parse("<nobr><nonbutton pos='150'>ab</nonbutton></nobr>", &cfg)[0].buttons[0].clone();
+    locked.is_button = true;
+    let lines = buttons_to_display_lines(vec![Some(locked)], &measure, &cfg, false, false);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].buttons[0].point_x_locked);
+    assert_eq!(lines[0].buttons[0].point_x, 30);
+    assert!(!lines[1].buttons[0].point_x_locked);
+}
+
+#[test]
+fn console_replaces_and_trims_complete_logical_lines() {
+    let mut console = VirtualConsole::with_config(ConsoleConfig { max_log: 4, ..config() });
+    let rows = |console: &VirtualConsole| {
+        console.display_lines().iter().map(DisplayLine::to_plain_text).collect::<Vec<_>>()
+    };
+    console.print("abcdefgh");
+    console.new_line();
+    console.print("ijklmnop");
+    console.new_line();
+    assert_eq!(rows(&console), ["abcd", "efgh", "ijkl", "mnop"]);
+    console.print_temporary_line("once");
+    assert_eq!(rows(&console), ["ijkl", "mnop", "once"]);
+    console.print_temporary_line("next");
+    assert_eq!(rows(&console), ["ijkl", "mnop", "next"]);
+    assert!(matches!(console.frontend_events().last(), Some(FrontendEvent::ReuseLastLine(_))));
+    console.print("qrstuv");
+    console.new_line();
+    assert_eq!(rows(&console), ["ijkl", "mnop", "qrst", "uv"]);
+    console.delete_line(1);
+    assert_eq!(rows(&console), ["ijkl", "mnop"]);
+    assert_eq!(console.logical_line_count(), 2);
+    assert!(!console.display_lines()[1].is_logical_line);
+}
+
+#[test]
+fn console_bars_html_and_frontend_events_roundtrip() {
+    let cfg = config();
+    let mut console = VirtualConsole::with_config(cfg.clone());
+    console.set_st_bar(Some("-".into()));
+    assert_eq!(console.get_st_bar("ab"), "abab");
+    assert!(console.print_custom_bar("").is_err());
+    console.set_use_user_style(true);
+    console.set_font_style(FontStyleFlags::BOLD);
+    console.print_custom_bar("ab").unwrap();
+    console.new_line();
+    console.print_bar();
+    console.new_line();
+    assert_eq!(console.font_style(), FontStyleFlags::BOLD);
+    let lines = console.display_lines();
+    assert_eq!(lines[0].to_plain_text(), "abab");
+    assert_eq!(lines[1].to_plain_text(), "----");
+    let DisplayPart::Text(part) = &lines[0].buttons[0].parts[0] else {
+        panic!("expected a styled bar");
+    };
+    assert_eq!(part.style.font_style, FontStyleFlags::REGULAR);
+    let wrapped = display_lines_to_html(lines, true, &cfg);
+    let fragments = display_lines_to_html(lines, false, &cfg);
+    assert!(wrapped.starts_with("<p align='left'><nobr>"));
+    assert!(wrapped.ends_with("</nobr></p>"));
+    assert!(!fragments.contains("<p") && !fragments.contains("<nobr>"));
+    assert_eq!(parse(&wrapped, &cfg).iter().map(DisplayLine::to_plain_text).collect::<Vec<_>>(), ["abab", "----"]);
+    let json = serde_json::to_string(&lines[0]).unwrap();
+    assert_eq!(serde_json::from_str::<DisplayLine>(&json).unwrap(), lines[0]);
+    for event in console.frontend_events() {
+        let json = serde_json::to_string(event).unwrap();
+        assert_eq!(&serde_json::from_str::<FrontendEvent>(&json).unwrap(), event);
+    }
+}
+
+#[test]
+fn wave4_parity_regressions_in_virtual_console() {
+    let mut cfg = ConsoleConfig {
+        drawable_width: 400,
+        ..config()
+    };
+    cfg.print_c_length = 4;
+    cfg.print_c_per_line = 2;
+    let mut console = VirtualConsole::with_config(cfg.clone());
+
+    // H1 + H2: multi-call button join + shared generation per wait.
+    console.set_use_user_style(true);
+    console.print("[1] ");
+    console.set_color(RgbColor::new(10, 20, 30));
+    console.print("Item");
+    console.new_line();
+    assert_eq!(console.display_lines()[0].buttons.len(), 1);
+    assert!(console.display_lines()[0].buttons[0].is_button);
+    assert_eq!(console.display_lines()[0].buttons[0].generation, 0);
+
+    // H3: full-width brackets stay plain text.
+    console.reset_color();
+    console.print("［1］ a  ［2］ b");
+    console.new_line();
+    assert!(console.display_lines()[1].buttons.iter().all(|b| !b.is_button));
+
+    // H4: print_c never inserts implicit line breaks.
+    console.print_c("a", false);
+    console.print_c("b", false);
+    console.print_c("c", false);
+    assert_eq!(console.logical_line_count(), 2);
+    console.new_line();
+    assert_eq!(console.logical_line_count(), 3);
+
+    // M1: empty new_line emits single space; M3: fore_color clears color_changed.
+    console.set_color(cfg.fore_color);
+    console.new_line();
+    assert_eq!(
+        console.html_get_printed_str(0).unwrap(),
+        "<p align='left'><nobr> </nobr></p>"
+    );
+
+    // M6: clear_display keeps unflushed pending text.
+    console.print("pending");
+    console.clear_display();
+    assert!(!console.line_is_empty());
+    console.new_line();
+    assert_eq!(console.plain_lines(), ["pending"]);
+}
+

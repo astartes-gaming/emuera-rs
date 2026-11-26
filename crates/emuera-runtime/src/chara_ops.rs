@@ -445,7 +445,7 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
         }
         HtmlTagSplit { src, dst, count_var } => {
             let src = env.with_eval_ctx(pos, |ctx| eval_str(src, ctx))?;
-            if let Some(parts) = html_parts(&src) {
+            if let Some(parts) = emuera_console::html::html_tag_split(&src) {
                 write_parts(env, dst, count_var.as_ref(), parts)?;
             } else if let Some(var) = count_var {
                 Operand::resolve(env, var)?.write(env, Value::Int(-1))?;
@@ -469,7 +469,7 @@ fn for_each_index(lengths: &[usize], mut f: impl FnMut(&[i64]) -> Result<(), Emu
     }
 }
 
-fn write_parts(env: &mut ExecEnv<'_>, dst: &VariableRef, count: Option<&VariableRef>, parts: Vec<&str>) -> Result<(), EmueraError> {
+fn write_parts(env: &mut ExecEnv<'_>, dst: &VariableRef, count: Option<&VariableRef>, parts: Vec<impl Into<String>>) -> Result<(), EmueraError> {
     let dst = Operand::resolve(env, dst)?;
     let count = count.map(|var| Operand::resolve(env, var)).transpose()?;
     let total = parts.len() as i64;
@@ -477,31 +477,13 @@ fn write_parts(env: &mut ExecEnv<'_>, dst: &VariableRef, count: Option<&Variable
     if let Some(ref count) = count {
         count.validate(env, &Value::Int(total))?;
     }
-    dst.write_row(env, 0, parts.into_iter().take(len).map(|s| Value::Str(s.to_owned())).collect())?;
+    dst.write_row(env, 0, parts.into_iter().take(len).map(|s| Value::Str(s.into())).collect())?;
     if let Some(count) = count {
         count.write(env, Value::Int(total))?;
     } else {
         env.vars.set_result(total);
     }
     Ok(())
-}
-
-fn html_parts(src: &str) -> Option<Vec<&str>> {
-    let mut parts = Vec::new();
-    let mut rest = src;
-    while let Some(open) = rest.find('<') {
-        if open != 0 {
-            parts.push(&rest[..open]);
-        }
-        rest = &rest[open..];
-        let end = rest.find('>')? + 1;
-        parts.push(&rest[..end]);
-        rest = &rest[end..];
-    }
-    if !rest.is_empty() {
-        parts.push(rest);
-    }
-    Some(parts)
 }
 
 fn ordered_bounds(start: i64, end: Option<i64>, len: usize) -> (i64, i64) {

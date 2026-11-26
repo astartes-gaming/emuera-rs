@@ -85,7 +85,8 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn new(game: RuntimeGame, console: Box<dyn RuntimeConsole>) -> Self {
+    pub fn new(game: RuntimeGame, mut console: Box<dyn RuntimeConsole>) -> Self {
+        console.configure(&game.config, &game.replace);
         Self {
             game,
             console,
@@ -120,6 +121,7 @@ impl Process {
             match self.step()? {
                 StepResult::Continue => {}
                 StepResult::WaitInput(req) => {
+                    self.console.on_wait_input(&req);
                     self.pending = Some(req.clone());
                     return Ok(RunOutcome::WaitInput(req));
                 }

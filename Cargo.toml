@@ -6,6 +6,7 @@ members = [
     "crates/emuera-script",
     "crates/emuera-runtime",
     "crates/emuera-cli",
+    "crates/emuera-console",
 ]
 
 [workspace.package]

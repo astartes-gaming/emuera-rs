@@ -36,6 +36,15 @@ impl Drop for TempDir {
 }
 
 fn boot(root: &Path, saves: &TempDir, binary: Option<bool>) -> Process {
+    boot_with_console(root, saves, binary, Box::new(HeadlessConsole::new()))
+}
+
+fn boot_with_console(
+    root: &Path,
+    saves: &TempDir,
+    binary: Option<bool>,
+    console: Box<dyn emuera_runtime::RuntimeConsole>,
+) -> Process {
     let csv = root.join("csv");
     let erb = root.join("erb");
     let mut diag = DiagnosticSink::new(1, false);
@@ -82,7 +91,7 @@ fn boot(root: &Path, saves: &TempDir, binary: Option<bool>) -> Process {
         save_dir: Some(saves.0.clone()),
         debug_mode: false,
     };
-    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    let mut process = Process::new(game, console);
     process.begin_title().unwrap();
     process
 }
@@ -99,6 +108,15 @@ fn assert_no_errors(process: &Process) {
 }
 
 fn fixture(script: &str, header: &str, binary: bool) -> (TempDir, TempDir, Process) {
+    fixture_with_console(script, header, binary, Box::new(HeadlessConsole::new()))
+}
+
+fn fixture_with_console(
+    script: &str,
+    header: &str,
+    binary: bool,
+    console: Box<dyn emuera_runtime::RuntimeConsole>,
+) -> (TempDir, TempDir, Process) {
     let root = TempDir::new();
     let saves = TempDir::new();
     fs::create_dir(root.0.join("csv")).unwrap();
@@ -114,7 +132,7 @@ fn fixture(script: &str, header: &str, binary: bool) -> (TempDir, TempDir, Proce
         // A UTF-8 BOM makes the fixture independent of the machine's configured code page.
         fs::write(root.0.join(file), format!("\u{feff}{content}")).unwrap();
     }
-    let process = boot(&root.0, &saves, Some(binary));
+    let process = boot_with_console(&root.0, &saves, Some(binary), console);
     (root, saves, process)
 }
 
@@ -453,9 +471,14 @@ QUIT
     assert_eq!(style.font_style, 1);
     assert_eq!(style.align, emuera_runtime::ConsoleAlign::Center);
     assert_eq!(flags(&process, 1), [0]);
-    let lines: Vec<_> = (0..process.console().line_count())
+    let html_lines: Vec<_> = (0..process.console().line_count())
         .rev()
         .map(|i| process.console().html_get_printed_str(i).unwrap())
+        .collect();
+    assert!(html_lines.iter().any(|h| h.contains("<p align='center'><nobr>")));
+    let lines: Vec<_> = html_lines
+        .iter()
+        .map(|h| emuera_console::html::html_to_plain_text(h).unwrap())
         .collect();
     assert!(lines.iter().any(|line| line.contains("Hello")));
     assert!(lines.iter().any(|line| line.contains("world")));
@@ -704,7 +727,18 @@ QUIT
     assert!(sav_dir.join("txt02.txt").is_file());
     assert!(!root.0.join("txt02.txt").exists());
     assert!(!root.0.join("sav").join("txt02.txt").exists());
-    assert!(saves.0.join("emuera.log").is_file());
+    let log_path = saves.0.join("emuera.log");
+    assert!(log_path.is_file());
+    let raw = fs::read(&log_path).unwrap();
+    assert_eq!(&raw[..2], &[0xFF, 0xFE]);
+    let units: Vec<u16> = raw[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let decoded = String::from_utf16(&units).unwrap();
+    assert!(decoded.contains("hello log"));
     assert!(!root.0.join("emuera.log").exists());
 }
 
@@ -912,3 +946,503 @@ QUIT
 }
 
 
+
+
+// Phase 5 console integration through ERB execution.
+
+#[test]
+fn phase5_html_history_and_pending_buffer() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+HTML_PRINT "<b>first</b>"
+HTML_PRINT "second"
+IF HTML_GETPRINTEDSTR(0) != "<p align='left'><nobr>second</nobr></p>"
+    THROW unexpected newest line
+ENDIF
+IF HTML_GETPRINTEDSTR(1) != "<p align='left'><nobr><b>first</b></nobr></p>"
+    THROW unexpected previous line
+ENDIF
+IF HTML_GETPRINTEDSTR(99) != ""
+    THROW unexpected out-of-bounds line
+ENDIF
+PRINT pending
+IF HTML_POPPRINTINGSTR() != "pending" || HTML_POPPRINTINGSTR() != ""
+    THROW pending text was not popped
+ENDIF
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+}
+
+fn phase5_error(instruction: &str) -> String {
+    let script = format!("@SYSTEM_TITLE\n{instruction}\nQUIT\n");
+    let (_root, _saves, mut process) = fixture(&script, "", false);
+    assert_no_errors(&process);
+    let result = process.run(1_000_000);
+    match result {
+        Err(error) => error.to_string(),
+        Ok(outcome) => {
+            let diagnostics: Vec<_> = process
+                .game()
+                .diag
+                .warnings()
+                .iter()
+                .filter(|warning| warning.level >= WarningLevel::Error)
+                .map(|warning| warning.message.as_str())
+                .collect();
+            assert!(!diagnostics.is_empty(), "{instruction} succeeded: {outcome:?}");
+            diagnostics.join("\n")
+        }
+    }
+}
+
+#[test]
+fn phase5_rejects_invalid_console_arguments() {
+    for instruction in [
+        "PRINTFORML %HTML_GETPRINTEDSTR(-1)%",
+        "TOOLTIP_SETCOLOR -1, 0",
+        "TOOLTIP_SETCOLOR 0, 16777216",
+        "TOOLTIP_SETDELAY -1",
+        "TOOLTIP_SETDELAY 2147483648",
+        "TOOLTIP_SETDURATION -1",
+        "TOOLTIP_SETDURATION 2147483648",
+        "BAR 1, 0, 4",
+        "BAR 1, 2, 0",
+        "BAR 1, 2, 100",
+        "BARL 1, -1, 4",
+        "BARL 1, 2, -1",
+        "BARL 1, 2, 100",
+    ] {
+        assert!(!phase5_error(instruction).is_empty(), "{instruction}");
+    }
+    assert!(phase5_error("DRAWLINEFORM %\"\"%").contains("\u{7a7a}\u{6587}\u{5b57}\u{5217}"));
+}
+
+fn phase5_display_line(process: &Process, offset: i64) -> emuera_console::DisplayLine {
+    let html = process.console().html_get_printed_str(offset).unwrap();
+    assert!(!html.is_empty(), "missing printed line {offset}");
+    let cfg = emuera_console::ConsoleConfig::from_configs(&process.game().config, &process.game().replace);
+    emuera_console::html::html_to_display_lines(
+        &html,
+        &emuera_console::MonospaceStringMeasure::default(),
+        &cfg,
+        0,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+#[test]
+fn phase5_tooltips_and_64bit_button_input() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+TOOLTIP_SETCOLOR 0x123456, 0xABCDEF
+TOOLTIP_SETDELAY 123
+TOOLTIP_SETDURATION 40000
+PRINTBUTTON "max", 9223372036854775807
+PRINTL
+HTML_PRINT "<button value='-9223372036854775807' title='select'>min</button><nonbutton title='read'>hint</nonbutton>"
+PRINTL [5000000000] auto
+INPUT
+FLAG:0 = RESULT
+INPUT
+FLAG:1 = RESULT
+INPUT
+FLAG:2 = RESULT
+QUIT
+"#,
+        "",
+        false,
+    );
+    wait(&mut process, InputResponse::Int(i64::MAX));
+    for (offset, value) in [(0, 5_000_000_000), (1, i64::MIN + 1), (2, i64::MAX)] {
+        let line = phase5_display_line(&process, offset);
+        let button = line.buttons.iter().find(|button| button.is_button).unwrap();
+        assert!(button.is_integer);
+        assert_eq!(button.input_int, value);
+        if offset == 1 {
+            assert_eq!(button.title.as_deref(), Some("select"));
+            assert!(line.buttons.iter().any(|button| {
+                !button.is_button && button.title.as_deref() == Some("read")
+            }));
+        }
+    }
+    wait(&mut process, InputResponse::Int(i64::MIN + 1));
+    wait(&mut process, InputResponse::Int(5_000_000_000));
+    quit(&mut process);
+    assert_eq!(flags(&process, 3), [i64::MAX, i64::MIN + 1, 5_000_000_000]);
+}
+
+#[test]
+fn phase5_setcolor_applies_only_to_color_enabled_prints() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SETCOLOR 0x123456
+PRINTBUTTON "button", 1
+PRINTL
+PRINTBUTTONC "right", 2
+PRINTL
+PRINTBUTTONLC "left", 3
+PRINTL
+PRINTPLAIN plain
+PRINTL
+PRINTPLAINFORM plain-form
+PRINTL
+PRINTD default
+PRINTL
+PRINTDL default-line
+PRINTCD default-column
+PRINTL
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    for (offset, expected) in [
+        (0, "default-column"), (1, "default-line"), (2, "default"),
+        (3, "plain-form"), (4, "plain"), (5, "left"), (6, "right"), (7, "button"),
+    ] {
+        let line = phase5_display_line(&process, offset);
+        assert_eq!(line.to_plain_text().trim(), expected);
+        let part = line.buttons.iter().flat_map(|b| &b.parts).find_map(|part| {
+            if let emuera_console::DisplayPart::Text(text) = part { Some(text) } else { None }
+        }).unwrap();
+        assert_eq!(part.color_changed, offset >= 3, "{expected}");
+        if offset >= 3 {
+            assert_eq!(part.style.color.to_packed_i64(), 0x123456);
+        }
+    }
+}
+
+#[test]
+fn phase5_custom_drawline_preserves_drawlinestr_and_bars_render() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+DRAWLINE
+CUSTOMDRAWLINE =
+DRAWLINE
+BAR 1, 2, 4
+PRINTL !
+BARL 4, 2, 4
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    let replace = &process.game().replace;
+    let filled = replace.bar_char1;
+    let empty = replace.bar_char2;
+    assert_eq!(phase5_display_line(&process, 0).to_plain_text(), format!("[{filled}{filled}{filled}{filled}]"));
+    assert_eq!(phase5_display_line(&process, 1).to_plain_text(), format!("[{filled}{filled}{empty}{empty}]!"));
+    let original = phase5_display_line(&process, 4).to_plain_text();
+    assert!(!original.is_empty());
+    assert_eq!(phase5_display_line(&process, 2).to_plain_text(), original);
+    let custom = phase5_display_line(&process, 3).to_plain_text();
+    assert!(!custom.is_empty() && custom.chars().all(|ch| ch == '='));
+    assert_ne!(custom, original);
+}
+
+#[test]
+fn phase5_reuse_clear_and_tag_split() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+#DIMS PARTS, 10
+PRINTL keep
+REUSELASTLINE temporary
+REUSELASTLINE updated
+IF HTML_GETPRINTEDSTR(0) != "<p align='left'><nobr>updated</nobr></p>"
+    THROW temporary line was not replaced
+ENDIF
+PRINTL abcdefghijklmnopqrstuvwxyz
+IF STRFIND(HTML_GETPRINTEDSTR(0), "<br>") < 0
+    THROW expected a wrapped logical line before CLEARLINE
+ENDIF
+CLEARLINE 1
+HTML_TAGSPLIT "<br><br>", PARTS, FLAG:0
+IF FLAG:0 != 2 || PARTS:0 != "<br>" || PARTS:1 != "<br>"
+    THROW consecutive tags were not split
+ENDIF
+HTML_TAGSPLIT "", PARTS, FLAG:1
+IF FLAG:1 != 0
+    THROW empty tag split was not empty
+ENDIF
+HTML_TAGSPLIT "a<b<c>d", PARTS, FLAG:2
+IF FLAG:2 != 3 || PARTS:1 != "<b<c>"
+    THROW nested opening bracket split incorrectly
+ENDIF
+QUIT
+"#,
+        "",
+        false,
+    );
+    let mut config = process.game().config.clone();
+    config.window_x = 120;
+    config.drawable_width = 120;
+    config.font_size = 20;
+    let replace = process.game().replace.clone();
+    process.console_mut().configure(&config, &replace);
+    quit(&mut process);
+    assert_eq!(phase5_display_line(&process, 0).to_plain_text(), "keep");
+    assert_eq!(process.console().html_get_printed_str(1).unwrap(), "");
+}
+
+#[test]
+fn phase5_real_variant_exposes_structured_title_buttons() {
+    let root = Path::new("E:/AI_temp/Emuera1824+v24/era\u{7d05}\u{9b54}\u{9928}protoNTR");
+    if !root.try_exists().unwrap() {
+        eprintln!("skipping unavailable real variant: {}", root.display());
+        return;
+    }
+    let saves = TempDir::new();
+    let mut process = boot(root, &saves, None);
+    let RunOutcome::WaitInput(request) = run(&mut process) else {
+        panic!("real variant did not reach title input");
+    };
+    assert!(matches!(request.input_type, InputType::IntButton | InputType::IntValue));
+    let mut found = false;
+    for offset in 0..64 {
+        let html = process.console().html_get_printed_str(offset).unwrap();
+        if html.is_empty() {
+            break;
+        }
+        if html.contains("<button ") {
+            let line = phase5_display_line(&process, offset);
+            found |= line.buttons.iter().any(|button| {
+                button.is_button && button.is_integer && !button.to_plain_text().is_empty()
+            });
+        }
+    }
+    assert!(found, "real title screen had no structured integer buttons");
+}
+
+
+#[test]
+fn phase5_headless_console_keeps_structured_tooltip_metadata() {
+    use emuera_runtime::RuntimeConsole;
+
+    let mut console = HeadlessConsole::new();
+    console.set_tooltip_color(0x123456, 0xabcdef);
+    console.set_tooltip_delay(123);
+    console.set_tooltip_duration(32767);
+    console
+        .print_html(
+            "<button value='1' title='select'>answer</button><nonbutton title='read'>hint</nonbutton>",
+            false,
+        )
+        .unwrap();
+
+    let tooltip = console.tooltip();
+    assert_eq!(tooltip.fore_color.to_packed_i64(), 0x123456);
+    assert_eq!(tooltip.back_color.to_packed_i64(), 0xabcdef);
+    assert_eq!((tooltip.delay_ms, tooltip.duration_ms), (123, 32767));
+    let [button, nonbutton] = console.display_lines()[0].buttons.as_slice() else {
+        panic!("expected a selectable button and a nonbutton");
+    };
+    assert!(button.is_button && !nonbutton.is_button);
+    assert_eq!(button.title.as_deref(), Some("select"));
+    assert_eq!(nonbutton.title.as_deref(), Some("read"));
+}
+
+#[test]
+fn phase5_wave4_parity_generation_split_printc_blank_newline_and_tooltip_clamp() {
+    use emuera_console::DisplayLineAlignment;
+    use emuera_core::{Config, ReplaceConfig, ScriptPosition};
+    use emuera_runtime::{
+        ButtonValue, ConsoleStyleState, InputRequest, RuntimeConsole,
+    };
+    use emuera_script::{ConsoleQuery, TextAlignment};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Captured {
+        inner: HeadlessConsole,
+        out: Rc<Cell<Option<HeadlessConsole>>>,
+    }
+
+    impl Drop for Captured {
+        fn drop(&mut self) {
+            self.out.set(Some(std::mem::take(&mut self.inner)));
+        }
+    }
+
+    macro_rules! fwd {
+        ($($name:ident($receiver:ident: $receiver_ty:ty $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+            $(fn $name($receiver: $receiver_ty $(, $arg: $ty)*) $(-> $ret)? {
+                $receiver.inner.$name($($arg),*)
+            })*
+        };
+    }
+
+    impl ConsoleQuery for Captured {
+        fwd! {
+            line_count(self: &Self) -> i64;
+            is_timeout(self: &Self) -> i64;
+            is_skip(self: &Self) -> bool;
+            window_title(self: &Self) -> Option<&str>;
+            set_window_title(self: &mut Self, title: &str);
+            draw_line_str(self: &Self) -> Option<&str>;
+            get_st_bar(self: &Self, pattern: &str, config: &Config) -> String;
+            color(self: &Self, config: &Config) -> i64;
+            bg_color(self: &Self, config: &Config) -> i64;
+            focus_color(self: &Self, config: &Config) -> i64;
+            font(self: &Self, config: &Config) -> String;
+            font_style(self: &Self) -> i64;
+            current_align(self: &Self) -> &'static str;
+            current_redraw(self: &Self) -> i64;
+            line_is_empty(self: &Self) -> bool;
+            html_get_printed_str(self: &Self, line_no: i64) -> Result<String, emuera_core::EmueraError>;
+            html_pop_printing_str(self: &mut Self) -> Result<String, emuera_core::EmueraError>;
+            current_file(self: &Self) -> &str;
+            current_function(self: &Self) -> &str;
+            current_line(self: &Self) -> i64;
+            emit_print(self: &mut Self, text: &str);
+            emit_print_plain(self: &mut Self, text: &str);
+            emit_print_single_line(self: &mut Self, text: &str);
+            emit_print_html(self: &mut Self, html: &str, no_newline: bool) -> Result<(), emuera_core::EmueraError>;
+            emit_print_img(self: &mut Self, name: &str);
+            emit_print_shape(self: &mut Self, kind: &str, params: &[i32]);
+            emit_print_temporary_line(self: &mut Self, text: &str);
+            emit_new_line(self: &mut Self);
+            emit_print_c(self: &mut Self, text: &str, right_align: bool, config: &Config);
+            emit_draw_line(self: &mut Self, config: &Config);
+            emit_draw_custom_line(self: &mut Self, pattern: &str, config: &Config) -> Result<(), emuera_core::EmueraError>;
+            emit_print_button_c_int(self: &mut Self, text: &str, value: i64, right_align: bool, config: &Config);
+            emit_print_button_c_str(self: &mut Self, text: &str, value: &str, right_align: bool, config: &Config);
+            last_line_is_empty(self: &Self) -> bool;
+            emit_set_draw_line_str(self: &mut Self, s: Option<String>);
+            emit_print_button_int(self: &mut Self, text: &str, value: i64);
+            emit_print_button_str(self: &mut Self, text: &str, value: &str);
+            emit_clear_display(self: &mut Self);
+            emit_clear_lines(self: &mut Self, count: usize);
+            emit_clear_text_box(self: &mut Self);
+            emit_debug_print(self: &mut Self, text: &str);
+            emit_debug_new_line(self: &mut Self);
+            emit_debug_clear(self: &mut Self);
+            emit_set_color(self: &mut Self, color: i64);
+            emit_reset_color(self: &mut Self);
+            emit_set_bg_color(self: &mut Self, color: i64);
+            emit_reset_bg_color(self: &mut Self);
+            emit_set_focus_color(self: &mut Self, color: i64);
+            emit_set_font(self: &mut Self, name: Option<&str>);
+            emit_set_font_style(self: &mut Self, style: i64);
+            emit_set_alignment(self: &mut Self, align: TextAlignment);
+            emit_set_redraw(self: &mut Self, redraw: bool);
+            emit_reset_style(self: &mut Self);
+            emit_set_use_user_style(self: &mut Self, v: bool);
+            emit_set_use_set_color_style(self: &mut Self, v: bool);
+            emit_set_is_timeout(self: &mut Self, timeout: bool);
+            emit_set_is_skip(self: &mut Self, skip: bool);
+            emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
+            emit_set_tooltip_delay(self: &mut Self, ms: i32);
+            emit_set_tooltip_duration(self: &mut Self, ms: i32);
+            emit_set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+            emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, emuera_core::EmueraError>;
+        }
+    }
+
+    impl RuntimeConsole for Captured {
+        fwd! {
+            as_query_mut(self: &mut Self) -> &mut dyn ConsoleQuery;
+            print(self: &mut Self, text: &str);
+            print_plain(self: &mut Self, text: &str);
+            print_single_line(self: &mut Self, text: &str);
+            print_html(self: &mut Self, html: &str, no_newline: bool) -> Result<(), emuera_core::EmueraError>;
+            print_img(self: &mut Self, name: &str);
+            print_shape(self: &mut Self, kind: &str, params: &[i32]);
+            print_temporary_line(self: &mut Self, text: &str);
+            new_line(self: &mut Self);
+            print_c(self: &mut Self, text: &str, right_align: bool, config: &Config);
+            draw_line(self: &mut Self, config: &Config);
+            draw_custom_line(self: &mut Self, pattern: &str, config: &Config) -> Result<(), emuera_core::EmueraError>;
+            set_draw_line_str(self: &mut Self, s: Option<String>);
+            print_button(self: &mut Self, text: &str, value: ButtonValue);
+            clear_display(self: &mut Self);
+            clear_lines(self: &mut Self, count: usize);
+            clear_text_box(self: &mut Self);
+            debug_print(self: &mut Self, text: &str);
+            debug_new_line(self: &mut Self);
+            debug_clear(self: &mut Self);
+            style(self: &Self) -> &ConsoleStyleState;
+            style_mut(self: &mut Self) -> &mut ConsoleStyleState;
+            reset_style(self: &mut Self);
+            set_use_user_style(self: &mut Self, v: bool);
+            set_use_set_color_style(self: &mut Self, v: bool);
+            set_is_timeout(self: &mut Self, timeout: bool);
+            set_is_skip(self: &mut Self, skip: bool);
+            set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
+            set_tooltip_delay(self: &mut Self, ms: i32);
+            set_tooltip_duration(self: &mut Self, ms: i32);
+            set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+            output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, emuera_core::EmueraError>;
+            last_line_is_temporary(self: &Self) -> bool;
+            configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);
+            on_wait_input(self: &mut Self, req: &InputRequest);
+            print_button_c(self: &mut Self, text: &str, value: ButtonValue, right_align: bool, config: &Config);
+        }
+    }
+
+    let out = Rc::new(Cell::new(None));
+    let (_root, _saves, mut process) = fixture_with_console(
+        r#"@SYSTEM_TITLE
+TOOLTIP_SETDURATION 40000
+PRINT [0]
+PRINT Name
+PRINTL
+PRINTL [1] A [2] B
+INPUT
+PRINTL [3] C
+INPUT
+PRINTC one
+PRINTC two
+PRINTC three
+PRINTC four
+PRINTL
+PRINTL
+CLEARLINE 0
+QUIT
+"#,
+        "",
+        false,
+        Box::new(Captured {
+            inner: HeadlessConsole::new(),
+            out: Rc::clone(&out),
+        }),
+    );
+    assert!(matches!(run(&mut process), RunOutcome::WaitInput(_)));
+    process.submit_input(InputResponse::Int(1)).unwrap();
+    assert!(matches!(run(&mut process), RunOutcome::WaitInput(_)));
+    process.submit_input(InputResponse::Int(3)).unwrap();
+    quit(&mut process);
+    drop(process);
+
+    let console = out.take().expect("captured console");
+    assert_eq!(console.tooltip().duration_ms, 32767);
+    let display = console.display_lines();
+    // Line 0: "[0]" + "Name" joined into a single button (H2) with generation 0 (H1).
+    assert_eq!(display[0].buttons.len(), 1);
+    assert!(display[0].buttons[0].is_button && display[0].buttons[0].input_int == 0);
+    // Line 1: "[1] A " and "[2] B" both have generation 0 (H1).
+    assert_eq!(display[1].buttons[0].generation, 0);
+    assert_eq!(display[1].buttons[1].generation, 0);
+    // Line 2: echoed "1" from first INPUT; Line 3: "[3] C" after INPUT has incremented generation 1 (H1).
+    assert_eq!(display[2].to_plain_text(), "1");
+    assert!(display[3].buttons[0].is_button && display[3].buttons[0].input_int == 3);
+    assert_eq!(display[3].buttons[0].generation, 1);
+    // Line 4: echoed "3" from second INPUT; Line 5: all 4 PRINTC items before PRINTL share one logical line (H4).
+    assert_eq!(display[4].to_plain_text(), "3");
+    let printc_line_no = display[5].line_no;
+    assert_eq!(display[5].align, DisplayLineAlignment::Left);
+    let printc_text: String = display
+        .iter()
+        .filter(|l| l.line_no == printc_line_no)
+        .map(emuera_console::DisplayLine::to_plain_text)
+        .collect();
+    assert!(printc_text.contains("three") && printc_text.contains("four"));
+    // Last logical line: empty PRINTL produces single space line (M1).
+    assert_eq!(display.last().unwrap().to_plain_text(), " ");
+}

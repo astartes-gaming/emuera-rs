@@ -1,4 +1,4 @@
-﻿//! Non-flow instruction execution.
+//! Non-flow instruction execution.
 
 use crate::chara_ops::{self, Operand};
 use crate::console::InputType;
@@ -108,7 +108,7 @@ pub(crate) fn exec_non_flow_instruction(
             }
         }
         PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC | HTML_PRINT | PRINT_IMG | PRINT_RECT
-        | PRINT_SPACE | DRAWLINE | DRAWLINEFORM | BAR | BARL | PRINT_ABL | PRINT_TALENT
+        | PRINT_SPACE | DRAWLINE | DRAWLINEFORM | CUSTOMDRAWLINE | BAR | BARL | PRINT_ABL | PRINT_TALENT
         | PRINT_MARK | PRINT_EXP | PRINT_PALAM | PRINT_ITEM | PRINT_SHOPITEM | REUSELASTLINE => {
             if !env.state.skip_print() {
                 print_extra(env, code, arg)?;
@@ -142,10 +142,6 @@ pub(crate) fn exec_non_flow_instruction(
             env.console.emit_clear_lines(count as usize);
         }
         CLEARTEXTBOX => env.console.emit_clear_text_box(),
-        CUSTOMDRAWLINE => {
-            let s = text(env, arg)?;
-            env.console.emit_set_draw_line_str((!s.is_empty()).then_some(s));
-        }
         SETCOLOR | SETBGCOLOR | SETCOLORBYNAME | SETBGCOLORBYNAME => {
             let color = match arg {
                 InstructionArg::Color { args } => {
@@ -202,6 +198,12 @@ pub(crate) fn exec_non_flow_instruction(
         TOOLTIP_SETCOLOR => {
             if let InstructionArg::TooltipColor { fg, bg } = arg {
                 let (fg, bg) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(fg, ctx)?, eval_int(bg, ctx)?)))?;
+                if !(0..=0xFFFFFF).contains(&fg) {
+                    return Err(EmueraError::code("第１引数が色を表す整数の範囲外です"));
+                }
+                if !(0..=0xFFFFFF).contains(&bg) {
+                    return Err(EmueraError::code("第２引数が色を表す整数の範囲外です"));
+                }
                 env.console.emit_set_tooltip_color(fg, bg);
             }
         }
@@ -210,11 +212,14 @@ pub(crate) fn exec_non_flow_instruction(
                 .first()
                 .copied()
                 .ok_or_else(|| EmueraError::code("TOOLTIP設定の引数が不足しています"))?;
-            let ms = i32::try_from(raw).map_err(|_| EmueraError::code("Tooltip time out of range"))?;
+            if !(0..=i64::from(i32::MAX)).contains(&raw) {
+                return Err(EmueraError::code("引数の値が適切な範囲外です"));
+            }
+            let ms = raw as i32;
             if code == TOOLTIP_SETDELAY {
                 env.console.emit_set_tooltip_delay(ms);
             } else {
-                env.console.emit_set_tooltip_duration(ms);
+                env.console.emit_set_tooltip_duration(ms.min(i32::from(i16::MAX)));
             }
         }
         DEBUGPRINT | DEBUGPRINTL | DEBUGPRINTFORM | DEBUGPRINTFORML | DEBUGCLEAR | ASSERT => {
@@ -337,35 +342,40 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
             let (s, value) = env.with_eval_ctx(position(env), |ctx| {
                 Ok::<_, EmueraError>((emuera_script::eval_str(text, ctx)?, eval_expr(val, ctx)?))
             })?;
-            let s = if code == PRINTBUTTON { s } else {
-                let width = (env.config.print_c_length.max(0) as usize)
-                    .saturating_sub(emuera_core::strlen_lang(&s, env.config.use_language));
-                let padding = " ".repeat(width);
-                if code == PRINTBUTTONC { padding + &s } else { s + &padding }
-            };
-            match value {
-                Value::Int(n) => env.console.emit_print_button_int(&s, n),
-                Value::Str(v) => env.console.emit_print_button_str(&s, &v),
+            env.console.emit_set_use_user_style(true);
+            env.console.emit_set_use_set_color_style(true);
+            let s = s.replace('\n', "");
+            match (code, value) {
+                (PRINTBUTTON, Value::Int(n)) => env.console.emit_print_button_int(&s, n),
+                (PRINTBUTTON, Value::Str(v)) => env.console.emit_print_button_str(&s, &v),
+                (_, Value::Int(n)) => env.console.emit_print_button_c_int(
+                    &s, n, code == PRINTBUTTONC, env.config,
+                ),
+                (_, Value::Str(v)) => env.console.emit_print_button_c_str(
+                    &s, &v, code == PRINTBUTTONC, env.config,
+                ),
             }
         }
         (HTML_PRINT, InstructionArg::HtmlPrint { html, no_newline }) => {
             let (html, no_newline) = env.with_eval_ctx(position(env), |ctx| {
                 Ok::<_, EmueraError>((emuera_script::eval_str(html, ctx)?, no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
             })?;
-            env.console.emit_print_html(&html, no_newline);
+            env.console.emit_print_html(&html, no_newline)?;
         }
-        (PRINT_IMG | DRAWLINEFORM | REUSELASTLINE, _) => {
+        (PRINT_IMG | DRAWLINEFORM | CUSTOMDRAWLINE | REUSELASTLINE, _) => {
             let s = text(env, arg)?;
             match code {
                 PRINT_IMG => env.console.emit_print_img(&s),
-                DRAWLINEFORM => {
-                    env.console.emit_draw_custom_line(&s, env.config);
+                DRAWLINEFORM | CUSTOMDRAWLINE => {
+                    env.console.emit_draw_custom_line(&s, env.config)?;
+                    env.console.emit_new_line();
                 }
                 _ => env.console.emit_print_temporary_line(&s),
             }
         }
         (DRAWLINE, _) => {
             env.console.emit_draw_line(env.config);
+            env.console.emit_new_line();
         }
         (PRINT_SPACE | PRINT_RECT, _) => {
             let params = ints(env, arg)?.into_iter().map(i32::try_from)
@@ -376,8 +386,14 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
             let (val, max, width) = env.with_eval_ctx(position(env), |ctx| {
                 Ok::<_, EmueraError>((eval_int(val, ctx)?, eval_int(max, ctx)?, eval_int(width, ctx)?))
             })?;
-            if max <= 0 || !(1..100).contains(&width) {
-                return Err(EmueraError::code("Invalid bar dimensions"));
+            if max <= 0 {
+                return Err(EmueraError::code("BARの最大値が正の値ではありません"));
+            }
+            if width <= 0 {
+                return Err(EmueraError::code("BARの長さが正の値ではありません"));
+            }
+            if width >= 100 {
+                return Err(EmueraError::code("BARが長すぎます"));
             }
             let filled = (i128::from(val.clamp(0, max)) * i128::from(width) / i128::from(max)) as usize;
             let s = format!("[{}{}]", env.replace.bar_char1.to_string().repeat(filled),
@@ -411,9 +427,14 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 .map_err(|_| EmueraError::code("Invalid character index"))?;
             let chara = env.vars.characters.get(index).ok_or_else(|| EmueraError::code("Invalid character index"))?;
             let len = chara.data_integer_array[VariableCode::PALAM.slot_index()].len();
+            let mut count = 0i32;
             for i in 0..len.min(100) {
                 if let Some(s) = env.vars.get_character_param_string(index as i64, i, env.constant)? {
                     env.console.emit_print_c(&s, true, env.config);
+                    count += 1;
+                    if env.config.print_c_per_line > 0 && count % env.config.print_c_per_line == 0 {
+                        env.console.emit_new_line();
+                    }
                 }
             }
             if !env.console.line_is_empty() {
@@ -425,12 +446,17 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
             env.console.emit_new_line();
         }
         (PRINT_SHOPITEM, _) => {
+            let mut count = 0i32;
             for (i, (name, price)) in env.constant.csv_name_list(CsvNameTable::Item).iter().zip(&env.constant.item_price).enumerate() {
                 if env.vars.item_sales(i as i64, env.constant) {
                     let label = &env.replace.money_label;
                     let price = if env.replace.money_first { format!("{label}{price}") } else { format!("{price}{label}") };
                     let name = name.as_deref().unwrap_or_default();
                     env.console.emit_print_c(&format!("[{i}] {name}({price})"), false, env.config);
+                    count += 1;
+                    if env.config.print_c_per_line > 0 && count % env.config.print_c_per_line == 0 {
+                        env.console.emit_new_line();
+                    }
                 }
             }
             if !env.console.line_is_empty() {

@@ -1,0 +1,256 @@
+//! `StringStyle.cs`, `DisplayLineAlignment` and the config snapshot used by layout/HTML.
+
+use emuera_core::{Config, ReplaceConfig, RgbColor, UseLanguage};
+use serde::{Deserialize, Serialize};
+
+/// `DisplayLineAlignment` (`ConsoleDisplayLine.cs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DisplayLineAlignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl DisplayLineAlignment {
+    /// Script-facing name (`CURRENTALIGN`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "LEFT",
+            Self::Center => "CENTER",
+            Self::Right => "RIGHT",
+        }
+    }
+}
+
+/// `System.Drawing.FontStyle` bit values used by `FONTSTYLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FontStyleFlags;
+
+impl FontStyleFlags {
+    pub const REGULAR: i64 = 0;
+    pub const BOLD: i64 = 1;
+    pub const ITALIC: i64 = 2;
+    pub const UNDERLINE: i64 = 4;
+    pub const STRIKEOUT: i64 = 8;
+
+    pub fn is_bold(style: i64) -> bool {
+        style & Self::BOLD != 0
+    }
+    pub fn is_italic(style: i64) -> bool {
+        style & Self::ITALIC != 0
+    }
+    pub fn is_underline(style: i64) -> bool {
+        style & Self::UNDERLINE != 0
+    }
+    pub fn is_strikeout(style: i64) -> bool {
+        style & Self::STRIKEOUT != 0
+    }
+}
+
+/// Snapshot of the `Config` / `ReplaceConfig` values that console layout and HTML need.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleConfig {
+    pub fore_color: RgbColor,
+    pub back_color: RgbColor,
+    pub focus_color: RgbColor,
+    pub font_name: String,
+    pub font_size: i32,
+    pub window_x: i32,
+    pub drawable_width: i32,
+    pub max_log: i32,
+    pub button_wrap: bool,
+    pub compati_linefeed_as_1739: bool,
+    pub print_c_length: i32,
+    pub print_c_per_line: i32,
+    pub use_language: UseLanguage,
+    pub system_save_in_utf8: bool,
+    pub draw_line_string: String,
+    pub drawing_param_shape_position_shift: i32,
+}
+
+impl ConsoleConfig {
+    pub fn from_configs(config: &Config, replace: &ReplaceConfig) -> Self {
+        Self {
+            fore_color: config.fore_color,
+            back_color: config.back_color,
+            focus_color: config.focus_color,
+            font_name: config.font_name.clone(),
+            font_size: config.font_size,
+            window_x: config.window_x,
+            drawable_width: config.drawable_width,
+            max_log: config.max_log,
+            button_wrap: config.button_wrap,
+            compati_linefeed_as_1739: config.compati_linefeed_as_1739,
+            print_c_length: config.print_c_length,
+            print_c_per_line: config.print_c_per_line,
+            use_language: config.use_language,
+            system_save_in_utf8: config.system_save_in_utf8,
+            draw_line_string: replace.draw_line_string.clone(),
+            drawing_param_shape_position_shift: config.drawing_param_shape_position_shift,
+        }
+    }
+}
+
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        Self::from_configs(&Config::default(), &ReplaceConfig::default())
+    }
+}
+
+/// Tooltip appearance (`duration_ms == 0` uses the platform default per `EmueraConsole.cs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TooltipSettings {
+    pub fore_color: RgbColor,
+    pub back_color: RgbColor,
+    pub delay_ms: i32,
+    pub duration_ms: i32,
+}
+
+impl Default for TooltipSettings {
+    fn default() -> Self {
+        Self {
+            fore_color: RgbColor::new(0, 0, 0),
+            back_color: RgbColor::new(255, 255, 225),
+            delay_ms: 500,
+            duration_ms: 0,
+        }
+    }
+}
+
+/// Decoration of a styled string (`StringStyle` struct).
+///
+/// `font_name == None` means "the config font"; equality compares the effective
+/// names case-insensitively like `Fontname.Equals(.., Config.SCIgnoreCase)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StringStyle {
+    pub color: RgbColor,
+    pub button_color: RgbColor,
+    pub color_changed: bool,
+    pub font_style: i64,
+    pub font_name: Option<String>,
+}
+
+impl StringStyle {
+    /// `StringStyle(color, fontStyle, fontname)`: button colour is the focus colour,
+    /// colour-change is detected later.
+    pub fn new(
+        color: RgbColor,
+        font_style: i64,
+        font_name: Option<&str>,
+        cfg: &ConsoleConfig,
+    ) -> Self {
+        Self::with_color_state(color, false, cfg.focus_color, font_style, font_name, cfg)
+    }
+
+    /// HTML constructor: `color_changed` and `button_color` are fixed by the caller.
+    pub fn with_color_state(
+        color: RgbColor,
+        color_changed: bool,
+        button_color: RgbColor,
+        font_style: i64,
+        font_name: Option<&str>,
+        cfg: &ConsoleConfig,
+    ) -> Self {
+        let name = match font_name {
+            Some(n) if !n.is_empty() => n,
+            _ => cfg.font_name.as_str(),
+        };
+        Self {
+            color,
+            button_color,
+            color_changed,
+            font_style,
+            font_name: Some(name.to_string()),
+        }
+    }
+
+    /// Default style for a config (fore colour, regular, config font).
+    pub fn from_config(cfg: &ConsoleConfig) -> Self {
+        Self::new(cfg.fore_color, FontStyleFlags::REGULAR, None, cfg)
+    }
+
+    /// Font name with `None` resolved against the config font.
+    pub fn effective_font_name<'a>(&'a self, cfg: &'a ConsoleConfig) -> &'a str {
+        self.font_name.as_deref().unwrap_or(&cfg.font_name)
+    }
+}
+
+impl Default for StringStyle {
+    fn default() -> Self {
+        Self::from_config(&ConsoleConfig::default())
+    }
+}
+
+impl PartialEq for StringStyle {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.font_name.as_deref().unwrap_or("");
+        let b = other.font_name.as_deref().unwrap_or("");
+        self.color == other.color
+            && self.button_color == other.button_color
+            && self.color_changed == other.color_changed
+            && self.font_style == other.font_style
+            && a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+impl Eq for StringStyle {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_names() {
+        assert_eq!(DisplayLineAlignment::Left.as_str(), "LEFT");
+        assert_eq!(DisplayLineAlignment::Center.as_str(), "CENTER");
+        assert_eq!(DisplayLineAlignment::Right.as_str(), "RIGHT");
+        assert_eq!(DisplayLineAlignment::default(), DisplayLineAlignment::Left);
+    }
+
+    #[test]
+    fn font_style_bits() {
+        let s = FontStyleFlags::BOLD | FontStyleFlags::UNDERLINE;
+        assert!(FontStyleFlags::is_bold(s));
+        assert!(FontStyleFlags::is_underline(s));
+        assert!(!FontStyleFlags::is_italic(s));
+        assert!(!FontStyleFlags::is_strikeout(s));
+        assert_eq!(FontStyleFlags::REGULAR, 0);
+    }
+
+    #[test]
+    fn style_equality_ignores_font_case() {
+        let cfg = ConsoleConfig::default();
+        let c = RgbColor::new(1, 2, 3);
+        let a = StringStyle::new(c, 0, Some("MS Gothic"), &cfg);
+        let b = StringStyle::new(c, 0, Some("ms gothic"), &cfg);
+        let d = StringStyle::new(c, 1, Some("ms gothic"), &cfg);
+        assert_eq!(a, b);
+        assert_ne!(a, d);
+    }
+
+    #[test]
+    fn empty_font_falls_back_to_config() {
+        let cfg = ConsoleConfig::default();
+        let s = StringStyle::new(cfg.fore_color, 0, Some(""), &cfg);
+        assert_eq!(s.font_name.as_deref(), Some(cfg.font_name.as_str()));
+        assert_eq!(s.button_color, cfg.focus_color);
+        assert!(!s.color_changed);
+        let h = StringStyle::with_color_state(c(), true, c(), 0, None, &cfg);
+        assert!(h.color_changed);
+        fn c() -> RgbColor {
+            RgbColor::new(9, 9, 9)
+        }
+    }
+
+    #[test]
+    fn tooltip_defaults_and_serde() {
+        let t = TooltipSettings::default();
+        assert_eq!((t.delay_ms, t.duration_ms), (500, 0));
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(serde_json::from_str::<TooltipSettings>(&json).unwrap(), t);
+        let cfg = ConsoleConfig::default();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<ConsoleConfig>(&json).unwrap(), cfg);
+    }
+}

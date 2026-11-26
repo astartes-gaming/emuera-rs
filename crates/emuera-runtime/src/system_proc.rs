@@ -427,6 +427,10 @@ fn print_com_choice(proc: &mut Process, names: &[Option<String>], com: i64, inde
         .unwrap_or("");
     let text = train_com_string(name, index);
     proc.console.print_c(&text, true, &proc.game.config);
+    let per_line = proc.game.config.print_c_per_line;
+    if per_line > 0 && (index + 1) % i64::from(per_line) == 0 {
+        proc.console.new_line();
+    }
 }
 
 fn end_call_com_able_xx(proc: &mut Process) -> Step {
@@ -477,6 +481,9 @@ fn end_call_com_able_xx(proc: &mut Process) -> Step {
     }
 
     // everything examined: SHOW_USERCOM
+    if !proc.console.line_is_empty() {
+        proc.console.new_line();
+    }
     store_com_state(proc, list, last, add);
     set_state(proc, SystemStateCode::TrainCallShowUserCom);
     call_forced(proc, "SHOW_USERCOM", false)?;

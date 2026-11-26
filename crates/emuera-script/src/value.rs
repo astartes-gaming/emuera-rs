@@ -153,15 +153,24 @@ pub trait ConsoleQuery {
     fn emit_print(&mut self, _text: &str) {}
     fn emit_print_plain(&mut self, _text: &str) {}
     fn emit_print_single_line(&mut self, _text: &str) {}
-    fn emit_print_html(&mut self, _html: &str, _no_newline: bool) {}
+    fn emit_print_html(&mut self, _html: &str, _no_newline: bool) -> Result<(), EmueraError> {
+        Ok(())
+    }
     fn emit_print_img(&mut self, _name: &str) {}
     fn emit_print_shape(&mut self, _kind: &str, _params: &[i32]) {}
     fn emit_print_temporary_line(&mut self, _text: &str) {}
     fn emit_new_line(&mut self) {}
     fn emit_print_c(&mut self, _text: &str, _right_align: bool, _config: &Config) {}
     fn emit_draw_line(&mut self, _config: &Config) {}
-    fn emit_draw_custom_line(&mut self, _pattern: &str, _config: &Config) {}
+    fn emit_draw_custom_line(&mut self, _pattern: &str, _config: &Config) -> Result<(), EmueraError> {
+        Ok(())
+    }
     fn emit_set_draw_line_str(&mut self, _s: Option<String>) {}
+    fn emit_print_button_c_int(&mut self, _text: &str, _value: i64, _right_align: bool, _config: &Config) {}
+    fn emit_print_button_c_str(&mut self, _text: &str, _value: &str, _right_align: bool, _config: &Config) {}
+    fn last_line_is_empty(&self) -> bool {
+        false
+    }
     fn emit_print_button_int(&mut self, _text: &str, _value: i64) {}
     fn emit_print_button_str(&mut self, _text: &str, _value: &str) {}
     fn emit_clear_display(&mut self) {}

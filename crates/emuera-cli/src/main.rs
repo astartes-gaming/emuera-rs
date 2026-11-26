@@ -950,6 +950,7 @@ impl ConsoleQuery for CapturedConsole {
         window_title(self: &Self) -> Option<&str>;
         set_window_title(self: &mut Self, title: &str);
         draw_line_str(self: &Self) -> Option<&str>;
+        get_st_bar(self: &Self, pattern: &str, config: &Config) -> String;
         color(self: &Self, config: &Config) -> i64;
         bg_color(self: &Self, config: &Config) -> i64;
         focus_color(self: &Self, config: &Config) -> i64;
@@ -966,14 +967,17 @@ impl ConsoleQuery for CapturedConsole {
         emit_print(self: &mut Self, text: &str);
         emit_print_plain(self: &mut Self, text: &str);
         emit_print_single_line(self: &mut Self, text: &str);
-        emit_print_html(self: &mut Self, html: &str, no_newline: bool);
+        emit_print_html(self: &mut Self, html: &str, no_newline: bool) -> Result<(), EmueraError>;
         emit_print_img(self: &mut Self, name: &str);
         emit_print_shape(self: &mut Self, kind: &str, params: &[i32]);
         emit_print_temporary_line(self: &mut Self, text: &str);
         emit_new_line(self: &mut Self);
         emit_print_c(self: &mut Self, text: &str, right_align: bool, config: &Config);
         emit_draw_line(self: &mut Self, config: &Config);
-        emit_draw_custom_line(self: &mut Self, pattern: &str, config: &Config);
+        emit_draw_custom_line(self: &mut Self, pattern: &str, config: &Config) -> Result<(), EmueraError>;
+        emit_print_button_c_int(self: &mut Self, text: &str, value: i64, right_align: bool, config: &Config);
+        emit_print_button_c_str(self: &mut Self, text: &str, value: &str, right_align: bool, config: &Config);
+        last_line_is_empty(self: &Self) -> bool;
         emit_set_draw_line_str(self: &mut Self, s: Option<String>);
         emit_print_button_int(self: &mut Self, text: &str, value: i64);
         emit_print_button_str(self: &mut Self, text: &str, value: &str);
@@ -1011,14 +1015,14 @@ impl RuntimeConsole for CapturedConsole {
         print(self: &mut Self, text: &str);
         print_plain(self: &mut Self, text: &str);
         print_single_line(self: &mut Self, text: &str);
-        print_html(self: &mut Self, html: &str, no_newline: bool);
+        print_html(self: &mut Self, html: &str, no_newline: bool) -> Result<(), EmueraError>;
         print_img(self: &mut Self, name: &str);
         print_shape(self: &mut Self, kind: &str, params: &[i32]);
         print_temporary_line(self: &mut Self, text: &str);
         new_line(self: &mut Self);
         print_c(self: &mut Self, text: &str, right_align: bool, config: &Config);
         draw_line(self: &mut Self, config: &Config);
-        draw_custom_line(self: &mut Self, pattern: &str, config: &Config);
+        draw_custom_line(self: &mut Self, pattern: &str, config: &Config) -> Result<(), EmueraError>;
         set_draw_line_str(self: &mut Self, s: Option<String>);
         print_button(self: &mut Self, text: &str, value: ButtonValue);
         clear_display(self: &mut Self);
@@ -1040,6 +1044,9 @@ impl RuntimeConsole for CapturedConsole {
         set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
         output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
         last_line_is_temporary(self: &Self) -> bool;
+        configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);
+        on_wait_input(self: &mut Self, req: &InputRequest);
+        print_button_c(self: &mut Self, text: &str, value: ButtonValue, right_align: bool, config: &Config);
     }
 }
 
