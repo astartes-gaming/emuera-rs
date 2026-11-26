@@ -541,6 +541,40 @@ QUIT
 }
 
 #[test]
+fn builtin_method_as_statement_stores_result_and_results() {
+    // era紅魔館protoNTR MAP_PRINT.ERB relies on `TOHALF X` / `TOINT RESULTS` /
+    // `TOSTR N` / `TOFULL RESULTS` writing their return values to RESULT/RESULTS.
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+#DIMS PARTS, 10
+RESULTS = stale
+SPLIT "■/２２/■", "/", PARTS
+SIF RESULT != 3
+    THROW SPLIT count missing
+TOHALF PARTS:0
+TOINT RESULTS
+FLAG:0 = RESULT
+TOHALF PARTS:1
+SIF RESULTS != "22"
+    THROW TOHALF did not store RESULTS
+TOINT RESULTS
+FLAG:1 = RESULT
+TOSTR 7
+TOFULL RESULTS
+SIF RESULTS != "７"
+    THROW TOSTR/TOFULL did not store RESULTS
+STRLENS("abcd")
+FLAG:2 = RESULT
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 3), [0, 22, 4]);
+}
+
+#[test]
 fn character_instructions_preserve_identity_and_data() {
     let (_root, _saves, mut process) = fixture(
         r"

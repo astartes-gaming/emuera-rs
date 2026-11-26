@@ -117,7 +117,12 @@ pub(crate) fn exec_non_flow_instruction(
         Null => {}
         Method => {
             if let InstructionArg::MethodExpr(expr) = arg {
-                env.with_eval_ctx(pos, |ctx| eval_expr(expr, ctx))?;
+                // C# METHOD_Instruction: an expression method called as a statement
+                // stores its return value in RESULT (Int) or RESULTS (Str).
+                match env.with_eval_ctx(pos, |ctx| eval_expr(expr, ctx))? {
+                    Value::Int(v) => env.vars.set_result(v),
+                    Value::Str(s) => env.vars.set_results(s),
+                }
             }
         }
         Set | TIMES | SWAP | SETBIT | CLEARBIT | INVERTBIT | POWER => mutate(env, code, arg)?,
