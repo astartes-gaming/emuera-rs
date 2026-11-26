@@ -612,7 +612,7 @@ fn chara_csv_search_msort_system_and_console_methods() {
         env.eval_int("SAVETEXT(\"L1\" + UNICODE(13) + UNICODE(10) + \"L2\", 7, 1, 1)"),
         1
     );
-    assert_eq!(env.eval_str("LOADTEXT(7)"), "L1\nL2");
+    assert_eq!(env.eval_str("LOADTEXT(7, 1)"), "L1\nL2");
 
     // ConsoleQuery + MOUSESKIP deprecation warning + Phase 6/7 NotImpl
     let mut mock = MockConsole;
@@ -654,4 +654,80 @@ fn chara_csv_search_msort_system_and_console_methods() {
         env.eval("GCREATE(0, 100, 100)"),
         Err(EmueraError::NotImpl { .. })
     ));
+}
+
+#[test]
+fn savetext_loadtext_savdir_utf8_overwrite_and_range() {
+    let mut env = TestEnv::new("savetext_parity", None);
+    let sav = env.dir.join("sav").join("txt03.txt");
+    let root = env.dir.join("txt03.txt");
+
+    // use_save_folder = true: default -> sav/
+    env.config.use_save_folder = true;
+    assert_eq!(env.eval_int("SAVETEXT(\"a\", 3)"), 1);
+    assert!(sav.is_file());
+    assert!(!root.exists());
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "a");
+
+    // Existing file is always overwritten (arg 3 is force_savdir, not a guard)
+    assert_eq!(env.eval_int("SAVETEXT(\"b\", 3, 0)"), 1);
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "b");
+    assert_eq!(env.eval_int("SAVETEXT(\"c\", 3, 1)"), 1);
+    assert_eq!(env.eval_str("LOADTEXT(3, 1)"), "c");
+
+    // force_UTF8 writes UTF-8 with BOM; non-forced uses the legacy encoding
+    assert_eq!(env.eval_int("SAVETEXT(\"あ\", 3, 0, 1)"), 1);
+    let bytes = std::fs::read(&sav).unwrap();
+    assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+    assert_eq!(&bytes[3..], "あ".as_bytes());
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "あ");
+    assert_eq!(env.eval_int("SAVETEXT(\"あ\", 3, 0, 0)"), 1);
+    let bytes = std::fs::read(&sav).unwrap();
+    assert_ne!(&bytes[..3.min(bytes.len())], &[0xEF, 0xBB, 0xBF]);
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "あ");
+
+    // BOM-less UTF-8 is decoded as UTF-8 only with force_UTF8
+    std::fs::write(&sav, "い".as_bytes()).unwrap();
+    assert_eq!(env.eval_str("LOADTEXT(3, 0, 1)"), "い");
+
+    // CRLF -> LF
+    std::fs::write(&sav, b"x\r\ny\r\n").unwrap();
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "x\ny\n");
+
+    // use_save_folder = false: root unless force_savdir
+    env.config.use_save_folder = false;
+    assert_eq!(env.eval_int("SAVETEXT(\"r\", 3)"), 1);
+    assert!(root.is_file());
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "r");
+    assert_eq!(env.eval_str("LOADTEXT(3, 1)"), "x\ny\n");
+    assert_eq!(env.eval_int("SAVETEXT(\"s\", 3, 1)"), 1);
+    assert_eq!(env.eval_str("LOADTEXT(3, 1)"), "s");
+    assert_eq!(env.eval_str("LOADTEXT(3)"), "r");
+
+    // Out-of-range numbers
+    assert_eq!(env.eval_int("SAVETEXT(\"z\", -1)"), 0);
+    assert_eq!(env.eval_int("SAVETEXT(\"z\", 9223372036854775807)"), 0);
+    assert_eq!(env.eval_str("LOADTEXT(-1)"), "");
+    assert_eq!(env.eval_str("LOADTEXT(9223372036854775807)"), "");
+    assert_eq!(env.eval_str("LOADTEXT(99)"), "");
+}
+
+#[test]
+fn savetext_loadtext_argument_checks() {
+    let mut env = TestEnv::new("savetext_args", None);
+    assert!(env.eval("SAVETEXT(\"a\", 1, , 1)").is_err());
+    assert!(env.eval("SAVETEXT(\"a\")").is_err());
+    assert!(env.eval("SAVETEXT(\"a\", 1, 0, 0, 0)").is_err());
+    assert!(env.eval("SAVETEXT(1, 1)").is_err());
+    assert!(env.eval("LOADTEXT()").is_err());
+    assert!(env.eval("LOADTEXT(1, , 1)").is_err());
+    assert!(env.eval("LOADTEXT(1, 0, 0, 0)").is_err());
+    assert!(env.eval("LOADTEXT(\"x\")").is_err());
+    assert!(env.eval("FIND_CHARADATA(1)").is_err());
+    assert!(env.eval("FIND_CHARADATA(\"a\", \"b\")").is_err());
+    // Valid arities pass check_args; with no bridge invoker the failure is a runtime one.
+    for src in ["FIND_CHARADATA()", "FIND_CHARADATA(\"foo*\")"] {
+        let msg = format!("{:?}", env.eval(src).unwrap_err());
+        assert!(!msg.contains("引数の数"), "{src}: {msg}");
+    }
 }

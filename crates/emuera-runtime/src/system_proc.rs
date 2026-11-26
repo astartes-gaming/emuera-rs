@@ -1027,6 +1027,7 @@ fn load_game_wait_input(proc: &mut Process, result: i64, opening: bool) -> Step 
     );
     proc.state.temp_load_slot = -1;
     loaded?;
+    proc.state.reset_static_privates();
     delete_prev_state(proc);
     begin_data_loaded(proc)
 }

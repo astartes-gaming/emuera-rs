@@ -43,8 +43,11 @@ pub fn check_args(
         BuiltinMethodId::ChkData => check_fixed_types(name, args, &[ValueType::Int]),
         BuiltinMethodId::ChkCharaData => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::FindCharaData => {
-            check_min_max(name, args, 1, 1)?;
-            require_arg(name, args, 0, ValueType::Str)
+            check_min_max(name, args, 0, 1)?;
+            if let Some(Some(_)) = args.first() {
+                require_arg(name, args, 0, ValueType::Str)?;
+            }
+            Ok(())
         }
         BuiltinMethodId::GetKey
         | BuiltinMethodId::GetKeyTriggered
@@ -281,7 +284,10 @@ pub fn eval(
             Ok(Value::Int(invoker.chk_chara_data(&name, &mut env)?))
         }
         BuiltinMethodId::FindCharaData => {
-            let pattern = eval_str(args[0].as_ref().unwrap(), ctx)?;
+            let pattern = match args.first().and_then(|a| a.as_ref()) {
+                Some(e) => eval_str(e, ctx)?,
+                None => "*".to_string(),
+            };
             let (invoker, mut env) = ctx.split_user();
             let Some(invoker) = invoker else {
                 return Err(not_impl_bridge(id, &env.position));

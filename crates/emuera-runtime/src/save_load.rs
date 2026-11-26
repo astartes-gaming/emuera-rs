@@ -11,8 +11,15 @@
 //!
 //! Reading auto-detects the format from the header. Every path is built from
 //! `resolve_sav_dir(base_dir, config)` / `resolve_dat_dir(base_dir)`, never from anything else.
+//!
+//! Deliberate hardening vs. C# reference: corrupt headers/counts (odd UTF-16 byte lengths,
+//! negative run/character counts, invalid `.dat` characters) are rejected rather than clamped,
+//! loads stage into a clone so failed loads never partially mutate live state, and non-`SAVEDATA`
+//! keys in binary files are discarded.
 
-use emuera_core::{Config, EmueraError, ReplaceConfig, decode_era_bytes, encode_era_str};
+use emuera_core::{
+    Config, EmueraError, ReplaceConfig, UseLanguage, decode_era_bytes, encode_era_str,
+};
 use emuera_data::var_code::{
     COUNT_SAVE_CHARACTER_INTEGER, COUNT_SAVE_CHARACTER_INTEGER_ARRAY, COUNT_SAVE_CHARACTER_STRING,
     COUNT_SAVE_CHARACTER_STRING_ARRAY, COUNT_SAVE_INTEGER, COUNT_SAVE_INTEGER_ARRAY,
@@ -165,9 +172,6 @@ const EB_ZEROA1: u8 = 0xF1;
 const EB_ZEROA2: u8 = 0xF2;
 const EB_EOD: u8 = 0xFF;
 
-/// Upper bound of elements of one array read from a file (guards against hostile sizes).
-const MAX_ARRAY_ELEMS: usize = 1 << 20;
-
 // ---------------------------------------------------------------------------------------------
 // generic element handling
 // ---------------------------------------------------------------------------------------------
@@ -237,43 +241,6 @@ enum LoadTarget<'a> {
     S1(&'a mut [Option<String>]),
     S2(usize, usize, &'a mut [Option<String>]),
     S3(usize, usize, usize, &'a mut [Option<String>]),
-}
-
-fn copy1<T: Clone + Default>(dst: &mut [T], src: &[T]) {
-    for (i, d) in dst.iter_mut().enumerate() {
-        *d = src.get(i).cloned().unwrap_or_default();
-    }
-}
-
-fn copy2<T: Clone + Default>(dst: &mut [T], dd: (usize, usize), src: &[T], sd: (usize, usize)) {
-    for x in 0..dd.0 {
-        for y in 0..dd.1 {
-            dst[x * dd.1 + y] = if x < sd.0 && y < sd.1 {
-                src[x * sd.1 + y].clone()
-            } else {
-                T::default()
-            };
-        }
-    }
-}
-
-fn copy3<T: Clone + Default>(
-    dst: &mut [T],
-    dd: (usize, usize, usize),
-    src: &[T],
-    sd: (usize, usize, usize),
-) {
-    for x in 0..dd.0 {
-        for y in 0..dd.1 {
-            for z in 0..dd.2 {
-                dst[(x * dd.1 + y) * dd.2 + z] = if x < sd.0 && y < sd.1 && z < sd.2 {
-                    src[(x * sd.1 + y) * sd.2 + z].clone()
-                } else {
-                    T::default()
-                };
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -514,10 +481,9 @@ impl<'a> BinReader<'a> {
             return None;
         }
         let version = r.u32().ok()?;
-        let count = r.u32().ok()? as usize;
-        for _ in 0..count {
-            r.u32().ok()?;
-        }
+        let count = r.u32().ok()?;
+        let skip = usize::try_from(count).ok()?.checked_mul(4)?;
+        r.take(skip).ok()?;
         (version == BD_VERSION_1808).then_some(r)
     }
 
@@ -561,23 +527,24 @@ impl<'a> BinReader<'a> {
         let mut shift = 0u32;
         loop {
             let b = self.u8()?;
+            if shift == 28 && (b & 0xF0) != 0 {
+                return Err(file_err("バイナリデータの異常"));
+            }
             len |= usize::from(b & 0x7F) << shift;
             if b & 0x80 == 0 {
                 break;
             }
             shift += 7;
-            if shift > 28 {
-                return Err(file_err("バイナリデータの異常"));
-            }
         }
         if !len.is_multiple_of(2) {
             return Err(file_err("バイナリデータの異常"));
         }
         let bytes = self.take(len)?;
-        #[allow(clippy::chunks_exact_to_as_chunks)]
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         Ok(String::from_utf16_lossy(&units))
     }
@@ -620,109 +587,132 @@ impl<'a> BinReader<'a> {
         Ok((Some(self.string()?), t))
     }
 
-    fn arr1<T: Elem>(&mut self) -> Result<Vec<T>, EmueraError> {
-        let n = self.dim()?;
-        if n > MAX_ARRAY_ELEMS {
-            return Err(file_err("バイナリデータの異常"));
-        }
-        let mut a = vec![T::default(); n];
-        let mut x = 0usize;
-        loop {
-            let b = self.u8()?;
-            if b == EB_EOD {
-                break;
-            }
-            if b == EB_ZERO {
-                x = x.saturating_add(self.count()?);
-                continue;
-            }
-            let v = T::get(self, b)?;
-            *a.get_mut(x).ok_or_else(|| file_err("バイナリデータの異常"))? = v;
-            x += 1;
-        }
-        Ok(a)
+    fn advance_axis(coordinate: usize, count: usize, dim: usize) -> Result<usize, EmueraError> {
+        coordinate.checked_add(count).filter(|&next| next <= dim).ok_or_else(|| file_err("バイナリデータの異常"))
     }
 
-    fn arr2<T: Elem>(&mut self) -> Result<(usize, usize, Vec<T>), EmueraError> {
+    fn read_arr1<T: Elem>(&mut self, mut dst: Option<&mut [T]>) -> Result<(), EmueraError> {
+        if let Some(t) = &mut dst {
+            t.fill(T::default());
+        }
+        let d0 = self.dim()?;
+        let mut x = 0;
+        loop {
+            match self.u8()? {
+                EB_EOD => return Ok(()),
+                EB_ZERO => x = Self::advance_axis(x, self.count()?, d0)?,
+                b => {
+                    if x >= d0 {
+                        return Err(file_err("バイナリデータの異常"));
+                    }
+                    let value = T::get(self, b)?;
+                    if let Some(slot) = dst.as_deref_mut().and_then(|t| t.get_mut(x)) {
+                        *slot = value;
+                    }
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    fn read_arr2<T: Elem>(&mut self, mut dst: Option<(usize, usize, &mut [T])>) -> Result<(), EmueraError> {
         let d0 = self.dim()?;
         let d1 = self.dim()?;
-        let total = d0
-            .checked_mul(d1)
-            .filter(|&t| t <= MAX_ARRAY_ELEMS)
-            .ok_or_else(|| file_err("バイナリデータの異常"))?;
-        let mut a = vec![T::default(); total];
-        let (mut x, mut y) = (0usize, 0usize);
+        if let Some((t0, t1, t)) = &mut dst {
+            if *t0 < d0 || *t1 < d1 {
+                let clear0 = (*t0).min(d0);
+                let clear1 = (*t1).min(d1);
+                for x in 0..clear0 {
+                    for y in 0..clear1 {
+                        t[x * *t1 + y] = T::default();
+                    }
+                }
+            } else {
+                t.fill(T::default());
+            }
+        }
+        let mut x = 0;
+        let mut y = 0;
         loop {
-            let b = self.u8()?;
-            match b {
-                EB_EOD => break,
-                EB_ZEROA1 => {
-                    x = x.saturating_add(self.count()?);
+            match self.u8()? {
+                EB_EOD => return Ok(()),
+                b @ (EB_ZEROA1 | EB_EOA1) => {
+                    let count = if b == EB_EOA1 { 1 } else { self.count()? };
+                    x = Self::advance_axis(x, count, d0)?;
                     y = 0;
                 }
-                EB_EOA1 => {
-                    x += 1;
-                    y = 0;
-                }
-                EB_ZERO => y = y.saturating_add(self.count()?),
-                _ => {
-                    let v = T::get(self, b)?;
+                EB_ZERO => y = Self::advance_axis(y, self.count()?, d1)?,
+                b => {
                     if x >= d0 || y >= d1 {
                         return Err(file_err("バイナリデータの異常"));
                     }
-                    a[x * d1 + y] = v;
+                    let value = T::get(self, b)?;
+                    if let Some((t0, t1, t)) = &mut dst
+                        && x < *t0
+                        && y < *t1
+                    {
+                        t[x * *t1 + y] = value;
+                    }
                     y += 1;
                 }
             }
         }
-        Ok((d0, d1, a))
     }
 
-    fn arr3<T: Elem>(&mut self) -> Result<(usize, usize, usize, Vec<T>), EmueraError> {
+    fn read_arr3<T: Elem>(&mut self, mut dst: Option<(usize, usize, usize, &mut [T])>) -> Result<(), EmueraError> {
         let d0 = self.dim()?;
         let d1 = self.dim()?;
         let d2 = self.dim()?;
-        let total = d0
-            .checked_mul(d1)
-            .and_then(|t| t.checked_mul(d2))
-            .filter(|&t| t <= MAX_ARRAY_ELEMS)
-            .ok_or_else(|| file_err("バイナリデータの異常"))?;
-        let mut a = vec![T::default(); total];
-        let (mut x, mut y, mut z) = (0usize, 0usize, 0usize);
+        if let Some((t0, t1, t2, t)) = &mut dst {
+            if *t0 < d0 || *t1 < d1 || *t2 < d2 {
+                let clear0 = (*t0).min(d0);
+                let clear1 = (*t1).min(d1);
+                let clear2 = (*t2).min(d2);
+                for x in 0..clear0 {
+                    for y in 0..clear1 {
+                        for z in 0..clear2 {
+                            t[(x * *t1 + y) * *t2 + z] = T::default();
+                        }
+                    }
+                }
+            } else {
+                t.fill(T::default());
+            }
+        }
+        let mut x = 0;
+        let mut y = 0;
+        let mut z = 0;
         loop {
-            let b = self.u8()?;
-            match b {
-                EB_EOD => break,
-                EB_ZEROA2 => {
-                    x = x.saturating_add(self.count()?);
+            match self.u8()? {
+                EB_EOD => return Ok(()),
+                b @ (EB_ZEROA2 | EB_EOA2) => {
+                    let count = if b == EB_EOA2 { 1 } else { self.count()? };
+                    x = Self::advance_axis(x, count, d0)?;
                     y = 0;
                     z = 0;
                 }
-                EB_EOA2 => {
-                    x += 1;
-                    y = 0;
+                b @ (EB_ZEROA1 | EB_EOA1) => {
+                    let count = if b == EB_EOA1 { 1 } else { self.count()? };
+                    y = Self::advance_axis(y, count, d1)?;
                     z = 0;
                 }
-                EB_ZEROA1 => {
-                    y = y.saturating_add(self.count()?);
-                    z = 0;
-                }
-                EB_EOA1 => {
-                    y += 1;
-                    z = 0;
-                }
-                EB_ZERO => z = z.saturating_add(self.count()?),
-                _ => {
-                    let v = T::get(self, b)?;
+                EB_ZERO => z = Self::advance_axis(z, self.count()?, d2)?,
+                b => {
                     if x >= d0 || y >= d1 || z >= d2 {
                         return Err(file_err("バイナリデータの異常"));
                     }
-                    a[(x * d1 + y) * d2 + z] = v;
+                    let value = T::get(self, b)?;
+                    if let Some((t0, t1, t2, t)) = &mut dst
+                        && x < *t0
+                        && y < *t1
+                        && z < *t2
+                    {
+                        t[(x * *t1 + y) * *t2 + z] = value;
+                    }
                     z += 1;
                 }
             }
         }
-        Ok((d0, d1, d2, a))
     }
 
     /// Reads one value of type `ty`; stores it into `target` when the shapes match, otherwise the
@@ -741,42 +731,30 @@ impl<'a> BinReader<'a> {
                     *t = norm_str(s);
                 }
             }
-            T_INT_ARRAY => {
-                let a = self.arr1::<i64>()?;
-                if let Some(LoadTarget::I1(t)) = target {
-                    copy1(t, &a);
-                }
-            }
-            T_INT_ARRAY_2D => {
-                let (d0, d1, a) = self.arr2::<i64>()?;
-                if let Some(LoadTarget::I2(t0, t1, t)) = target {
-                    copy2(t, (t0, t1), &a, (d0, d1));
-                }
-            }
-            T_INT_ARRAY_3D => {
-                let (d0, d1, d2, a) = self.arr3::<i64>()?;
-                if let Some(LoadTarget::I3(t0, t1, t2, t)) = target {
-                    copy3(t, (t0, t1, t2), &a, (d0, d1, d2));
-                }
-            }
-            T_STR_ARRAY => {
-                let a = self.arr1::<Option<String>>()?;
-                if let Some(LoadTarget::S1(t)) = target {
-                    copy1(t, &a);
-                }
-            }
-            T_STR_ARRAY_2D => {
-                let (d0, d1, a) = self.arr2::<Option<String>>()?;
-                if let Some(LoadTarget::S2(t0, t1, t)) = target {
-                    copy2(t, (t0, t1), &a, (d0, d1));
-                }
-            }
-            T_STR_ARRAY_3D => {
-                let (d0, d1, d2, a) = self.arr3::<Option<String>>()?;
-                if let Some(LoadTarget::S3(t0, t1, t2, t)) = target {
-                    copy3(t, (t0, t1, t2), &a, (d0, d1, d2));
-                }
-            }
+            T_INT_ARRAY => self.read_arr1(match target {
+                Some(LoadTarget::I1(t)) => Some(t),
+                _ => None,
+            })?,
+            T_INT_ARRAY_2D => self.read_arr2(match target {
+                Some(LoadTarget::I2(t0, t1, t)) => Some((t0, t1, t)),
+                _ => None,
+            })?,
+            T_INT_ARRAY_3D => self.read_arr3(match target {
+                Some(LoadTarget::I3(t0, t1, t2, t)) => Some((t0, t1, t2, t)),
+                _ => None,
+            })?,
+            T_STR_ARRAY => self.read_arr1(match target {
+                Some(LoadTarget::S1(t)) => Some(t),
+                _ => None,
+            })?,
+            T_STR_ARRAY_2D => self.read_arr2(match target {
+                Some(LoadTarget::S2(t0, t1, t)) => Some((t0, t1, t)),
+                _ => None,
+            })?,
+            T_STR_ARRAY_3D => self.read_arr3(match target {
+                Some(LoadTarget::S3(t0, t1, t2, t)) => Some((t0, t1, t2, t)),
+                _ => None,
+            })?,
             _ => return Err(file_err("データ異常")),
         }
         Ok(())
@@ -1031,7 +1009,6 @@ fn load_chara_binary(
     r: &mut BinReader<'_>,
     idents: &IdentifierDictionary,
     ch: &mut CharacterData,
-    vars_chara_defs: &[UserDefinedVarDef],
 ) -> Result<(), EmueraError> {
     let mut user_section = false;
     loop {
@@ -1042,6 +1019,7 @@ fn load_chara_binary(
                 continue;
             }
             T_EOF | T_EOC => return Ok(()),
+            T_INT_ARRAY_3D | T_STR_ARRAY_3D => return Err(file_err("データ異常")),
             _ => {}
         }
         let resolved = key.as_deref().and_then(|k| resolve(idents, k));
@@ -1054,7 +1032,6 @@ fn load_chara_binary(
                 }
                 _ => None,
             };
-            let _ = vars_chara_defs;
             let target = slot
                 .and_then(|s| ch.user_def_vars.get_mut(s))
                 .map(chara_arr_target);
@@ -1102,15 +1079,10 @@ type Int2D = HashMap<String, Vec<Vec<i64>>>;
 type Int3D = HashMap<String, Vec<Vec<Vec<i64>>>>;
 
 impl TextReader {
-    fn new(bytes: &[u8], config: &Config) -> Self {
-        let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF])
-            || bytes.starts_with(&[0xFF, 0xFE])
-            || bytes.starts_with(&[0xFE, 0xFF]);
-        let text = if !has_bom && config.system_save_in_utf8 {
-            String::from_utf8_lossy(bytes).into_owned()
-        } else {
-            decode_era_bytes(bytes, config.use_language)
-        };
+    fn new(bytes: &[u8], _config: &Config) -> Self {
+        // C# EraDataReader (`EraDataStream.cs:41` + `Config.cs:17`) always uses Shift_JIS
+        // (with BOM auto-detection) regardless of `UseLanguage`.
+        let text = decode_era_bytes(bytes, UseLanguage::Japanese);
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
         if lines.last().is_some_and(String::is_empty) {
@@ -1944,7 +1916,7 @@ fn encode_text_file(text: &str, config: &Config) -> Vec<u8> {
         out.extend_from_slice(text.as_bytes());
         out
     } else {
-        encode_era_str(text, false, config.use_language)
+        encode_era_str(text, false, UseLanguage::Japanese)
     }
 }
 
@@ -1987,13 +1959,13 @@ fn decode_normal_binary(
     let text = r.string()?;
     reset_for_load(vars, constant, replace, version, text);
     let n = usize::try_from(r.i64()?).map_err(|_| file_err("バイナリデータの異常"))?;
-    if n > 100_000 || n > r.remaining() {
+    if n > r.remaining() {
         return Err(file_err("バイナリデータの異常"));
     }
     vars.characters.clear();
     for _ in 0..n {
         let mut ch = CharacterData::empty(constant, &vars.user_def_chara_defs);
-        load_chara_binary(r, idents, &mut ch, &vars.user_def_chara_defs)?;
+        load_chara_binary(r, idents, &mut ch)?;
         vars.characters.push(ch);
     }
     while load_variable_binary(r, idents, vars)? {}
@@ -2012,6 +1984,9 @@ fn decode_normal_text(
     let text = r.read_string()?;
     reset_for_load(vars, constant, replace, version, text);
     let n = usize::try_from(r.read_i64()?).map_err(|_| file_err("数値として認識できません"))?;
+    if n > r.lines.len().saturating_sub(r.pos) {
+        return Err(eof_err());
+    }
     vars.characters.clear();
     for _ in 0..n {
         let mut ch = CharacterData::empty(constant, &vars.user_def_chara_defs);
@@ -2106,9 +2081,9 @@ pub fn check_chara_data(
 ) -> EraDataResult {
     match chara_path(base_dir, name) {
         Ok(path) => check_file(&path, EraSaveFileType::Chara, config, &vars.game_base),
-        Err(e) => EraDataResult {
-            state: EraDataState::InvalidFile,
-            data_message: error_message(&e),
+        Err(_) => EraDataResult {
+            state: EraDataState::FileNotFound,
+            data_message: "----".to_string(),
         },
     }
 }
@@ -2309,7 +2284,9 @@ pub fn load_chara(
     idents: &IdentifierDictionary,
     vars: &mut VariableData,
 ) -> Result<bool, EmueraError> {
-    let path = chara_path(base_dir, file)?;
+    let Ok(path) = chara_path(base_dir, file) else {
+        return Ok(false);
+    };
     if !path.is_file() {
         return Ok(false);
     }
@@ -2330,10 +2307,13 @@ pub fn load_chara(
     }
     r.string()?;
     let n = usize::try_from(r.i64()?).map_err(|_| file_err("バイナリデータの異常"))?;
+    if n > r.remaining() {
+        return Err(file_err("バイナリデータの異常"));
+    }
     let mut added = Vec::new();
     for _ in 0..n {
         let mut ch = CharacterData::empty(constant, &vars.user_def_chara_defs);
-        load_chara_binary(&mut r, idents, &mut ch, &vars.user_def_chara_defs)?;
+        load_chara_binary(&mut r, idents, &mut ch)?;
         added.push(ch);
     }
     vars.characters.extend(added);
@@ -2373,7 +2353,9 @@ pub fn get_dat_files(
     is_chara: bool,
     pattern: &str,
 ) -> Result<Vec<String>, EmueraError> {
-    if pattern.contains(['/', '\\', ':']) || pattern.contains("..") {
+    if pattern.contains(['/', '\\', ':', '"', '<', '>', '|'])
+        || pattern.chars().any(|ch| ch < '\x20')
+    {
         return Err(EmueraError::code(format!("不正なファイル名です: {pattern}")));
     }
     let dir = resolve_dat_dir(base_dir);
@@ -2411,9 +2393,12 @@ pub fn get_dat_files(
     Ok(files)
 }
 
-/// `CheckDatFilename`: rejects names that would escape the save directory.
+/// `CheckDatFilename`: rejects invalid path characters.
 pub fn check_dat_filename(name: &str) -> Result<(), EmueraError> {
-    if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
+    if name.is_empty()
+        || name.contains(['/', '\\', ':', '"', '<', '>', '|', '*', '?'])
+        || name.chars().any(|ch| ch < '\x20')
+    {
         return Err(EmueraError::code(format!("不正なファイル名です: {name}")));
     }
     Ok(())
@@ -2682,7 +2667,7 @@ mod tests {
         );
         assert_eq!(
             check_chara_data(&dir.0, "..\\x", &w.config, &w.vars).state,
-            EraDataState::InvalidFile
+            EraDataState::FileNotFound
         );
 
         let mut o = make_world(true, false);
@@ -2732,22 +2717,312 @@ mod tests {
         w.arr1(&strs);
         w.string("終わり");
         let mut r = BinReader { buf: &w.buf, pos: 0 };
-        assert_eq!(r.arr1::<i64>().unwrap(), {
-            let mut v = one.clone();
-            v.truncate(9);
-            v
-        });
-        assert_eq!(r.arr2::<i64>().unwrap(), (5, 3, two));
-        assert_eq!(r.arr3::<i64>().unwrap(), (2, 3, 4, three));
-        assert_eq!(r.arr1::<Option<String>>().unwrap(), strs);
+        let mut one_out = [0; 9];
+        let mut two_out = [0; 15];
+        let mut three_out = [0; 24];
+        let mut strs_out = [const { None }; 6];
+        r.read_arr1(Some(&mut one_out)).unwrap();
+        r.read_arr2(Some((5, 3, &mut two_out))).unwrap();
+        r.read_arr3(Some((2, 3, 4, &mut three_out))).unwrap();
+        r.read_arr1(Some(&mut strs_out)).unwrap();
+        assert_eq!(one_out.as_slice(), one);
+        assert_eq!(two_out.as_slice(), two);
+        assert_eq!(three_out.as_slice(), three);
+        assert_eq!(strs_out.as_slice(), strs);
         assert_eq!(r.string().unwrap(), "終わり");
+    }
+
+
+    #[test]
+    fn csharp_1808_wire_bytes() {
+        let golden = [
+            0x89, 0x45, 0x52, 0x41, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x10, 0x07, 0, 0, 0, 0, 0, 0,
+            3, 4, 0x42, 0x30, 0x41, 0,
+            0, 207, 0xd0, 208, 0, 0xd0, 255, 255,
+            0xd0, 0, 128, 0xd0, 255, 127,
+            0xd1, 0, 0, 0, 128, 0xd1, 255, 255, 255, 127,
+            0xd2, 0, 0, 0, 0, 0, 0, 0, 128,
+            0xd2, 255, 255, 255, 255, 255, 255, 255, 127,
+            3, 0, 0, 0, 0xf0, 1, 5, 0xff,
+            2, 0, 0, 0, 2, 0, 0, 0, 0xf1, 1, 0xf0, 1, 6, 0xe0, 0xff,
+            2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0,
+            0xf2, 1, 0xf1, 1, 0xf0, 1, 7, 0xe0, 0xe1, 0xff,
+            // 128 UTF-16LE bytes, with a two-byte 7-bit length.
+            0x80, 0x01,
+        ];
+        let golden: Vec<u8> = golden.into_iter().chain([0x41, 0].repeat(64)).collect();
+        let values = [
+            0, 207, 208, -1, i64::from(i16::MIN), i64::from(i16::MAX),
+            i64::from(i32::MIN), i64::from(i32::MAX), i64::MIN, i64::MAX,
+        ];
+        let mut w = BinWriter::new();
+        w.header();
+        w.file_type(EraSaveFileType::Chara);
+        w.string("あA");
+        for v in values {
+            w.m_int(v);
+        }
+        w.arr1(&[0, 5, 0]);
+        w.arr2(2, 2, &[0, 0, 0, 6]);
+        w.arr3(2, 2, 2, &[0, 0, 0, 0, 0, 0, 0, 7]);
+        w.string(&"A".repeat(64));
+        assert_eq!(w.buf, golden);
+
+        let mut r = BinReader::create(&golden).unwrap();
+        assert_eq!(r.file_type().unwrap(), EraSaveFileType::Chara);
+        assert_eq!(r.string().unwrap(), "あA");
+        for v in values {
+            assert_eq!(r.read_int().unwrap(), v);
+        }
+        let mut one = [99i64; 4];
+        r.read_arr1(Some(&mut one)).unwrap();
+        assert_eq!(one, [0, 5, 0, 0]);
+        let mut two = [99i64; 3];
+        r.read_arr2(Some((3, 1, &mut two))).unwrap();
+        assert_eq!(two, [0, 0, 99]);
+        let mut three = [99i64; 8];
+        r.read_arr3(Some((2, 2, 2, &mut three))).unwrap();
+        assert_eq!(three, [0, 0, 0, 0, 0, 0, 0, 7]);
+        assert_eq!(r.string().unwrap(), "A".repeat(64));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn sparse_and_discarded_binary_arrays() {
+        let mut world = make_world(true, false);
+        let mut w = BinWriter::new();
+        for (key, rows) in [("UNKNOWN_ARRAY", 2000), ("CFLAG", i32::MAX)] {
+            w.u8(T_INT_ARRAY_2D);
+            w.string(key);
+            w.i32(rows);
+            w.i32(1000);
+            w.u8(EB_ZEROA1);
+            w.m_int(i64::from(rows) - 1);
+            w.u8(3);
+            w.u8(EB_EOA1);
+            w.u8(EB_EOD);
+        }
+        w.with_key("MONEY", &SaveVal::I1(&[42]));
+        w.u8(T_EOF);
+        let mut r = BinReader { buf: &w.buf, pos: 0 };
+        while load_variable_binary(&mut r, &world.idents, &mut world.vars).unwrap() {}
+        assert_eq!(world.vars.money(), 42);
+
+        // A huge saved shape may still contain a value in the target's overlap.
+        let mut w = BinWriter::new();
+        w.i32(i32::MAX);
+        w.i32(i32::MAX);
+        w.u8(9);
+        w.u8(EB_EOD);
+        let mut r = BinReader { buf: &w.buf, pos: 0 };
+        let mut target = [0i64];
+        r.read_arr2(Some((1, 1, &mut target))).unwrap();
+        assert_eq!(target, [9]);
+    }
+
+    #[test]
+    fn malformed_binary_arrays_and_strings() {
+        for tail in [&[0xf0, 2, 0xff][..], &[0xf0, 1, 7, 0xff], &[7, 7, 0xff]] {
+            let mut bytes = vec![1, 0, 0, 0];
+            bytes.extend_from_slice(tail);
+            let mut r = BinReader { buf: &bytes, pos: 0 };
+            assert!(r.read_arr1::<i64>(None).is_err());
+        }
+        let mut r = BinReader { buf: &[0x80, 0x80, 0x80, 0x80, 0x10], pos: 0 };
+        assert!(r.string().is_err());
+        assert_eq!(r.pos, 5);
+    }
+
+    #[test]
+    fn chara_rejects_3d_arrays_in_both_sections() {
+        let world = make_world(true, false);
+        for ty in [T_INT_ARRAY_3D, T_STR_ARRAY_3D] {
+            for user_section in [false, true] {
+                let mut w = BinWriter::new();
+                if user_section {
+                    w.u8(T_SEPARATOR);
+                }
+                w.u8(ty);
+                w.string(if user_section { "UCHARA" } else { "CDFLAG" });
+                for _ in 0..3 {
+                    w.i32(0);
+                }
+                w.u8(EB_EOD);
+                w.u8(T_EOC);
+                let mut r = BinReader { buf: &w.buf, pos: 0 };
+                let defs = &world.vars.user_def_chara_defs;
+                let mut ch = CharacterData::empty(&world.constant, defs);
+                let error = load_chara_binary(&mut r, &world.idents, &mut ch).unwrap_err();
+                assert_eq!(error_message(&error), "データ異常");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_text_eras() {
+        for (marker, era) in [
+            (None, -1),
+            (Some("__EMUERA_STRAT__"), 1700),
+            (Some("__EMUERA_1708_STRAT__"), 1708),
+            (Some("__EMUERA_1729_STRAT__"), 1729),
+            (Some("__EMUERA_1803_STRAT__"), 1803),
+            (Some("__EMUERA_1808_STRAT__"), 1808),
+        ] {
+            let mut world = make_world(false, true);
+            world.constant.character_int_array_2d_length[VariableCode::CDFLAG.slot_index()] = (1, 2);
+            world.vars.set_money(123);
+            let mut w = TextWriter::new();
+            w.int(4242);
+            w.int(1001);
+            w.line("legacy");
+            w.int(1);
+            let mut ch = CharacterData::empty(&world.constant, &world.vars.user_def_chara_defs);
+            ch.data_integer[VariableCode::NO.slot_index()] = 17;
+            text_write_chara_legacy(&mut w, &ch);
+            text_write_vars_legacy(&mut w, &world.vars);
+            if let Some(marker) = marker {
+                w.line(marker);
+                for _ in 0..4 {
+                    w.separator();
+                }
+                if era >= 1803 {
+                    w.separator();
+                    w.ext_int_2d("CDFLAG", 1, 2, &[0, 73]);
+                    w.separator();
+                }
+                let groups = if era < 1708 { 4 } else if era < 1729 { 6 } else { 8 };
+                for _ in 0..groups {
+                    w.separator();
+                }
+                if era >= 1808 {
+                    for _ in 0..3 {
+                        w.separator();
+                    }
+                    w.ext_int_2d("USTATIC", 1, 2, &[0, 29]);
+                    for _ in 0..3 {
+                        w.separator();
+                    }
+                }
+            }
+            let mut r = TextReader::new(w.out.as_bytes(), &world.config);
+            decode_normal_text(&mut r, &world.replace, &world.constant, &mut world.vars)
+                .unwrap_or_else(|error| panic!("era {era}: {error:?}"));
+            assert_eq!(r.emu_version, era);
+            assert_eq!(r.pos, r.lines.len());
+            assert_eq!(world.vars.money(), 123);
+            let ch = &world.vars.characters[0];
+            assert_eq!(ch.data_integer[VariableCode::NO.slot_index()], 17);
+            assert_eq!(ch.data_integer_array_2d[VariableCode::CDFLAG.slot_index()].data[1],
+                if era >= 1803 { 73 } else { 0 });
+            let UserDefinedVarStorage::Int2D(a) = &world.vars.user_def_storage["USTATIC"] else {
+                panic!("expected #DIM SAVEDATA 2D storage");
+            };
+            assert_eq!(a.data[1], if era >= 1808 { 29 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn text_encoding_follows_bom_or_shift_jis() {
+        let mut world = make_world(false, false);
+        world.config.use_language = emuera_core::UseLanguage::Korean;
+        let sjis = encode_text_file("セーブ♥", &world.config);
+        assert_eq!(sjis, [0x83, 0x5a, 0x81, 0x5b, 0x83, 0x75, b'?']);
+        world.config.system_save_in_utf8 = true;
+        assert_eq!(
+            TextReader::new(&sjis, &world.config).read_string().unwrap(),
+            "セーブ?"
+        );
+        let utf8 = encode_text_file("セーブ♥", &world.config);
+        assert!(utf8.starts_with(&[0xef, 0xbb, 0xbf]));
+        world.config.system_save_in_utf8 = false;
+        assert_eq!(
+            TextReader::new(&utf8, &world.config).read_string().unwrap(),
+            "セーブ♥"
+        );
+    }
+
+    #[test]
+    fn binary_2d_3d_partial_overlap_preserves_unoverlapped_cells() {
+        let mut w = BinWriter::new();
+        // Saved 2D (2x3) -> Target (3x2): target.0 >= saved.0, target.1 < saved.1, so only [0..2, 0..2] clears.
+        w.arr2(2, 3, &[10, 0, 12, 20, 21, 0]);
+        // Saved 3D (2x2x3) -> Target (2x3x2): overlap is (0..2, 0..2, 0..2).
+        let mut src3 = vec![0i64; 12];
+        src3[10] = 88;
+        w.arr3(2, 2, 3, &src3);
+
+        let mut r = BinReader { buf: &w.buf, pos: 0 };
+        let mut dst2 = vec![77i64; 6];
+        r.read_arr2(Some((3, 2, &mut dst2))).unwrap();
+        assert_eq!(dst2, [10, 0, 20, 21, 77, 77]);
+
+        let mut dst3 = vec![55i64; 12];
+        r.read_arr3(Some((2, 3, 2, &mut dst3))).unwrap();
+        assert_eq!(dst3[9], 88);
+        assert_eq!(dst3[0], 0);
+        // (0, 2, 0) is outside overlap d1 = 2, so it retains 55.
+        assert_eq!(dst3[4], 55);
+    }
+
+    #[test]
+    fn binary_savedata_dims_2d_and_3d() {
+        let mut source = make_world(true, false);
+        let mut target = make_world(true, false);
+        for (name, lengths) in [("STR2", &[2, 3][..]), ("STR3", &[2, 2, 3][..])] {
+            for world in [&mut source, &mut target] {
+                world.idents.add_user_var(
+                    user_def(name, true, false, false, lengths), &mut world.vars,
+                ).unwrap();
+            }
+            let cells = match source.vars.user_def_storage.get_mut(name).unwrap() {
+                UserDefinedVarStorage::Str2D(a) => &mut a.data,
+                UserDefinedVarStorage::Str3D(a) => &mut a.data,
+                _ => panic!("expected #DIMS SAVEDATA storage"),
+            };
+            *cells.last_mut().unwrap() = Some("日本語♥".to_owned());
+        }
+        let bytes = encode_normal_binary(&source.vars, "");
+        let mut r = BinReader::create(&bytes).unwrap();
+        decode_normal_binary(&mut r, &target.replace, &target.constant, &target.idents, &mut target.vars)
+            .unwrap();
+        for name in ["STR2", "STR3"] {
+            let cells = |storage: &UserDefinedVarStorage| match storage {
+                UserDefinedVarStorage::Str2D(a) => a.data.clone(),
+                UserDefinedVarStorage::Str3D(a) => a.data.clone(),
+                _ => panic!("expected #DIMS SAVEDATA storage"),
+            };
+            assert_eq!(cells(&target.vars.user_def_storage[name]), cells(&source.vars.user_def_storage[name]));
+        }
     }
 
     #[test]
     fn dat_filename_rules() {
         assert!(check_dat_filename("chara1").is_ok());
-        assert!(check_dat_filename("..\\x").is_err());
-        assert!(check_dat_filename("a/b").is_err());
-        assert!(check_dat_filename("").is_err());
+        assert!(check_dat_filename("a..b").is_ok());
+        for name in ["", "a*", "a?"] {
+            assert!(check_dat_filename(name).is_err(), "{name:?}");
+        }
+        let dir = TempDir::new("filename");
+        let mut w = make_world(true, false);
+        for ch in ('\0'..'\x20').chain(['/', '\\', ':', '"', '<', '>', '|']) {
+            let name = format!("a{ch}b");
+            assert!(check_dat_filename(&name).is_err(), "{name:?}");
+            assert!(get_dat_files(&dir.0, true, &name).is_err(), "{name:?}");
+            let chk = check_chara_data(&dir.0, &name, &w.config, &w.vars);
+            assert_eq!(chk.state, EraDataState::FileNotFound);
+            assert_eq!(chk.data_message, "----");
+            assert!(!load_chara(&dir.0, &name, &w.config, &w.constant, &w.idents, &mut w.vars).unwrap());
+        }
+        assert!(check_chara_data(&dir.0, "", &w.config, &w.vars).state == EraDataState::FileNotFound);
+        assert!(!load_chara(&dir.0, "", &w.config, &w.constant, &w.idents, &mut w.vars).unwrap());
+        let dat = resolve_dat_dir(&dir.0);
+        std::fs::create_dir_all(&dat).unwrap();
+        std::fs::write(dat.join("chara_Alpha1.dat"), []).unwrap();
+        std::fs::write(dat.join("chara_Alpha12.dat"), []).unwrap();
+        std::fs::write(dat.join("chara_a..b.dat"), []).unwrap();
+        assert_eq!(get_dat_files(&dir.0, true, "a*?1").unwrap(), ["Alpha1"]);
+        assert_eq!(get_dat_files(&dir.0, true, "alpha*").unwrap(), ["Alpha1", "Alpha12"]);
+        assert_eq!(get_dat_files(&dir.0, true, "a..b").unwrap(), ["a..b"]);
     }
 }

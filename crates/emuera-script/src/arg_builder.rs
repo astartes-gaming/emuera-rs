@@ -660,6 +660,25 @@ pub fn build_instruction_arg(
             )?;
             Ok(InstructionArg::Swap { lhs, rhs })
         }
+        ArgKind::SpGetInt => {
+            if raw_arg.trim().is_empty() {
+                return Ok(InstructionArg::OptionalVar(None));
+            }
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            if args.is_empty() {
+                return Ok(InstructionArg::OptionalVar(None));
+            }
+            check_len_range(&args, 0, 1, fn_name)?;
+            let var = expect_writable_var(
+                require_arg_at(&args, 0, fn_name)?,
+                false,
+                Some(ValueType::Int),
+                fn_name,
+                ctx,
+            )?;
+            Ok(InstructionArg::OptionalVar(Some(var)))
+        }
         ArgKind::SpBit => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
             let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;

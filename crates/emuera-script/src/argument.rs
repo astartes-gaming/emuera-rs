@@ -80,6 +80,7 @@ pub enum InstructionArg {
     Void,
     Int(Expr),
     OptInt(Option<Expr>),
+    OptionalVar(Option<VariableRef>),
     IntVec(Vec<Expr>),
     Str(Expr),
     OptStr(Option<Expr>),

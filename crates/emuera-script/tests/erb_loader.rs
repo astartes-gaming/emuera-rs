@@ -559,3 +559,47 @@ $TARGET_END
     let roundtrip: Program = serde_json::from_str(&json).unwrap();
     assert_eq!(prog, roundtrip);
 }
+
+#[test]
+fn savenos_and_printcperline_optional_var_argument() {
+    for name in ["SAVENOS", "PRINTCPERLINE"] {
+        let mut h = Harness::new();
+        let src = format!(
+            "@SYSTEM_TITLE\n    {name}\n    {name} LOCAL\n    {name} LOCAL:1\n    RETURN\n"
+        );
+        let prog = h.load_sources(&[("GETINT.ERB", &src)], reduce_all());
+        let diags = h.diag.drain();
+        assert!(
+            diags.iter().all(|w| w.level < WarningLevel::Error),
+            "{name}: {diags:?}"
+        );
+        let lines = &prog.labels[0].lines;
+        let arg = |i: usize| lines[i].as_instruction().unwrap().arg.clone().unwrap();
+        assert!(matches!(arg(0), InstructionArg::OptionalVar(None)), "{name}");
+        assert!(matches!(arg(1), InstructionArg::OptionalVar(Some(_))), "{name}");
+        assert!(matches!(arg(2), InstructionArg::OptionalVar(Some(_))), "{name}");
+
+        for bad in ["LOCALS", "1", "LOCAL + 1", "LOCAL, 1", "\"x\""] {
+            let mut h = Harness::new();
+            let src = format!("@SYSTEM_TITLE\n    {name} {bad}\n    RETURN\n");
+            let sources = [ErbSourceFile {
+                filename: "BAD.ERB".to_string(),
+                content: src,
+            }];
+            let res = ErbLoader::load_erb_sources(
+                &sources,
+                &h.config,
+                &h.replace,
+                &h.rename,
+                &h.constant,
+                &mut h.var_data,
+                &mut h.idents,
+                &mut h.diag,
+                reduce_all(),
+            );
+            let had_error =
+                res.is_err() || h.diag.drain().iter().any(|w| w.level >= WarningLevel::Error);
+            assert!(had_error, "{name} {bad} should be rejected");
+        }
+    }
+}

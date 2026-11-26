@@ -1,10 +1,10 @@
 use crate::ast::Expr;
 use crate::eval::{eval_int, eval_str};
 use crate::methods::id::BuiltinMethodId;
-use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
+use crate::methods::{check_fixed_types, check_min_max, require_arg};
 use crate::value::{EvalContext, Value, ValueType};
 use chrono::{Datelike, Local, NaiveDate, Timelike};
-use emuera_core::{EmueraError, ErbConfigValue, encode_era_str, read_era_file};
+use emuera_core::{EmueraError, ErbConfigValue, UseLanguage, encode_era_str};
 use std::path::PathBuf;
 
 pub fn check_args(
@@ -31,12 +31,24 @@ pub fn check_args(
 
         BuiltinMethodId::SaveText => {
             check_min_max(name, args, 2, 4)?;
-            require_arg(name, args, 0, ValueType::Str)?;
-            require_arg(name, args, 1, ValueType::Int)?;
-            optional_arg(name, args, 2, ValueType::Int)?;
-            optional_arg(name, args, 3, ValueType::Int)
+            let expected = [
+                ValueType::Str,
+                ValueType::Int,
+                ValueType::Int,
+                ValueType::Int,
+            ];
+            for (i, ty) in expected.iter().enumerate().take(args.len()) {
+                require_arg(name, args, i, *ty)?;
+            }
+            Ok(())
         }
-        BuiltinMethodId::LoadText => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::LoadText => {
+            check_min_max(name, args, 1, 3)?;
+            for i in 0..args.len() {
+                require_arg(name, args, i, ValueType::Int)?;
+            }
+            Ok(())
+        }
 
         _ => Err(EmueraError::exe(format!(
             "system::check_args called with non-system method {name}"
@@ -126,17 +138,22 @@ pub fn eval(
         BuiltinMethodId::SaveText => {
             let text = eval_str(args[0].as_ref().unwrap(), ctx)?;
             let no = eval_int(args[1].as_ref().unwrap(), ctx)?;
-            let force = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
-            let force_utf8 = opt_int(args, 3, ctx)?.unwrap_or(0) != 0;
-            let path = resolve_text_file_path(no, ctx)?;
-            if !force && path.exists() {
+            if !(0..=i64::from(i32::MAX)).contains(&no) {
                 return Ok(Value::Int(0));
             }
+            let force_savdir = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
+            let force_utf8 = opt_int(args, 3, ctx)?.unwrap_or(0) != 0;
+            let path = resolve_text_file_path(no, force_savdir, ctx)?;
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let use_utf8 = force_utf8 || ctx.config.system_save_in_utf8;
-            let bytes = encode_era_str(&text, use_utf8, ctx.config.use_language);
+            let bytes = if force_utf8 || ctx.config.system_save_in_utf8 {
+                let mut b = vec![0xEF, 0xBB, 0xBF];
+                b.extend_from_slice(text.as_bytes());
+                b
+            } else {
+                encode_era_str(&text, false, UseLanguage::Japanese)
+            };
             match std::fs::write(&path, bytes) {
                 Ok(()) => Ok(Value::Int(1)),
                 Err(_) => Ok(Value::Int(0)),
@@ -144,11 +161,27 @@ pub fn eval(
         }
         BuiltinMethodId::LoadText => {
             let no = eval_int(args[0].as_ref().unwrap(), ctx)?;
-            let path = resolve_text_file_path(no, ctx)?;
-            if !path.exists() {
+            if !(0..=i64::from(i32::MAX)).contains(&no) {
                 return Ok(Value::Str(String::new()));
             }
-            let text = read_era_file(&path, ctx.config.use_language)?;
+            let force_savdir = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
+            let force_utf8 = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
+            let path = resolve_text_file_path(no, force_savdir, ctx)?;
+            if !path.is_file() {
+                return Ok(Value::Str(String::new()));
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                return Ok(Value::Str(String::new()));
+            };
+            let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+                || bytes.starts_with(&[0xFF, 0xFE])
+                || bytes.starts_with(&[0xFE, 0xFF])
+                || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
+            let text = if !has_bom && (force_utf8 || ctx.config.system_save_in_utf8) {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                emuera_core::decode_era_bytes(&bytes, UseLanguage::Japanese)
+            };
             // Private mod v15: normalize CRLF to LF on LOADTEXT
             Ok(Value::Str(text.replace('\r', "")))
         }
@@ -165,7 +198,11 @@ fn ticks_since_0001() -> chrono::TimeDelta {
     now.signed_duration_since(epoch)
 }
 
-fn resolve_text_file_path(no: i64, ctx: &EvalContext<'_>) -> Result<PathBuf, EmueraError> {
+fn resolve_text_file_path(
+    no: i64,
+    force_savdir: bool,
+    ctx: &EvalContext<'_>,
+) -> Result<PathBuf, EmueraError> {
     if no < 0 {
         return Err(EmueraError::code(format!(
             "テキストファイル番号に負の値({no})は指定できません"
@@ -176,7 +213,7 @@ fn resolve_text_file_path(no: i64, ctx: &EvalContext<'_>) -> Result<PathBuf, Emu
             "ゲームディレクトリが指定されていないためテキストファイルにアクセスできません",
         ));
     };
-    let dir = if ctx.config.use_save_folder {
+    let dir = if force_savdir || ctx.config.use_save_folder {
         game_dir.join("sav")
     } else {
         game_dir.to_path_buf()

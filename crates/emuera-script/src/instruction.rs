@@ -320,6 +320,7 @@ pub enum ArgKind {
     SpColor,
     SpColorByName,
     SpTooltipColor,
+    SpGetInt,
     SpTimes,
     SpBar,
     SpSwap,
@@ -1114,8 +1115,8 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::VARSIZE => m("VARSIZE", MS.or(EX), A::SpVarSize),
         C::GETTIME => m("GETTIME", MS.or(EX), A::Void),
         C::POWER => m("POWER", MS.or(EX), A::SpPower),
-        C::PRINTCPERLINE => m("PRINTCPERLINE", MS.or(EX), A::Void),
-        C::SAVENOS => m("SAVENOS", MS.or(EX), A::Void),
+        C::PRINTCPERLINE => m("PRINTCPERLINE", MS.or(EX), A::SpGetInt),
+        C::SAVENOS => m("SAVENOS", MS.or(EX), A::SpGetInt),
         C::ENCODETOUNI => m("ENCODETOUNI", MS.or(EX), A::StrExpression),
     }
 }

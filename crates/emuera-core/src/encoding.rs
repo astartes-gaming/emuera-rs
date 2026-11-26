@@ -3,7 +3,8 @@ use crate::error::EmueraError;
 use encoding_rs::{BIG5, EUC_KR, Encoding, GBK, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE};
 use std::path::Path;
 
-/// Map `UseLanguage` to the default legacy encoding matching `LangManager.setEncode`.
+/// Map `UseLanguage` to its codepage (`LangManager.setEncode`, used for script/string byte lengths;
+/// C# save files and `SAVETEXT`/`LOADTEXT` use `UseLanguage::Japanese` / Shift_JIS unless UTF-8 is enabled).
 pub fn default_encoding(lang: UseLanguage) -> &'static Encoding {
     match lang {
         UseLanguage::Japanese => SHIFT_JIS,
@@ -13,12 +14,28 @@ pub fn default_encoding(lang: UseLanguage) -> &'static Encoding {
     }
 }
 
-/// Decode file bytes using BOM detection (UTF-8, UTF-16LE/BE) with fallback to `default_lang`.
-/// Mirrors .NET `StreamReader(stream, Config.Encode)` with `detectEncodingFromByteOrderMarks = true`.
+/// Decode file bytes using BOM detection (UTF-8, UTF-32LE/BE, UTF-16LE/BE) with fallback to `default_lang`.
+/// Mirrors .NET `StreamReader` BOM detection (`detectEncodingFromByteOrderMarks = true`).
 pub fn decode_era_bytes(bytes: &[u8], default_lang: UseLanguage) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let (cow, _) = UTF_8.decode_without_bom_handling(rest);
         return cow.into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return rest
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| char::from_u32(u32::from_le_bytes(chunk)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return rest
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| char::from_u32(u32::from_be_bytes(chunk)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (cow, _) = UTF_16LE.decode_without_bom_handling(rest);
@@ -33,14 +50,28 @@ pub fn decode_era_bytes(bytes: &[u8], default_lang: UseLanguage) -> String {
     cow.into_owned()
 }
 
-/// Encode text into UTF-8 (without BOM) or the configured East Asian codepage.
+/// Encode text into UTF-8 (without BOM) or the configured East Asian codepage,
+/// replacing unmappable characters with `?` (matching .NET `Encoding` fallback, not HTML entities).
 pub fn encode_era_str(text: &str, use_utf8: bool, lang: UseLanguage) -> Vec<u8> {
     if use_utf8 {
         return text.as_bytes().to_vec();
     }
-    let enc = default_encoding(lang);
-    let (cow, _, _) = enc.encode(text);
-    cow.into_owned()
+    let mut encoder = default_encoding(lang).new_encoder();
+    let mut out = Vec::with_capacity(text.len());
+    let mut buf = [0u8; 256];
+    let mut src = text;
+    while !src.is_empty() {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(src, &mut buf, true);
+        out.extend_from_slice(&buf[..written]);
+        src = &src[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => break,
+            encoding_rs::EncoderResult::OutputFull => {}
+            encoding_rs::EncoderResult::Unmappable(_) => out.push(b'?'),
+        }
+    }
+    out
 }
 
 /// Read an Era text file from disk and decode it.
@@ -86,5 +117,27 @@ mod tests {
 
         let utf8 = encode_era_str(text, true, UseLanguage::Japanese);
         assert_eq!(std::str::from_utf8(&utf8).unwrap(), text);
+
+        assert_eq!(
+            encode_era_str("A♥B", false, UseLanguage::Japanese),
+            b"A?B"
+        );
+        assert_eq!(
+            encode_era_str("A♥B", true, UseLanguage::Japanese),
+            "A♥B".as_bytes()
+        );
+    }
+
+    #[test]
+    fn decode_utf32_boms() {
+        let mut le = vec![0xFF, 0xFE, 0x00, 0x00];
+        let mut be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for ch in "あ♥".chars() {
+            let code = u32::from(ch);
+            le.extend_from_slice(&code.to_le_bytes());
+            be.extend_from_slice(&code.to_be_bytes());
+        }
+        assert_eq!(decode_era_bytes(&le, UseLanguage::Japanese), "あ♥");
+        assert_eq!(decode_era_bytes(&be, UseLanguage::Japanese), "あ♥");
     }
 }

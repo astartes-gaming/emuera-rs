@@ -977,6 +977,11 @@ impl RuntimeConsole for HeadlessConsole {
     }
 
     fn on_wait_input(&mut self, req: &InputRequest) {
+        if !self.inner.line_is_empty() {
+            self.inner.print_flush(false);
+            self.record_new_line();
+            self.sync_output();
+        }
         let is_int = matches!(req.input_type, InputType::IntValue | InputType::IntButton);
         let is_str = req.input_type == InputType::StrValue;
         let line = self.position.as_ref().map(|p| (p.filename.clone(), p.line_no));

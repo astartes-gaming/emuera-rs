@@ -713,8 +713,10 @@ fn save_dir_isolation_for_savetext_and_outputlog() {
     let (root, saves, mut process) = fixture(
         r#"
 @SYSTEM_TITLE
-SIF SAVETEXT("secret text", 2, 1) != 1 || LOADTEXT(2) != "secret text"
-    THROW savetext roundtrip failed
+SIF SAVETEXT("secret text", 2, 1) != 1 || LOADTEXT(2, 1) != "secret text"
+    THROW savetext force_savdir roundtrip failed
+SIF SAVETEXT("root text", 3) != 1 || LOADTEXT(3) != "root text"
+    THROW savetext root roundtrip failed
 PRINTL hello log
 OUTPUTLOG
 QUIT
@@ -723,8 +725,13 @@ QUIT
         true,
     );
     quit(&mut process);
-    let sav_dir = emuera_runtime::save_load::resolve_sav_dir(&saves.0, &process.game().config);
-    assert!(sav_dir.join("txt02.txt").is_file());
+    assert!(!process.game().config.use_save_folder);
+    assert!(saves.0.join("sav").join("txt02.txt").is_file());
+    assert!(saves.0.join("txt03.txt").is_file());
+    assert!(!saves.0.join("txt02.txt").exists());
+    assert!(!saves.0.join("sav").join("txt03.txt").exists());
+    assert!(!root.0.join("txt03.txt").exists());
+    assert!(!root.0.join("sav").join("txt03.txt").exists());
     assert!(!root.0.join("txt02.txt").exists());
     assert!(!root.0.join("sav").join("txt02.txt").exists());
     let log_path = saves.0.join("emuera.log");

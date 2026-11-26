@@ -288,8 +288,18 @@ pub(crate) fn exec_non_flow_instruction(
             };
             env.vars.set_result(length as i64);
         }
-        PRINTCPERLINE => env.vars.set_result(i64::from(env.config.print_c_per_line)),
-        SAVENOS => env.vars.set_result(i64::from(env.config.save_data_nos)),
+        PRINTCPERLINE | SAVENOS => {
+            let val = if code == PRINTCPERLINE {
+                i64::from(env.config.print_c_per_line)
+            } else {
+                i64::from(env.config.save_data_nos)
+            };
+            if let InstructionArg::OptionalVar(Some(var)) = arg {
+                Operand::resolve(env, var)?.write(env, Value::Int(val))?;
+            } else {
+                env.vars.set_result(val);
+            }
+        }
         ENCODETOUNI => {
             let s = text(env, arg)?;
             let mut values = vec![0];

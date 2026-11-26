@@ -770,11 +770,9 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         env: &mut EvalEnv<'_>,
     ) -> Result<i64, EmueraError> {
         let base = self.data_dir(env.game_dir).to_path_buf();
-        let pattern = if pattern.is_empty() { "*" } else { pattern };
         let files = save_load::get_dat_files(&base, true, pattern)
             .map_err(|e| attach_pos(e, env.position.as_ref()))?;
         let results = env.vars.str_1d_mut(VariableCode::RESULTS);
-        results.fill(None);
         for (dst, src) in results.iter_mut().zip(files.iter()) {
             *dst = Some(src.clone());
         }
@@ -1444,7 +1442,7 @@ fn exec_instruction(
                 let func = env
                     .state
                     .frames()
-                    .first()
+                    .last()
                     .map(|f| f.name.clone())
                     .unwrap_or_default();
                 return Err(EmueraError::code(format!(
@@ -1523,6 +1521,7 @@ fn exec_instruction(
                 env.idents,
                 env.vars,
             )?;
+            env.state.reset_static_privates();
             env.state.clear_function_list();
             env.state.set_current_line(None);
             env.state
@@ -1550,7 +1549,7 @@ fn exec_instruction(
             shift(env)
         }
         C::RESETDATA => {
-            env.vars.reset_to_default(env.constant, env.replace);
+            env.vars.reset_data(env.constant, env.replace);
             env.state.reset_static_privates();
             env.console.emit_reset_style();
             shift(env)

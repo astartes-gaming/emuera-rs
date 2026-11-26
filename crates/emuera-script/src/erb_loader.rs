@@ -2353,6 +2353,7 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
         | InstructionArg::OptStr(Some(e))
         | InstructionArg::ReturnF(Some(e)) => collect_expr_user_calls(e, out),
         InstructionArg::OptInt(None)
+        | InstructionArg::OptionalVar(_)
         | InstructionArg::OptStr(None)
         | InstructionArg::ReturnF(None) => {}
         InstructionArg::IntVec(v) | InstructionArg::Return(v) => {
