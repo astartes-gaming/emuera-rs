@@ -4,15 +4,13 @@ pub mod sidecar;
 pub mod recent;
 pub mod session;
 
-use std::sync::atomic::Ordering;
-
 use commands::*;
 use session::{StartupArgs, handle_emuera_asset_request};
 use tauri::{
-    AppHandle, Emitter, Manager, Wry,
+    AppHandle, Emitter, Manager, Theme, Wry,
     http::Response,
     menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder},
-    window::{Effect, EffectsBuilder},
+    window::Color,
 };
 
 /// Event the frontend listens to; the payload is the menu item id (an `actions` key in app.mjs).
@@ -86,9 +84,15 @@ pub fn run() {
                 if let Ok(mut slot) = ui.debug_item.lock() {
                     *slot = Some(debug_item);
                 }
-                // Mica needs Windows 11; elsewhere this fails and the frontend keeps opaque chrome.
-                let mica = window.set_effects(EffectsBuilder::new().effect(Effect::Mica).build()).is_ok();
-                ui.mica.store(mica, Ordering::SeqCst);
+                // Keep transparent/Mica disabled when using the native Win32 menu bar: muda paints
+                // WM_UAHDRAWMENU/WM_UAHDRAWMENUITEM with GDI (alpha = 0), which DWM composites as
+                // invisible on screen when DwmEnableBlurBehindWindow is active. UiState::mica stays
+                // false so the frontend renders opaque chrome over a matching OS theme background.
+                let bg = match window.theme().ok() {
+                    Some(Theme::Light) => Color(243, 243, 243, 255),
+                    _ => Color(32, 32, 32, 255),
+                };
+                let _ = window.set_background_color(Some(bg));
             }
             Ok(())
         })
@@ -167,4 +171,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Emuera");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn main_window_is_not_transparent_for_native_menu_visibility() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("valid tauri.conf.json");
+        let main = conf["app"]["windows"]
+            .as_array()
+            .and_then(|windows| windows.iter().find(|w| w["label"] == "main"))
+            .expect("main window config");
+        assert_ne!(
+            main.get("transparent").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "transparent: true makes Win32/muda GDI menu bar text invisible on Windows 11"
+        );
+    }
 }
