@@ -111,6 +111,33 @@
 - `OUTPUTLOG [file][, hideInfo]`: サブフォルダ付きファイル名を許可（`..` は拒否）、第2引数非0でバージョン情報を省略。
 
 ### 4.4 未対応・近似
-- `ARRAYMSORTEX`: 未実装（次フェーズ以降）。
+- `ARRAYMSORTEX`: Phase 3 にて実装完了。
 - `HTML_STRING*` は HTML をプレーンテキスト化した半角換算の近似（太字等の幅補正なし）。
 - `VARI`/`VARS` を同じ関数内で再実行しても値はリセットされない（関数呼び出し時のみ初期化）。
+
+---
+
+## 5. Phase 3 実施結果
+
+Phase 3（拡張データ構造・`VarExt*.csv`・EM バイナリ拡張/`ZipSaveData`・Phase 2 繰越の `ARRAYMSORTEX`・CLI ERD 配線）を実装（コミット保留中）。
+
+### 5.1 拡張データ構造と式関数
+- **`VarExt*.csv` とグローバルリセット** (`crates/emuera-data`): `ConstantData` に `VarExtConfig` / `load_var_ext` を追加し、`XML_VAR_GLOBAL` / `MAP_VAR_GLOBAL` / `DT_VAR_GLOBAL` / `XML_VAR_SAVE` / `MAP_VAR_SAVE` / `DT_VAR_SAVE` をパース（最大文字数の自動拡張・既定値フォールバック・重複エントリの先勝ちルール対応）。`VariableData::reset_global_with_ext` で `RESETGLOBAL` 時の永続保持/クリアを制御。
+- **XML 操作 (`XML_*` 18 種)** (`crates/emuera-data/src/em_ext/{xml.rs, xpath.rs}`, `crates/emuera-script/src/methods/em_xml.rs`): `XML_DOCUMENT`, `XML_RELEASE`, `XML_EXIST`, `XML_GET`, `XML_GET_BYID`, `XML_SET`, `XML_SET_BYID`, `XML_TOSTR`, `XML_ADDNODE`, `XML_ADDNODE_BYID`, `XML_ADDATTRIBUTE`, `XML_ADDATTRIBUTE_BYID`, `XML_REMOVENODE`, `XML_REMOVENODE_BYID`, `XML_REMOVEATTRIBUTE`, `XML_REMOVEATTRIBUTE_BYID`, `XML_REPLACE`, `XML_REPLACE_BYID`。`quick-xml` ベースの DOM と XPath サブセット（絶対/相対パス、`//`、`@attr`、`[pred]`、軸・属性・述語）および自動登録 ID (`MAP` 連携)・`_id` 属性インデックスを実装。
+- **連想配列 (`MAP_*` 12 種)** (`crates/emuera-data/src/em_ext/map.rs`, `crates/emuera-script/src/methods/em_map.rs`): `MAP_CREATE`, `MAP_RELEASE`, `MAP_EXIST`, `MAP_GET`, `MAP_HAS`, `MAP_SET`, `MAP_REMOVE`, `MAP_CLEAR`, `MAP_SIZE`, `MAP_GETKEYS`, `MAP_FROMXML`, `MAP_TOXML`。`IndexMap` により挿入順・全順序・XML シリアライズ互換を実装。
+- **DataTable (`DT_*` 21 種 + 命令 `DT_COLUMN_OPTIONS`)** (`crates/emuera-data/src/em_ext/datatable.rs`, `datatable/{filter.rs, xml_pair.rs}`, `crates/emuera-script/src/methods/em_dt.rs`, `crates/emuera-runtime/src/exec_ops.rs`): `DT_CREATE`, `DT_RELEASE`, `DT_EXIST`, `DT_CLEAR`, `DT_COLUMN_ADD`, `DT_COLUMN_REMOVE`, `DT_COLUMN_EXIST`, `DT_COLUMN_LENGTH`, `DT_COLUMN_NAMES`, `DT_ROW_ADD`, `DT_ROW_SET`, `DT_ROW_REMOVE`, `DT_ROW_LENGTH`, `DT_CELL_GET`, `DT_CELL_GETS`, `DT_CELL_SET`, `DT_CELL_ISNULL`, `DT_SELECT`, `DT_FROMXML`, `DT_TOXML`, `DT_NOCASE` および命令 `DT_COLUMN_OPTIONS`（`DEFAULT` / `UNIQUE` / `NOTNULL`）。フィルタ式・ソート・XSD/XML ペア入出力を実装。
+- **`ARRAYMSORTEX`（Phase 2 繰越）** (`crates/emuera-script/src/methods/reflect.rs`): 基準配列と連動配列群（最大 32 本の変数名リスト、昇順/降順、範囲指定）の安定同時ソートを実装。
+
+### 5.2 セーブ・CLI 配線
+- **EM バイナリ拡張と `ZipSaveData`** (`crates/emuera-runtime/src/{save_load.rs, process.rs}`): `BD_HEADER_ZIP = 0x0A50_495A_4152_4589`（`flate2` GZip 圧縮および読込時自動判別・256 MiB 展開上限）、EM セクションタグ `0x20` (`XML`) / `0x21` (`MAP`) / `0x22` (`DataTable`) の読書き、`VarExt` (`*_VAR_SAVE` / `*_VAR_GLOBAL`) による保存フィルタリング、`SAVEGLOBAL` / `LOADGLOBAL`・セーブデータのトランザクション的復元（`EOC` 検証後に反映）を実装。
+- **CLI ERD ロード配線** (`crates/emuera-cli/src/main.rs`): `HeaderFileLoader::load_erd_files` をゲーム起動パイプラインへ接続。
+
+### 5.3 Wave 4 監査修正と検証結果
+- **Wave 4 監査修正**:
+  - **H1** (`xml.rs`): `XML_REMOVENODE` でのドキュメント/ルート要素削除抑止、および `XML_SET "/"` 等によるルート喪失の拒否（セーブ破損防止）。
+  - **M1** (`xpath.rs`): `child::` 等の未実装 XPath 軸指定をサイレント無視せず明示エラー化（`xs:` 等の XML 名前空間接頭辞は維持）。
+  - **M3** (`reflect.rs`): `ARRAYMSORTEX` の `indexArray`/`indexName` 判別で 1 次元整数配列 (`ValueType::Int`) のみをインデックス配列扱いとし、`COLS:0` 等の文字列式を配列名として評価、また配列名リストの `:` 付き添字指定を拒否。
+  - **M4 + `\r`** (`datatable.rs`, `xml.rs`): `DT_CELL_SET` で XML 1.0 非許容文字を拒否（`-2` 返却）、および XML テキストエスケープでの `\r` -> `&#xD;` ラウンドトリップ対応。
+  - **Low** (`save_load.rs`): EM バイナリ読込 (`read_em_section`) で未登録キーもペイロードを先に消費してから `VarExt` 判定により読み捨て。
+- **自動テスト**: `cargo test --offline --workspace`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`node --test apps/tauri/frontend/frontend.test.mjs`、`cargo build --offline -p emuera-tauri`、および `protoNTR` 3ターン起動スモークテストを実施（詳細はセッション報告参照）。
+

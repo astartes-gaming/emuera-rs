@@ -292,6 +292,7 @@ pub enum FunctionCode {
     LLM_CANCEL,
     LLM_MEM_ADD,
     LLM_MEM_SEARCH,
+    DT_COLUMN_OPTIONS,
 }
 
 /// Flag bitmask mirroring `FunctionIdentifier.cs` traits.
@@ -386,6 +387,7 @@ pub enum ArgKind {
     /// EM+EE `OUTPUTLOG [file][, hideInfo]`.
     SpOutputLog,
     SpLlm,
+    SpDtColumnOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -862,6 +864,7 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "LLM_STREAM" => FunctionCode::LLM_STREAM,
         "LLM_JSON" => FunctionCode::LLM_JSON,
         "LLM_CANCEL" => FunctionCode::LLM_CANCEL,
+        "DT_COLUMN_OPTIONS" => FunctionCode::DT_COLUMN_OPTIONS,
         "LLM_MEM_ADD" => FunctionCode::LLM_MEM_ADD,
         "LLM_MEM_SEARCH" => FunctionCode::LLM_MEM_SEARCH,
         _ => return None,
@@ -1205,7 +1208,10 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::LLM_STREAM => m("LLM_STREAM", EX, A::SpLlm),
         C::LLM_JSON => m("LLM_JSON", EX, A::SpLlm),
         C::LLM_CANCEL => m("LLM_CANCEL", EX, A::Void),
+        C::DT_COLUMN_OPTIONS => m("DT_COLUMN_OPTIONS", MS.or(EX), A::SpDtColumnOptions),
         C::LLM_MEM_ADD => m("LLM_MEM_ADD", EX, A::SpLlm),
         C::LLM_MEM_SEARCH => m("LLM_MEM_SEARCH", EX, A::SpLlm),
     }
 }
+
+pub use crate::argument::DtColumnOption;

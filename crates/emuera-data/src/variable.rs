@@ -1,5 +1,6 @@
 use crate::character::CharacterData;
 use crate::constant::{ConstantData, CsvNameTable};
+use crate::em_ext::EmExtData;
 use crate::game_base::GameBase;
 use crate::var_code::{
     COUNT_INTEGER, COUNT_INTEGER_ARRAY, COUNT_INTEGER_ARRAY_2D, COUNT_INTEGER_ARRAY_3D,
@@ -177,6 +178,9 @@ pub struct VariableData {
     /// Exposure declared by the loaded script header.
     #[serde(skip)]
     pub llm_chara_exposure: Option<LlmCharaExposure>,
+    /// Runtime storage for extension variables.
+    #[serde(default)]
+    pub em_ext: EmExtData,
 }
 
 impl VariableData {
@@ -212,6 +216,7 @@ impl VariableData {
         }
 
         let mut data = Self {
+            em_ext: EmExtData::default(),
             game_base,
             data_integer,
             data_string,
@@ -306,6 +311,12 @@ impl VariableData {
         self.last_load_version = -1;
         self.last_load_no = -1;
         self.last_load_text.clear();
+    }
+
+    /// Resets global variables and removes persistent extension variables.
+    pub fn reset_global_with_ext(&mut self, constant: &ConstantData) {
+        self.reset_global();
+        self.em_ext.remove_global_and_static(&constant.var_ext);
     }
 
     pub fn reset_global(&mut self) {
@@ -703,6 +714,7 @@ impl VariableData {
 impl VariableData {
     /// `ResetData`: local vars, defaults (except GLOBAL), and the character list.
     pub fn reset_data(&mut self, constant: &ConstantData, replace: &ReplaceConfig) {
+        self.em_ext.remove_non_persistent_on_reset_data(&constant.var_ext);
         self.reset_local();
         self.reset_to_default(constant, replace);
         self.characters.clear();

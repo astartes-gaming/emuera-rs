@@ -2187,12 +2187,12 @@ fn exec_instruction(
         }
         C::SAVEGLOBAL => {
             let base = env.save_base_dir().to_path_buf();
-            save_load::save_global(&base, env.config, env.vars)?;
+            save_load::save_global(&base, env.config, env.constant, env.vars)?;
             shift(env)
         }
         C::LOADGLOBAL => {
             let base = env.save_base_dir().to_path_buf();
-            let ok = save_load::load_global(&base, env.config, env.idents, env.vars)?;
+            let ok = save_load::load_global(&base, env.config, env.constant, env.idents, env.vars)?;
             env.vars.set_result(i64::from(ok));
             shift(env)
         }
@@ -2205,7 +2205,7 @@ fn exec_instruction(
             shift(env)
         }
         C::RESETGLOBAL => {
-            env.vars.reset_global();
+            env.vars.reset_global_with_ext(env.constant);
             shift(env)
         }
         C::SAVECHARA => {
@@ -4674,6 +4674,34 @@ mod phase7_tests {
             let expr = parse_expression_str(src, &mut parse)?;
             eval_int(&expr, ctx)
         })
+    }
+
+    #[test]
+    fn phase3_table_commands_preserve_auxiliary_results() {
+        let mut process = Process::new(game(), Box::new(HeadlessConsole::new()));
+        let execute = |process: &mut Process, code, text| {
+            let arg = process.with_eval_ctx(|ctx| emuera_script::build_instruction_arg(code, text, ctx, false))?;
+            exec_ops::exec_non_flow_instruction(&mut process.exec_env(), code, &arg)?;
+            Ok::<_, EmueraError>(())
+        };
+        let options = FunctionCode::DT_COLUMN_OPTIONS;
+        let method = FunctionCode::Method;
+        execute(&mut process, options, r#""missing","n",DEFAULT,4"#).unwrap();
+        assert_eq!(eval(&mut process, "RESULT:0").unwrap(), 0);
+        execute(&mut process, method, r#"DT_CREATE "t""#).unwrap();
+        execute(&mut process, method, r#"DT_COLUMN_ADD "t","n","int16",0"#).unwrap();
+        assert!(execute(&mut process, options, r#""t","id",DEFAULT,5"#).unwrap_err()
+            .to_string().contains("DTCanNotEditIdColumn"));
+        assert!(execute(&mut process, options, r#""t","n",DEFAULT,"bad""#).is_err());
+        execute(&mut process, options, r#""t","n",DEFAULT,42"#).unwrap();
+        execute(&mut process, method, r#"DT_ROW_ADD "t""#).unwrap();
+        let row = eval(&mut process, "RESULT:0").unwrap();
+        execute(&mut process, method, r#"DT_SELECT "t","n = 42""#).unwrap();
+        assert_eq!(eval(&mut process, "RESULT:0").unwrap(), 1);
+        assert_eq!(eval(&mut process, "RESULT:1").unwrap(), row);
+        execute(&mut process, method, r#"DT_TOXML "t""#).unwrap();
+        assert_eq!(eval(&mut process, r#"DT_FROMXML("copy",RESULTS:1,RESULTS:0)"#).unwrap(), 1);
+        assert_eq!(eval(&mut process, r#"DT_CELL_GET("copy",0,"n")"#).unwrap(), 42);
     }
 
     #[test]

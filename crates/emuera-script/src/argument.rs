@@ -262,6 +262,11 @@ pub enum InstructionArg {
         top_k: Option<Expr>,
         scope: Option<Expr>,
     },
+    DtColumnOptions {
+        dt: Expr,
+        column: Expr,
+        options: Vec<(DtColumnOption, Expr)>,
+    },
 }
 
 /// Validates passing `arg_var` into a `REF` formal parameter (`ReferenceToken.MatchType`).
@@ -478,4 +483,9 @@ pub fn convert_user_method_args(
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DtColumnOption {
+    Default,
 }

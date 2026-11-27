@@ -2709,6 +2709,13 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 collect_expr_user_calls(expr, out);
             }
         }
+        InstructionArg::DtColumnOptions { dt, column, options } => {
+            collect_expr_user_calls(dt, out);
+            collect_expr_user_calls(column, out);
+            for (_, expr) in options {
+                collect_expr_user_calls(expr, out);
+            }
+        }
         InstructionArg::LlmMemAdd {
             key,
             text,

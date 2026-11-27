@@ -149,6 +149,91 @@ pub struct ErdStore {
     pub all_identifiers: HashSet<String>,
 }
 
+/// Extension variable IDs grouped by their persistence scope.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VarExtConfig {
+    /// IDs registered by the GLOBAL_MAPS directive.
+    pub global_maps: Vec<String>,
+    /// IDs registered by the SAVE_MAPS directive.
+    pub save_maps: Vec<String>,
+    /// IDs registered by the STATIC_MAPS directive.
+    pub static_maps: Vec<String>,
+    /// IDs registered by the GLOBAL_XMLS directive.
+    pub global_xmls: Vec<String>,
+    /// IDs registered by the SAVE_XMLS directive.
+    pub save_xmls: Vec<String>,
+    /// IDs registered by the STATIC_XMLS directive.
+    pub static_xmls: Vec<String>,
+    /// IDs registered by the GLOBAL_DTS directive.
+    pub global_dts: Vec<String>,
+    /// IDs registered by the SAVE_DTS directive.
+    pub save_dts: Vec<String>,
+    /// IDs registered by the STATIC_DTS directive.
+    pub static_dts: Vec<String>,
+}
+
+impl VarExtConfig {
+    /// Checks whether the ID belongs to the global scope.
+    pub fn is_global_map(&self, id: &str) -> bool {
+        self.global_maps.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the save scope.
+    pub fn is_save_map(&self, id: &str) -> bool {
+        self.save_maps.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the static scope.
+    pub fn is_static_map(&self, id: &str) -> bool {
+        self.static_maps.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID survives a data reset.
+    pub fn is_persistent_map(&self, id: &str) -> bool {
+        self.is_global_map(id) || self.is_static_map(id)
+    }
+
+    /// Checks whether the ID belongs to the global scope.
+    pub fn is_global_xml(&self, id: &str) -> bool {
+        self.global_xmls.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the save scope.
+    pub fn is_save_xml(&self, id: &str) -> bool {
+        self.save_xmls.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the static scope.
+    pub fn is_static_xml(&self, id: &str) -> bool {
+        self.static_xmls.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID survives a data reset.
+    pub fn is_persistent_xml(&self, id: &str) -> bool {
+        self.is_global_xml(id) || self.is_static_xml(id)
+    }
+
+    /// Checks whether the ID belongs to the global scope.
+    pub fn is_global_dt(&self, id: &str) -> bool {
+        self.global_dts.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the save scope.
+    pub fn is_save_dt(&self, id: &str) -> bool {
+        self.save_dts.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the static scope.
+    pub fn is_static_dt(&self, id: &str) -> bool {
+        self.static_dts.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID survives a data reset.
+    pub fn is_persistent_dt(&self, id: &str) -> bool {
+        self.is_global_dt(id) || self.is_static_dt(id)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConstantData {
     pub max_data_list: [usize; COUNT_CSV_STRING_ARRAY_1D],
@@ -170,6 +255,9 @@ pub struct ConstantData {
     pub character_templates: Vec<CharacterTemplate>,
     #[serde(default)]
     pub erd: ErdStore,
+    /// Configured persistence scopes for extension variables.
+    #[serde(default)]
+    pub var_ext: VarExtConfig,
 }
 
 impl ConstantData {
@@ -239,6 +327,7 @@ impl ConstantData {
         let item_price = vec![0i64; max_data_list[CsvNameTable::Item as usize]];
 
         Self {
+            var_ext: VarExtConfig::default(),
             max_data_list,
             variable_int_array_length,
             variable_str_array_length,
@@ -343,6 +432,7 @@ impl ConstantData {
         }
 
         data.load_character_data(csv_dir, config, diag)?;
+        data.load_var_ext(csv_dir, config, diag)?;
 
         for tmpl in &data.character_templates {
             if let Some(n) = &tmpl.name
@@ -1054,6 +1144,52 @@ impl ConstantData {
         Ok(())
     }
 
+    fn load_var_ext(
+        &mut self,
+        csv_dir: &Path,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        let mut files = discover_files(csv_dir, "CSV", Some("VarExt"), false, true)?;
+        files.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
+        for (name, path) in files {
+            let mut reader = EraStreamReader::open(&path, Some(&name), config.use_language, false)?;
+            while let Some(line) = reader.read_line() {
+                let line = line.trim_start_matches('\u{feff}').trim();
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                let mut tokens = line.split(',').map(str::trim);
+                let directive = tokens.next().unwrap_or_default();
+                let ids = match directive.to_ascii_uppercase().as_str() {
+                    "GLOBAL_MAPS" => &mut self.var_ext.global_maps,
+                    "SAVE_MAPS" => &mut self.var_ext.save_maps,
+                    "STATIC_MAPS" => &mut self.var_ext.static_maps,
+                    "GLOBAL_XMLS" => &mut self.var_ext.global_xmls,
+                    "SAVE_XMLS" => &mut self.var_ext.save_xmls,
+                    "STATIC_XMLS" => &mut self.var_ext.static_xmls,
+                    "GLOBAL_DTS" => &mut self.var_ext.global_dts,
+                    "SAVE_DTS" => &mut self.var_ext.save_dts,
+                    "STATIC_DTS" => &mut self.var_ext.static_dts,
+                    _ => {
+                        diag.warn(
+                            format!("Unknown VarExt directive: {directive}"),
+                            Some(ScriptPosition::new(reader.filename(), reader.line_no())),
+                            WarningLevel::Warn,
+                        );
+                        continue;
+                    }
+                };
+                for id in tokens.filter(|id| !id.is_empty()) {
+                    if !ids.iter().any(|entry| entry == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn load_character_data(
         &mut self,
         csv_dir: &Path,
@@ -1680,4 +1816,46 @@ fn try_csv_int64(raw: &str) -> Option<i64> {
     LexicalAnalyzer::read_int64(&mut st, false)
         .ok()
         .map(|v| v.wrapping_mul(sign))
+}
+
+
+#[cfg(test)]
+mod var_ext_tests {
+    use super::*;
+
+    #[test]
+    fn loads_optional_sorted_varext_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("varext-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config::default();
+        let mut diagnostics = DiagnosticSink::default();
+        let constants = ConstantData::load_data(&root.join("missing"), &config, &mut diagnostics)
+            .unwrap();
+        assert_eq!(constants.var_ext, VarExtConfig::default());
+        std::fs::write(root.join("VarExtZ.csv"), "global_maps, Z, first, FIRST\n").unwrap();
+        std::fs::write(root.join("Other.csv"), "GLOBAL_MAPS, ignored\n").unwrap();
+        std::fs::write(
+            root.join("varextA.CSV"),
+            "\u{feff} ; comment\r\n\r\n global_maps, first, , second\n\
+             SAVE_MAPS, slot\nSTATIC_MAPS, cache\nGLOBAL_XMLS, xml\nSAVE_XMLS, slot\n\
+             STATIC_XMLS, cache\nGLOBAL_DTS, DT_TEST\nSAVE_DTS, slot\nSTATIC_DTS, cache\nUNKNOWN, ignored",
+        )
+        .unwrap();
+        let constants = ConstantData::load_data(&root, &config, &mut diagnostics).unwrap();
+        for name in ["VarExtZ.csv", "Other.csv", "varextA.CSV"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::remove_dir(&root).unwrap();
+        let cfg = constants.var_ext;
+        assert_eq!(cfg.global_maps, ["first", "second", "Z", "FIRST"]);
+        assert!(!cfg.is_global_map("First"));
+        assert!(cfg.is_global_map(" first "));
+        assert!(cfg.is_save_map("slot") && cfg.is_static_map("cache"));
+        assert!(cfg.is_global_xml("xml") && cfg.is_save_xml("slot") && cfg.is_static_xml("cache"));
+        assert!(cfg.is_global_dt("DT_TEST") && cfg.is_save_dt("slot") && cfg.is_static_dt("cache"));
+        assert_eq!(diagnostics.warnings().len(), 1);
+        assert!(diagnostics.warnings()[0].message.contains("UNKNOWN"));
+    }
 }

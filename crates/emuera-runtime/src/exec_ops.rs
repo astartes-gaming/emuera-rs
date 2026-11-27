@@ -130,6 +130,44 @@ pub(crate) fn exec_non_flow_instruction(
                 }
             }
         }
+        DT_COLUMN_OPTIONS => {
+            use emuera_data::em_ext::datatable::DtCell;
+            use emuera_script::instruction::DtColumnOption;
+            let InstructionArg::DtColumnOptions { dt, column, options } = arg else {
+                return Err(EmueraError::exe("Missing DT_COLUMN_OPTIONS arguments"));
+            };
+            env.with_eval_ctx(pos, |ctx| {
+                let name = emuera_script::eval_str(dt, ctx)?;
+                let column = emuera_script::eval_str(column, ctx)?;
+                let has_column = ctx.vars.em_ext.data_tables.get(&name)
+                    .is_some_and(|table| table.column_type_int(&column).is_some());
+                if !has_column {
+                    ctx.vars.set_result(0);
+                    return Ok(());
+                }
+                if column.eq_ignore_ascii_case("id") {
+                    return Err(EmueraError::code("DTCanNotEditIdColumn"));
+                }
+                for (option, expr) in options {
+                    match option {
+                        DtColumnOption::Default => {
+                            let value = match eval_expr(expr, ctx)? {
+                                Value::Int(n) => DtCell::Int(n),
+                                Value::Str(s) => DtCell::Str(s),
+                            };
+                            let Some(table) = ctx.vars.em_ext.data_tables.get_mut(&name) else {
+                                ctx.vars.set_result(0);
+                                return Ok(());
+                            };
+                            table.set_column_default(&column, value)
+                                .map_err(|err| EmueraError::code(err.to_string()))?;
+                        }
+                    }
+                }
+                ctx.vars.set_result(1);
+                Ok(())
+            })?;
+        }
         Set | TIMES | SWAP | SETBIT | CLEARBIT | INVERTBIT | POWER => mutate(env, code, arg)?,
         VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYCOPY | SPLIT
         | HTML_TAGSPLIT | ADDCHARA | ADDSPCHARA | ADDDEFCHARA | ADDVOIDCHARA | DELCHARA

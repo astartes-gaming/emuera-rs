@@ -846,6 +846,8 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
  "emuera-core",
+ "indexmap 2.14.2",
+ "quick-xml",
  "serde",
 ]
 
@@ -871,6 +873,7 @@ dependencies = [
  "emuera-data",
  "emuera-script",
  "encoding_rs",
+ "flate2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

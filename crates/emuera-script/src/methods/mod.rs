@@ -1,3 +1,7 @@
+mod em_args;
+mod em_dt;
+mod em_map;
+mod em_xml;
 pub mod chara;
 pub mod id;
 pub mod math;
@@ -121,6 +125,9 @@ pub fn check_builtin_args(
         | BuiltinMethodId::SaveText
         | BuiltinMethodId::LoadText => system::check_args(id, name, args),
 
+        id if id.canonical_name().starts_with("XML_") => em_xml::check_args(id, name, args),
+        id if id.canonical_name().starts_with("MAP_") => em_map::check_args(id, name, args),
+        id if id.canonical_name().starts_with("DT_") => em_dt::check_args(id, name, args),
         id if reflect::handles(id) => reflect::check_args(id, name, args),
         _ => runtime_bridge::check_args(id, name, args),
     }
@@ -232,6 +239,9 @@ pub fn eval_builtin(
         | BuiltinMethodId::SaveText
         | BuiltinMethodId::LoadText => system::eval(id, args, ctx),
 
+        id if id.canonical_name().starts_with("XML_") => em_xml::eval(id, args, ctx),
+        id if id.canonical_name().starts_with("MAP_") => em_map::eval(id, args, ctx),
+        id if id.canonical_name().starts_with("DT_") => em_dt::eval(id, args, ctx),
         id if reflect::handles(id) => reflect::eval(id, args, ctx),
         _ => runtime_bridge::eval(id, args, ctx),
     }
@@ -377,7 +387,8 @@ pub fn unique_restructure_builtin(
             }
             Ok(false)
         }
-        BuiltinMethodId::Match | BuiltinMethodId::CMatch | BuiltinMethodId::ArrayMSort => {
+        id if matches!(id, BuiltinMethodId::Match | BuiltinMethodId::CMatch | BuiltinMethodId::ArrayMSort | BuiltinMethodId::ArrayMSortEx)
+            || ["XML_", "MAP_", "DT_"].iter().any(|prefix| id.canonical_name().starts_with(prefix)) => {
             for arg in args.iter_mut().flatten() {
                 let taken = std::mem::replace(arg, Expr::Null);
                 *arg = restructure_var_keeping_var(taken, ctx)?;

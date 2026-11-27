@@ -1824,3 +1824,53 @@ QUIT
     let text = format!("{}{}", String::from_utf8_lossy(&log), String::from_utf16_lossy(&utf16));
     assert!(text.contains("logged line"), "log content: {text:?}");
 }
+
+#[test]
+fn em_methods_dispatch_through_erb() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+XML_DOCUMENT "x","<r><n>value</n></r>"
+SIF RESULT != 1 || XML_GET_BYNAME("x","/r/n") != 1
+    THROW XML dispatch failed
+MAP_CREATE "m"
+MAP_SET "m","k","v"
+SIF RESULT != 1 || MAP_GET("m","k") != "v"
+    THROW MAP dispatch failed
+DT_CREATE "t"
+DT_COLUMN_ADD "t","n","int16",0
+DT_COLUMN_OPTIONS "t","n",DEFAULT,12
+DT_ROW_ADD "t"
+FLAG:1 = RESULT
+DT_ROW_ADD "t","n",13
+FLAG:2 = RESULT
+DT_SELECT "t","n >= 12"
+SIF RESULT != 2 || RESULT:1 != FLAG:1 || RESULT:2 != FLAG:2
+    THROW DT_SELECT results failed
+SIF DT_SELECT("t","n = 13") != 1 || RESULT:1 != FLAG:2
+    THROW DT_SELECT expression failed
+DT_TOXML "t"
+FLAG:0 = DT_FROMXML("copy",RESULTS:1,RESULTS:0)
+SIF FLAG:0 != 1 || DT_CELL_GET("copy",0,"n") != 12 || DT_CELL_GET("copy",1,"n") != 13
+    THROW DT_TOXML results failed
+KEYS:0 = 2
+KEYS:1 = 1
+LABELS:0 = two
+LABELS:1 = one
+SORT_TARGETS:0 = KEYS
+SORT_TARGETS:1 = LABELS
+ARRAYMSORTEX KEYS,SORT_TARGETS
+SIF RESULT != 1 || KEYS:0 != 1 || LABELS:0 != "one"
+    THROW ARRAYMSORTEX statement failed
+KEYS:0 = 2
+KEYS:1 = 1
+SIF ARRAYMSORTEX(KEYS,SORT_TARGETS) != 1 || KEYS:0 != 1 || LABELS:0 != "two"
+    THROW ARRAYMSORTEX expression failed
+QUIT
+"#,
+        "#DIM KEYS, 2\n#DIMS LABELS, 2\n#DIMS SORT_TARGETS, 2\n",
+        true,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 1), [1]);
+}

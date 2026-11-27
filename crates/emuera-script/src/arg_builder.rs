@@ -1382,6 +1382,48 @@ pub fn build_instruction_arg(
             let exp = require_int_at(&args, 2, fn_name)?;
             Ok(InstructionArg::Power { dst, base, exp })
         }
+        ArgKind::SpDtColumnOptions => {
+            use crate::instruction::DtColumnOption;
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let mut pctx = ParseContext {
+                config: ctx.config,
+                constant: ctx.constant,
+                idents: ctx.idents,
+                diag: ctx.diag,
+                allow_private_vars: ctx.private_var_defs,
+                position: ctx.position.clone(),
+            };
+            let missing = || EmueraError::code("DT_COLUMN_OPTIONS requires a table, column, and option/value pairs");
+            let mut expression = |wc: &mut _| {
+                parse_expression(wc, TermEndWith::COMMA, &mut pctx)?.ok_or_else(missing)
+            };
+            let comma = |wc: &mut emuera_core::WordCollection| {
+                if wc.current_word().word_type() != ',' {
+                    return Err(missing());
+                }
+                wc.shift_next();
+                Ok(())
+            };
+            let dt = expression(&mut wc)?;
+            comma(&mut wc)?;
+            let column = expression(&mut wc)?;
+            if dt.value_type() != ValueType::Str || column.value_type() != ValueType::Str {
+                return Err(EmueraError::code("DT_COLUMN_OPTIONS expects string table and column names"));
+            }
+            let mut options = Vec::new();
+            loop {
+                comma(&mut wc)?;
+                let option = match wc.current_word() {
+                    emuera_core::Word::Identifier(id) if id.eq_ignore_ascii_case("DEFAULT") => DtColumnOption::Default,
+                    _ => return Err(EmueraError::code("Unknown DT_COLUMN_OPTIONS keyword")),
+                };
+                wc.shift_next();
+                comma(&mut wc)?;
+                options.push((option, expression(&mut wc)?));
+                if wc.eol() { break; }
+            }
+            Ok(InstructionArg::DtColumnOptions { dt, column, options })
+        }
         ArgKind::SpLlm => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
             let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;

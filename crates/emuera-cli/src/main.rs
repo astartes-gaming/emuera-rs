@@ -119,7 +119,7 @@ fn load_game(
     };
 
     let game_base = GameBase::load_from_csv(&csv_dir.join("GAMEBASE.CSV"), &config, &mut diag)?;
-    let constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
+    let mut constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
     let mut var_data = VariableData::new(game_base, &constant, &replace);
     let mut idents = IdentifierDictionary::new(&config, &constant);
     let erh_result = HeaderFileLoader::load_header_files(
@@ -132,6 +132,10 @@ fn load_game(
         &mut idents,
         &mut diag,
     )?;
+
+    if !erh_result.had_error && config.use_erd {
+        HeaderFileLoader::load_erd_files(&csv_dir, &erb_dir, &config, &var_data, &mut constant, &mut diag)?;
+    }
 
     Ok(LoadedGame {
         config,

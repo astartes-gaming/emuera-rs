@@ -988,3 +988,65 @@ QUIT
 }
 
 
+
+#[test]
+fn zipped_em_extensions_follow_save_and_reset_lifecycles() {
+    let (root, saves, _) = fixture("@SYSTEM_TITLE\nQUIT\n", "", true);
+    fs::write(root.0.join("csv/_fixed.config"), "SystemSaveInBinary:YES\nZipSaveData:YES\n").unwrap();
+    fs::write(root.0.join("csv/VarExt.csv"), concat!(
+        "GLOBAL_MAPS,gm\nSAVE_MAPS,sm\nSTATIC_MAPS,pm\n",
+        "GLOBAL_XMLS,gx\nSAVE_XMLS,sx\nSTATIC_XMLS,px\n",
+        "GLOBAL_DTS,gt\nSAVE_DTS,st\nSTATIC_DTS,pt\n",
+    )).unwrap();
+    fs::write(root.0.join("erb/test.erb"), r#"
+@SYSTEM_TITLE
+MAP_CREATE "gm"
+MAP_CREATE "sm"
+MAP_CREATE "pm"
+MAP_SET "gm","key","global"
+MAP_SET "sm","key","slot"
+MAP_SET "pm","key","static"
+XML_DOCUMENT "gx","<global/>"
+XML_DOCUMENT "sx","<slot/>"
+XML_DOCUMENT "px","<static/>"
+DT_CREATE "gt"
+DT_CREATE "st"
+DT_CREATE "pt"
+DT_COLUMN_ADD "gt","n","int16",0
+DT_COLUMN_ADD "st","n","int32",0
+DT_ROW_ADD "gt","n",11
+DT_ROW_ADD "st","n",22
+LOADGLOBAL
+SIF RESULT != 0 || MAP_HAS("gm","key") != 1 || XML_EXIST("gx") != 1 || DT_ROW_LENGTH("gt") != 1
+    THROW missing global save changed data
+SAVEGLOBAL
+SAVEDATA 3,"EM slot"
+RESETDATA
+SIF MAP_EXIST("sm") || XML_EXIST("sx") || DT_EXIST("st")
+    THROW RESETDATA retained slot data
+SIF MAP_EXIST("gm") != 1 || XML_EXIST("gx") != 1 || DT_EXIST("gt") != 1
+    THROW RESETDATA cleared global data
+SIF MAP_EXIST("pm") != 1 || XML_EXIST("px") != 1 || DT_EXIST("pt") != 1
+    THROW RESETDATA cleared static data
+RESETGLOBAL
+SIF MAP_EXIST("gm") || XML_EXIST("gx") || DT_EXIST("gt") || MAP_EXIST("pm") || XML_EXIST("px") || DT_EXIST("pt")
+    THROW RESETGLOBAL retained persistent data
+LOADGLOBAL
+SIF RESULT != 1 || MAP_GET("gm","key") != "global" || XML_TOSTR("gx") != "<global />" || DT_CELL_GET("gt",0,"n") != 11
+    THROW global restore failed
+LOADDATA 3
+THROW LOADDATA returned
+@SYSTEM_LOADEND
+SIF MAP_GET("sm","key") != "slot" || XML_TOSTR("sx") != "<slot />" || DT_CELL_GET("st",0,"n") != 22
+    THROW slot restore failed
+SIF MAP_GET("gm","key") != "global" || MAP_EXIST("pm") || XML_EXIST("px") || DT_EXIST("pt")
+    THROW slot load changed persistent data
+QUIT
+"#).unwrap();
+    let mut process = boot(&root.0, &saves, None);
+    assert!(process.game().config.zip_save_data);
+    assert!(matches!(run(&mut process), RunOutcome::Quit));
+    for file in ["save03.sav", "global.sav"] {
+        assert_eq!(&fs::read(saves.0.join(file)).unwrap()[..8], b"\x89ERAZIP\n");
+    }
+}

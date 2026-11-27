@@ -26,13 +26,23 @@ pub fn handles(id: M) -> bool {
             | M::IsDefined | M::GetVar | M::GetVarS | M::SetVar | M::VarSetEx
             | M::RegExpMatch | M::EnumFiles | M::ExistFile | M::GetMemoryUsage | M::ClearMemory
             | M::GetDoingFunction | M::GetDisplayLine | M::HtmlStringLen | M::HtmlStringLines
-            | M::HtmlSubString
+            | M::HtmlSubString | M::ArrayMSortEx
     )
 }
 
 pub fn check_args(id: M, name: &str, args: &[Option<Expr>]) -> Result<(), EmueraError> {
     use ValueType::{Int, Str};
     match id {
+        M::ArrayMSortEx => {
+            check_min_max(name, args, 2, 4)?;
+            let key = super::em_args::arg(args, 0);
+            if !key.is_some_and(|expr| expr.value_type() == Str) {
+                super::em_args::array(key, Some(Int), false)?;
+            }
+            super::em_args::array(super::em_args::arg(args, 1), Some(Str), false)?;
+            optional_arg(name, args, 2, Int)?;
+            optional_arg(name, args, 3, Int)
+        }
         M::GetMemoryUsage | M::ClearMemory | M::GetDoingFunction => check_min_max(name, args, 0, 0),
         M::ExistMeth | M::ExistVar | M::IsDefined | M::GetVar | M::GetVarS | M::ExistFile
         | M::EnumFuncBeginsWith | M::EnumFuncEndsWith | M::EnumFuncWith
@@ -107,11 +117,11 @@ pub fn check_args(id: M, name: &str, args: &[Option<Expr>]) -> Result<(), Emuera
     }
 }
 
-fn str_arg(args: &[Option<Expr>], i: usize, ctx: &mut EvalContext<'_>) -> Result<String, EmueraError> {
+pub(super) fn str_arg(args: &[Option<Expr>], i: usize, ctx: &mut EvalContext<'_>) -> Result<String, EmueraError> {
     eval_str(args[i].as_ref().expect("checked"), ctx)
 }
 
-fn int_arg(args: &[Option<Expr>], i: usize, default: i64, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraError> {
+pub(super) fn int_arg(args: &[Option<Expr>], i: usize, default: i64, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraError> {
     match args.get(i).and_then(Option::as_ref) {
         Some(e) => eval_int(e, ctx),
         None => Ok(default),
@@ -332,6 +342,7 @@ fn var_set_ex(
 
 pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<Value, EmueraError> {
     match id {
+        M::ArrayMSortEx => Ok(Value::Int(array_msort_ex(args, ctx)?)),
         M::ExistFunction => {
             let name = str_arg(args, 0, ctx)?;
             let ignore_case = int_arg(args, 1, 0, ctx)? != 0;
@@ -520,6 +531,90 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
         }
         _ => Err(EmueraError::exe("reflect::eval called with a foreign method")),
     }
+}
+
+fn array_msort_ex(args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<i64, EmueraError> {
+    use crate::var_eval::{get_var_int_at, get_var_str_at};
+    use super::em_args::{arg, array};
+    let key = match arg(args, 0).expect("checked") {
+        Expr::Var(v) if v.dimensions == 1 && v.value_type == ValueType::Int => v.clone(),
+        expr => {
+            let name = eval_str(expr, ctx)?;
+            let Some(v) = parse_var(&name, ctx) else { return Ok(0); };
+            v
+        }
+    };
+    let ascending = int_arg(args, 2, 1, ctx)? != 0;
+    let size = int_arg(args, 3, -1, ctx)?;
+    if key.dimensions != 1 || key.is_chara || key.is_calc {
+        return Ok(0);
+    }
+    let Ok(lengths) = var_lengths(&key, ctx) else { return Ok(0); };
+    let key_len = lengths[0];
+    let limit = if size < 0 { key_len } else { size as usize };
+    if limit > key_len { return Ok(0); }
+
+    let read = |var: &VariableRef, indices: &[i64], ctx: &mut EvalContext<'_>| match var.value_type {
+        ValueType::Int => get_var_int_at(var, indices, ctx).map(Value::Int),
+        ValueType::Str => get_var_str_at(var, indices, ctx).map(Value::Str),
+    };
+    let mut keys = Vec::with_capacity(limit);
+    for i in 0..limit {
+        let value = read(&key, &[i as i64], ctx)?;
+        if size < 0 && (matches!(value, Value::Int(0)) || matches!(&value, Value::Str(s) if s.is_empty())) {
+            break;
+        }
+        keys.push(value);
+    }
+    let mut order: Vec<_> = (0..keys.len()).collect();
+    order.sort_by(|&a, &b| {
+        let cmp = match (&keys[a], &keys[b]) {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Str(a), Value::Str(b)) => a.cmp(b),
+            _ => unreachable!(),
+        };
+        if ascending { cmp } else { cmp.reverse() }
+    });
+
+    let names = array(arg(args, 1), Some(ValueType::Str), false)?;
+    let mut writes = Vec::new();
+    for i in 0..var_lengths(names, ctx)?[0] {
+        let name = get_var_str_at(names, &[i as i64], ctx)?;
+        if name.is_empty() { break; }
+        if name.contains(':') { return Ok(0); }
+        let Some(var) = parse_var(&name, ctx) else { return Ok(0); };
+        if !super::em_args::writable(&var) || var.is_chara || !(1..=3).contains(&var.dimensions) {
+            return Ok(0);
+        }
+        let Ok(lengths) = var_lengths(&var, ctx) else { return Ok(0); };
+        if lengths.len() != usize::from(var.dimensions) || lengths[0] < order.len() {
+            return Ok(0);
+        }
+        let columns = lengths.get(1).copied().unwrap_or(1);
+        let depth = lengths.get(2).copied().unwrap_or(1);
+        let mut cells = Vec::new();
+        for (dst, &src) in order.iter().enumerate() {
+            for col in 0..columns {
+                for plane in 0..depth {
+                    let mut indices = [src as i64, col as i64, plane as i64];
+                    let Ok(value) = read(&var, &indices[..lengths.len()], ctx) else { return Ok(0); };
+                    indices[0] = dst as i64;
+                    cells.push((indices, value));
+                }
+            }
+        }
+        writes.push((var, lengths.len(), cells));
+    }
+    for (var, dimensions, cells) in writes {
+        for (indices, value) in cells {
+            let indices = &indices[..dimensions];
+            match value {
+                Value::Int(n) => set_var_int_at(&var, indices, n, ctx)?,
+                Value::Str(s) => set_var_str_at(&var, indices, s, ctx)?,
+            }
+        }
+    }
+    Ok(1)
 }
 
 #[cfg(test)]

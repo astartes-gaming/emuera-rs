@@ -8,3 +8,5 @@ license.workspace = true
 bitflags = { workspace = true }
 emuera-core = { path = "../emuera-core" }
 serde = { workspace = true }
+indexmap = { workspace = true }
+quick-xml = { workspace = true }
