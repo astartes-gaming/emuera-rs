@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 pub struct RuntimeGame {
     pub contents: ContentStore,
     pub config: Config,
+    pub setting: emuera_core::SettingJson,
     pub replace: ReplaceConfig,
     pub constant: ConstantData,
     pub var_data: VariableData,
@@ -93,10 +94,11 @@ impl RuntimeGame {
         if debug_mode {
             diag.min_level = emuera_core::WarningLevel::Info.as_i32();
         }
+        let setting = emuera_core::SettingJson::load_from_dir(exe_dir, &mut diag);
         let mut contents = ContentStore::default();
         contents.load_contents(exe_dir, &config, &mut diag)?;
         let game_base = GameBase::load_from_csv(&csv_dir.join("GAMEBASE.CSV"), &config, &mut diag)?;
-        let constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
+        let mut constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
         let mut var_data = VariableData::new(game_base, &constant, &replace);
         let mut idents = IdentifierDictionary::new(&config, &constant);
         let erh_result = HeaderFileLoader::load_header_files(
@@ -109,6 +111,15 @@ impl RuntimeGame {
             &mut idents,
             &mut diag,
         )?;
+
+        if !erh_result.had_error
+            && let Err(error) = HeaderFileLoader::load_erd_files(
+                &csv_dir, &erb_dir, &config, &var_data, &mut constant, &mut diag,
+            )
+        {
+            warnings.extend(diag.drain());
+            return Err(error);
+        }
 
         let program = ErbLoader::load_erb_dir(
             &erb_dir, &config, &replace, &rename, &constant, &mut var_data, &mut idents,
@@ -123,7 +134,7 @@ impl RuntimeGame {
         }
         let (program, _) = program?;
         Ok(Self {
-            config, replace, constant, var_data, idents, program, diag, contents,
+            config, setting, replace, constant, var_data, idents, program, diag, contents,
             rng: Sfmt19937::from_seed(1), game_dir: exe_dir.to_owned(), save_dir, debug_mode,
         })
     }
@@ -453,6 +464,7 @@ impl Process {
             game_dir,
             save_dir,
             debug_mode,
+            ..
         } = &mut self.game;
         let env = ExecEnv {
             config,
@@ -2502,7 +2514,14 @@ fn exec_loop_head(
             end,
             step,
         } => (var.clone(), Some(start), end, step.as_ref()),
-        InstructionArg::Int(end) => (count_var(), None, end, None),
+        InstructionArg::Int(end) => {
+            if node.code == FunctionCode::REPEAT && env.idents.is_forbidden_var(VariableCode::COUNT) {
+                return Err(EmueraError::code(
+                    "呼び出された変数\"COUNT\"は設定により使用が禁止されています",
+                ));
+            }
+            (count_var(), None, end, None)
+        }
         _ => return Err(missing_link(node.code)),
     };
     let (counter, end, step) = env.with_eval_ctx(Some(pos.clone()), |ctx| {
@@ -4582,6 +4601,7 @@ mod phase7_tests {
         let constant = ConstantData::default();
         let replace = ReplaceConfig::default();
         RuntimeGame {
+            setting: emuera_core::SettingJson::default(),
             contents: ContentStore::default(),
             var_data: VariableData::new(GameBase::default(), &constant, &replace),
             idents: IdentifierDictionary::new(&config, &constant),

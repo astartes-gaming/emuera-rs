@@ -7,6 +7,7 @@ use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg
 use crate::value::{EvalContext, Value, ValueType};
 use crate::var_eval;
 use emuera_core::EmueraError;
+use emuera_data::VariableCode;
 use std::collections::HashSet;
 
 pub fn check_args(
@@ -201,20 +202,23 @@ pub fn check_args(
         BuiltinMethodId::GetPalamLv | BuiltinMethodId::GetExpLv => {
             check_fixed_types(name, args, &[ValueType::Int, ValueType::Int])
         }
-        BuiltinMethodId::GetNum => {
-            if args.len() != 2 {
-                return Err(EmueraError::code(format!("{name}関数には2つの引数が必要です")));
-            }
+        BuiltinMethodId::GetNum | BuiltinMethodId::ErdName => {
+            check_min_max(name, args, 2, 3)?;
             if !matches!(args.first(), Some(Some(Expr::Var(_)))) {
                 return Err(EmueraError::code(format!(
                     "{name}関数の1番目の引数の型が正しくありません"
                 )));
             }
-            require_arg(name, args, 1, ValueType::Str)?;
+            let key_type = if id == BuiltinMethodId::ErdName { ValueType::Int } else { ValueType::Str };
+            require_arg(name, args, 1, key_type)?;
+            optional_arg(name, args, 2, ValueType::Int)?;
             Ok(())
         }
         BuiltinMethodId::GetNumB => {
-            check_fixed_types(name, args, &[ValueType::Str, ValueType::Str])?;
+            check_min_max(name, args, 2, 3)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            optional_arg(name, args, 2, ValueType::Int)?;
             if let Some(Some(Expr::Str(var_name))) = args.first()
                 && idents.resolve_variable(var_name, None, None)?.is_none()
             {
@@ -516,22 +520,30 @@ pub fn eval(
         BuiltinMethodId::GetNum => {
             let vref = expect_var(args[0].as_ref())?;
             let key = eval_str(args[1].as_ref().unwrap(), ctx)?;
-            match vref.target {
+            let dim = opt_int(args, 2, ctx)?;
+            match &vref.target {
                 VarTarget::Builtin(code) | VarTarget::Local { code, .. } => {
-                    ctx.constant.try_keyword_to_int(code, &key, -1).unwrap_or(-1)
+                    builtin_keyword(*code, &key, dim, ctx)
                 }
-                _ => -1,
+                VarTarget::UserGlobal(name) | VarTarget::UserChara { name, .. } => {
+                    erd_keyword(name, vref.dimensions, &key, dim, ctx)
+                }
+                VarTarget::UserPrivate(_) => -1,
             }
         }
         BuiltinMethodId::GetNumB => {
             let var_name = eval_str(args[0].as_ref().unwrap(), ctx)?;
             let key = eval_str(args[1].as_ref().unwrap(), ctx)?;
+            let dim = opt_int(args, 2, ctx)?;
             let resolved = ctx.idents.resolve_variable(&var_name, None, None)?;
             match resolved {
                 Some(ResolvedVariable::Builtin(code) | ResolvedVariable::Local(code)) => {
-                    ctx.constant.try_keyword_to_int(code, &key, -1).unwrap_or(-1)
+                    builtin_keyword(code, &key, dim, ctx)
                 }
-                Some(_) => -1,
+                Some(ResolvedVariable::UserGlobal(def) | ResolvedVariable::UserChara { def, .. }) => {
+                    erd_keyword(&def.name, def.lengths.len() as u8, &key, dim, ctx)
+                }
+                Some(ResolvedVariable::UserPrivate(_)) => -1,
                 None => {
                     return Err(EmueraError::code(format!(
                         "GETNUMBの1番目の引数(\"{var_name}\")が変数名ではありません"
@@ -539,9 +551,51 @@ pub fn eval(
                 }
             }
         }
+        BuiltinMethodId::ErdName => {
+            let var = expect_var(args[0].as_ref())?;
+            let index = usize::try_from(eval_arg_int(args, 1, ctx)?).ok();
+            let dim = opt_int(args, 2, ctx)?;
+            let name = match &var.target {
+                VarTarget::UserGlobal(name) | VarTarget::UserChara { name, .. }
+                    if ctx.config.use_erd =>
+                {
+                    index.zip(erd_dimension(var.dimensions, dim))
+                        .and_then(|(index, dim)| ctx.constant.erd_int_to_name(name, dim, index))
+                        .unwrap_or_default()
+                }
+                _ => "",
+            };
+            return Ok(Value::Str(name.to_owned()));
+        }
         _ => return Err(EmueraError::exe("math::eval called with non-math method")),
     };
     Ok(Value::Int(val))
+}
+
+fn builtin_keyword(code: VariableCode, key: &str, dim: Option<i64>, ctx: &EvalContext<'_>) -> i64 {
+    let index = match (code, dim) {
+        (VariableCode::CDFLAG, Some(dim @ 1..=2)) => dim as i32,
+        (VariableCode::CDFLAG, _) | (_, Some(_)) => return -1,
+        (_, None) => -1,
+    };
+    ctx.constant.try_keyword_to_int(code, key, index).unwrap_or(-1)
+}
+
+fn erd_dimension(dimensions: u8, dim: Option<i64>) -> Option<u8> {
+    match (dimensions, dim) {
+        (1, None) => Some(1),
+        (2..=3, Some(dim)) if (1..=i64::from(dimensions)).contains(&dim) => Some(dim as u8),
+        _ => None,
+    }
+}
+
+fn erd_keyword(name: &str, dimensions: u8, key: &str, dim: Option<i64>, ctx: &EvalContext<'_>) -> i64 {
+    if !ctx.config.use_erd {
+        return -1;
+    }
+    erd_dimension(dimensions, dim)
+        .and_then(|dim| ctx.constant.erd_keyword_to_int(name, dim, key))
+        .unwrap_or(-1)
 }
 
 fn eval_arg_int(

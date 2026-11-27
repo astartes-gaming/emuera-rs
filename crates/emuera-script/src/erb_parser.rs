@@ -264,7 +264,7 @@ pub fn parse_line(
         while matches!(st.current(), ' ' | '\t') {
             st.shift_next();
         }
-    } else if st.current_equal_to(";!;") {
+    } else if st.current_equal_to(";!;") || st.current_equal_to(";^;") {
         st.jump(3);
         while matches!(st.current(), ' ' | '\t') {
             st.shift_next();

@@ -181,6 +181,13 @@ pub enum ConfigCode {
     TextEditor,
     EditorType,
     EditorArgument,
+    ForbidUpdateCheck,
+    UseERD,
+    VarsizeDimConfig,
+    CheckDuplicateIdentifier,
+    ReplaceContinuationBR,
+    ValidExtension,
+    ZipSaveData,
     WarnNormalFunctionOverloading,
     CompatiErrorLine,
     CompatiCALLNAME,
@@ -280,6 +287,13 @@ impl ConfigCode {
             Self::TextEditor => "関連づけるテキストエディタ",
             Self::EditorType => "テキストエディタコマンドライン指定",
             Self::EditorArgument => "エディタに渡す行指定引数",
+            Self::ForbidUpdateCheck => "UPDATECHECKを許可しない",
+            Self::UseERD => "ERD機能を利用する",
+            Self::VarsizeDimConfig => "VARSIZEの次元指定をERD機能に合わせる",
+            Self::CheckDuplicateIdentifier => "ERDで定義した識別子とローカル変数の重複を確認する",
+            Self::ReplaceContinuationBR => "行連結の改行コードの置換文字列",
+            Self::ValidExtension => "LOADTEXTとSAVETEXTで使える拡張子",
+            Self::ZipSaveData => "セーブデータを圧縮して保存する",
             Self::WarnNormalFunctionOverloading => "同名の非イベント関数が複数定義されたとき警告する",
             Self::CompatiErrorLine => "解釈不可能な行があっても実行する",
             Self::CompatiCALLNAME => "CALLNAMEが空文字列の時にNAMEを代入する",
@@ -378,6 +392,13 @@ impl ConfigCode {
             Self::TextEditor => "TextEditor",
             Self::EditorType => "EditorType",
             Self::EditorArgument => "EditorArgument",
+            Self::ForbidUpdateCheck => "ForbidUpdateCheck",
+            Self::UseERD => "UseERD",
+            Self::VarsizeDimConfig => "VarsizeDimConfig",
+            Self::CheckDuplicateIdentifier => "CheckDuplicateIdentifier",
+            Self::ReplaceContinuationBR => "ReplaceContinuationBR",
+            Self::ValidExtension => "ValidExtension",
+            Self::ZipSaveData => "ZipSaveData",
             Self::WarnNormalFunctionOverloading => "WarnNormalFunctionOverloading",
             Self::CompatiErrorLine => "CompatiErrorLine",
             Self::CompatiCALLNAME => "CompatiCALLNAME",
@@ -428,7 +449,12 @@ impl ConfigCode {
     pub fn from_key(key: &str) -> Option<Self> {
         ALL_CONFIG_CODES
             .iter()
-            .find(|&&code| key == code.code_name() || key == code.japanese_text())
+            .find(|&&code| {
+                key.eq_ignore_ascii_case(code.code_name())
+                    || key.eq_ignore_ascii_case(code.japanese_text())
+                    || (code == Self::CheckDuplicateIdentifier
+                        && key.eq_ignore_ascii_case("ERDの識別子とローカル変数の重複を確認する"))
+            })
             .copied()
     }
 }
@@ -483,6 +509,13 @@ const MAIN_CONFIG_ORDER: &[ConfigCode] = &[
     ConfigCode::TextEditor,
     ConfigCode::EditorType,
     ConfigCode::EditorArgument,
+    ConfigCode::ForbidUpdateCheck,
+    ConfigCode::UseERD,
+    ConfigCode::VarsizeDimConfig,
+    ConfigCode::CheckDuplicateIdentifier,
+    ConfigCode::ReplaceContinuationBR,
+    ConfigCode::ValidExtension,
+    ConfigCode::ZipSaveData,
     ConfigCode::WarnNormalFunctionOverloading,
     ConfigCode::CompatiErrorLine,
     ConfigCode::CompatiCALLNAME,
@@ -566,6 +599,13 @@ const ALL_CONFIG_CODES: &[ConfigCode] = &[
     ConfigCode::TextEditor,
     ConfigCode::EditorType,
     ConfigCode::EditorArgument,
+    ConfigCode::ForbidUpdateCheck,
+    ConfigCode::UseERD,
+    ConfigCode::VarsizeDimConfig,
+    ConfigCode::CheckDuplicateIdentifier,
+    ConfigCode::ReplaceContinuationBR,
+    ConfigCode::ValidExtension,
+    ConfigCode::ZipSaveData,
     ConfigCode::WarnNormalFunctionOverloading,
     ConfigCode::CompatiErrorLine,
     ConfigCode::CompatiCALLNAME,
@@ -950,6 +990,13 @@ pub struct Config {
     pub text_editor: String,
     pub editor_type: TextEditorType,
     pub editor_argument: String,
+    pub forbid_update_check: bool,
+    pub use_erd: bool,
+    pub varsize_dim_config: bool,
+    pub check_duplicate_identifier: bool,
+    pub replace_continuation_br: String,
+    pub valid_extension: String,
+    pub zip_save_data: bool,
     pub warn_normal_function_overloading: bool,
     pub compati_error_line: bool,
     pub compati_callname: bool,
@@ -1033,6 +1080,13 @@ impl Default for Config {
             text_editor: "notepad".to_string(),
             editor_type: TextEditorType::UserSetting,
             editor_argument: String::new(),
+            forbid_update_check: false,
+            use_erd: true,
+            varsize_dim_config: false,
+            check_duplicate_identifier: false,
+            replace_continuation_br: " ".to_string(),
+            valid_extension: "txt".to_string(),
+            zip_save_data: false,
             warn_normal_function_overloading: false,
             compati_error_line: false,
             compati_callname: false,
@@ -1162,6 +1216,21 @@ impl Config {
 
             if code == ConfigCode::EditorArgument {
                 self.editor_argument = tokens[1].to_string();
+                if fix {
+                    self.fixed_items.insert(code);
+                }
+                continue;
+            }
+
+            if code == ConfigCode::ReplaceContinuationBR {
+                let raw_part = tokens[1..].join(":");
+                let trimmed = raw_part.trim();
+                self.replace_continuation_br =
+                    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                        trimmed[1..trimmed.len() - 1].to_string()
+                    } else {
+                        raw_part
+                    };
                 if fix {
                     self.fixed_items.insert(code);
                 }
@@ -1362,6 +1431,12 @@ impl Config {
                 };
             }
             ConfigCode::EditorArgument => self.editor_argument = raw.to_string(),
+            ConfigCode::ForbidUpdateCheck => self.forbid_update_check = parse_bool(s)?,
+            ConfigCode::UseERD => self.use_erd = parse_bool(s)?,
+            ConfigCode::VarsizeDimConfig => self.varsize_dim_config = parse_bool(s)?,
+            ConfigCode::CheckDuplicateIdentifier => self.check_duplicate_identifier = parse_bool(s)?,
+            ConfigCode::ValidExtension => self.valid_extension = s.to_string(),
+            ConfigCode::ZipSaveData => self.zip_save_data = parse_bool(s)?,
             ConfigCode::WarnNormalFunctionOverloading => {
                 self.warn_normal_function_overloading = parse_bool(s)?
             }
@@ -1481,6 +1556,13 @@ impl Config {
                 ConfigCode::TextEditor => self.text_editor.clone(),
                 ConfigCode::EditorType => self.editor_type.to_string(),
                 ConfigCode::EditorArgument => self.editor_argument.clone(),
+                ConfigCode::ForbidUpdateCheck => bool_to_str(self.forbid_update_check).to_string(),
+                ConfigCode::UseERD => bool_to_str(self.use_erd).to_string(),
+                ConfigCode::VarsizeDimConfig => bool_to_str(self.varsize_dim_config).to_string(),
+                ConfigCode::CheckDuplicateIdentifier => bool_to_str(self.check_duplicate_identifier).to_string(),
+                ConfigCode::ReplaceContinuationBR => format!("\"{}\"", self.replace_continuation_br),
+                ConfigCode::ValidExtension => self.valid_extension.clone(),
+                ConfigCode::ZipSaveData => bool_to_str(self.zip_save_data).to_string(),
                 ConfigCode::WarnNormalFunctionOverloading => {
                     bool_to_str(self.warn_normal_function_overloading).to_string()
                 }
@@ -1534,6 +1616,16 @@ impl Config {
         Ok(())
     }
 
+    /// Returns normalized lowercase allowed extensions from `ValidExtension`.
+    pub fn valid_extensions(&self) -> Vec<String> {
+        self.valid_extension
+            .split(',')
+            .map(str::trim)
+            .filter(|extension| !extension.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
     /// Mirrors `ConfigData.GetConfigValueInERB` (`GETCONFIG` / `GETCONFIGS`).
     pub fn get_config_in_erb(
         &self,
@@ -1545,6 +1637,13 @@ impl Config {
         };
         let val = match code {
             ConfigCode::AutoSave => ErbConfigValue::Int(i64::from(self.auto_save)),
+            ConfigCode::ForbidUpdateCheck => ErbConfigValue::Int(i64::from(self.forbid_update_check)),
+            ConfigCode::UseERD => ErbConfigValue::Int(i64::from(self.use_erd)),
+            ConfigCode::VarsizeDimConfig => ErbConfigValue::Int(i64::from(self.varsize_dim_config)),
+            ConfigCode::CheckDuplicateIdentifier => ErbConfigValue::Int(i64::from(self.check_duplicate_identifier)),
+            ConfigCode::ReplaceContinuationBR => ErbConfigValue::Str(self.replace_continuation_br.clone()),
+            ConfigCode::ValidExtension => ErbConfigValue::Str(self.valid_extension.clone()),
+            ConfigCode::ZipSaveData => ErbConfigValue::Int(i64::from(self.zip_save_data)),
             ConfigCode::MoneyFirst => ErbConfigValue::Int(i64::from(replace.money_first)),
             ConfigCode::WindowX => ErbConfigValue::Int(self.window_x as i64),
             ConfigCode::PrintCPerLine => ErbConfigValue::Int(self.print_c_per_line as i64),
@@ -1577,6 +1676,35 @@ impl Config {
             }
         };
         Ok(val)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SettingJson {
+    pub use_button_focus_background_color: bool,
+    pub use_new_random: bool,
+    pub use_scoped_variable_instruction: bool,
+}
+
+impl SettingJson {
+    pub fn load_from_dir(exe_dir: &Path, diag: &mut DiagnosticSink) -> Self {
+        let Some(path) = find_ci_file(exe_dir, "setting.json") else {
+            return Self::default();
+        };
+        let result = std::fs::read_to_string(&path)
+            .map_err(EmueraError::from)
+            .and_then(|text| {
+                let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+                serde_json::from_str(text).map_err(|err| EmueraError::code(err.to_string()))
+            });
+        match result {
+            Ok(settings) => settings,
+            Err(err) => {
+                diag.warn(format!("{}: {err}", path.display()), None, WarningLevel::Warn);
+                Self::default()
+            }
+        }
     }
 }
 
@@ -1655,6 +1783,102 @@ fn parse_warning_flag(s: &str) -> Result<DisplayWarningFlag, EmueraError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emee_config_values_round_trip() {
+        let dir = make_temp_dir("emee");
+        let path = dir.join("emuera.config");
+        let mut diag = DiagnosticSink::new(0, false);
+        let replace = ReplaceConfig::default();
+        let defaults = Config::default();
+        let values = [
+            ("forbidupdatecheck", 0),
+            ("UseERD", 1),
+            ("VarsizeDimConfig", 0),
+            ("erdの識別子とローカル変数の重複を確認する", 0),
+            ("ZipSaveData", 0),
+        ];
+        for (key, default) in values {
+            assert_eq!(defaults.get_config_in_erb(&replace, key), Ok(ErbConfigValue::Int(default)));
+        }
+        assert_eq!(defaults.replace_continuation_br, " ");
+        assert_eq!(defaults.valid_extension, "txt");
+
+        for (raw, expected) in [(" \" \" ", " "), ("\"\"", ""), ("  a:b:  ", "  a:b:  ")] {
+            let mut input = format!("ReplaceContinuationBR:{raw}\nvalidextension: TXT, , Csv\n");
+            for (key, default) in values {
+                input.push_str(&format!("{key}:{}\n", 1 - default));
+            }
+            input.push_str(concat!(
+                "ERAMAKER互換性に関する警告を表示する:YES\n",
+                "セーブデータをSAVフォルダ内に作成する:YES\n",
+                "VER1739以前の非ボタン折り返しを再現する:YES\n",
+                "TIMESの計算をERAMAKERにあわせる:YES\n",
+                "RIKAICHAN未対応設定:INVALID\n",
+                "EMUERAの表示言語:INVALID\n",
+                "CONFIGファイルの内容を英語で保存する:INVALID\n",
+            ));
+            std::fs::write(&path, input).unwrap();
+            let mut config = Config::default();
+            config.load_file(&path, true, false, &mut diag).unwrap();
+            assert!(config.fixed_items.contains(&ConfigCode::ReplaceContinuationBR));
+            config.save_to_file(&path).unwrap();
+            let mut reloaded = Config::default();
+            reloaded.load_file(&path, false, false, &mut diag).unwrap();
+            for cfg in [&config, &reloaded] {
+                for (key, default) in values {
+                    assert_eq!(cfg.get_config_in_erb(&replace, key), Ok(ErbConfigValue::Int(1 - default)));
+                }
+                assert_eq!(cfg.get_config_in_erb(&replace, "ReplaceContinuationBR"), Ok(ErbConfigValue::Str(expected.to_string())));
+                assert_eq!(cfg.get_config_in_erb(&replace, "ValidExtension"), Ok(ErbConfigValue::Str("TXT, , Csv".to_string())));
+                assert_eq!(cfg.valid_extensions(), ["txt", "csv"]);
+            }
+        }
+        for key in [
+            "ERAMAKER互換性に関する警告を表示する",
+            "セーブデータをSAVフォルダ内に作成する",
+            "VER1739以前の非ボタン折り返しを再現する",
+            "TIMESの計算をERAMAKERにあわせる",
+        ] {
+            assert!(ConfigCode::from_key(key).is_some(), "{key}");
+        }
+        assert!(diag.warnings().is_empty(), "{:?}", diag.warnings());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn emee_reference_configuration_loads_without_warnings() {
+        let dir = Path::new(r"E:\AI_temp\Emuera.NET 1824+v24+EMv18+EEv56+Rikaichan");
+        let mut diag = DiagnosticSink::new(0, false);
+        let path = dir.join("emuera.config");
+        if path.exists() {
+            Config::default().load_file(&path, false, false, &mut diag).unwrap();
+        }
+        if dir.join("setting.json").exists() {
+            SettingJson::load_from_dir(dir, &mut diag);
+        }
+        assert!(diag.warnings().is_empty(), "{:?}", diag.warnings());
+    }
+
+    #[test]
+    fn setting_json_handles_missing_bom_and_invalid_files() {
+        let dir = make_temp_dir("setting_json");
+        let mut diag = DiagnosticSink::new(0, false);
+        assert_eq!(SettingJson::load_from_dir(&dir, &mut diag), SettingJson::default());
+        let path = dir.join("SETTING.JSON");
+        std::fs::write(&path, "\u{FEFF}{\"UseButtonFocusBackgroundColor\":true,\"UseNewRandom\":true}").unwrap();
+        assert_eq!(SettingJson::load_from_dir(&dir, &mut diag), SettingJson {
+            use_button_focus_background_color: true,
+            use_new_random: true,
+            use_scoped_variable_instruction: false,
+        });
+        assert!(diag.warnings().is_empty());
+        std::fs::write(&path, "{]").unwrap();
+        assert_eq!(SettingJson::load_from_dir(&dir, &mut diag), SettingJson::default());
+        assert_eq!(diag.warnings().len(), 1);
+        assert_eq!(diag.warnings()[0].level, WarningLevel::Warn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(name: &str) -> std::path::PathBuf {

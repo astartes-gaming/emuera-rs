@@ -120,6 +120,11 @@ pub enum Expr {
         arg_index: i32,
         str_expr: Box<Expr>,
     },
+    ErdStrArg {
+        var_name: String,
+        dim: u8,
+        str_expr: Box<Expr>,
+    },
     Unary {
         op: OperatorCode,
         operand: Box<Expr>,
@@ -161,6 +166,7 @@ impl Expr {
             Self::Int(_)
             | Self::Null
             | Self::VarStrArg { .. }
+            | Self::ErdStrArg { .. }
             | Self::UnaryAfter { .. } => ValueType::Int,
             Self::Str(_) | Self::StrForm(_) => ValueType::Str,
             Self::Var(v) => v.value_type,

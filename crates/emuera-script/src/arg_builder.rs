@@ -732,25 +732,23 @@ pub fn build_instruction_arg(
             let index = match args.get(1).and_then(|a| a.as_ref()) {
                 Some(e) => {
                     if e.value_type() == ValueType::Str {
-                        let parent_code = match var.target {
-                            VarTarget::Builtin(c) | VarTarget::Local { code: c, .. } => Some(c),
-                            _ => None,
-                        };
-                        if let Some(parent_code) = parent_code {
-                            Some(restructure(
-                                Expr::VarStrArg {
-                                    parent_code,
-                                    arg_index: 1,
-                                    str_expr: Box::new(e.clone()),
-                                },
-                                ctx,
-                            )?)
-                        } else {
-                            return Err(EmueraError::code(format!(
+                        let index = match &var.target {
+                            VarTarget::Builtin(code) | VarTarget::Local { code, .. } => Expr::VarStrArg {
+                                parent_code: *code,
+                                arg_index: 1,
+                                str_expr: Box::new(e.clone()),
+                            },
+                            VarTarget::UserChara { name, .. } if ctx.config.use_erd => Expr::ErdStrArg {
+                                var_name: name.clone(),
+                                dim: 1,
+                                str_expr: Box::new(e.clone()),
+                            },
+                            _ => return Err(EmueraError::code(format!(
                                 "変数{}の要素を文字列で指定することはできません",
                                 var.name
-                            )));
-                        }
+                            ))),
+                        };
+                        Some(restructure(index, ctx)?)
                     } else {
                         Some(e.clone())
                     }

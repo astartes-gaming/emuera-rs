@@ -963,3 +963,114 @@ fn anime_timer_and_key_methods() {
         Err(EmueraError::NotImpl { .. })
     ));
 }
+
+#[test]
+fn em_ee_varsize_dimension_base_and_header_continuation() {
+    let mut env = TestEnv::new("varsize_base", Some(("test.erh", "#DIM MATRIX, 3, 5\n")));
+    assert_eq!(env.eval_int(r#"VARSIZE("MATRIX")"#), 3);
+    assert_eq!(env.eval_int(r#"VARSIZE("MATRIX", 0)"#), 3);
+    assert_eq!(env.eval_int(r#"VARSIZE("MATRIX", 1)"#), 5);
+    assert!(env.eval(r#"VARSIZE("MATRIX", 2)"#).is_err());
+
+    env.config.varsize_dim_config = true;
+    assert_eq!(env.eval_int(r#"VARSIZE("MATRIX")"#), 3);
+    assert_eq!(env.eval_int(r#"VARSIZE("MATRIX", 1)"#), 3);
+    assert_eq!(env.eval_int(r#"VARSIZE("MATRIX", 2)"#), 5);
+    assert!(env.eval(r#"VARSIZE("MATRIX", 0)"#).is_err());
+
+    env.config.replace_continuation_br.clear();
+    let erb = env.dir.join("erb");
+    std::fs::write(erb.join("test.erh"), "{\n#DIM JOINED, 1\n2\n}\n").unwrap();
+    let mut idents = IdentifierDictionary::new(&env.config, &env.constant);
+    let result = HeaderFileLoader::load_header_files(
+        &erb, &env.config, &env.replace, &RenameMap::default(), &env.constant,
+        &mut env.var_data, &mut idents, &mut env.diag,
+    ).unwrap();
+    assert!(!result.had_error, "{:?}", env.diag.warnings());
+    env.idents = idents;
+    assert_eq!(env.eval_int(r#"VARSIZE("JOINED")"#), 12);
+}
+
+#[test]
+fn em_ee_header_folding_does_not_use_unloaded_erd_tables() {
+    let mut env = TestEnv::new("erd_header", Some(("test.erh", r#"
+#DIM BUILTIN_LOOKUP = GETNUM(ABL, "感覚")
+#DIM HOGE, 3
+#DIM EARLY_GETNUM = GETNUM(HOGE, "AAA")
+#DIM EARLY_GETNUMB = GETNUMB("HOGE", "AAA")
+#DIMS EARLY_ERDNAME = ERDNAME(HOGE, 0)
+"#)));
+    assert_eq!(env.eval_int("BUILTIN_LOOKUP"), 1);
+    assert!(env.header_res.had_error);
+    let warnings = env.diag.warnings();
+    for line in 4..=6 {
+        assert!(warnings.iter().any(|warning| {
+            warning.level == WarningLevel::Error
+                && warning.message.contains("配列の初期値には定数のみ指定できます")
+                && warning.position.as_ref().is_some_and(|pos| pos.line_no == line)
+        }), "{warnings:?}");
+    }
+}
+
+#[test]
+fn em_ee_reference_erd_fixture_is_read_only() {
+    let root = std::path::Path::new(r"E:\AI_temp\Emuera.NET 1824+v24+EMv18+EEv56+Rikaichan");
+    let csv = root.join("CSV");
+    let erb = root.join("ERB");
+    let base_csv = csv.join("GameBase.csv");
+    if !base_csv.is_file() || !erb.join("ERH.ERH").is_file() {
+        eprintln!("EM+EE reference fixture is unavailable at {}", root.display());
+        return;
+    }
+
+    let mut diag = DiagnosticSink::new(0, false);
+    let config = Config { use_erd: true, ..Config::default() };
+    let replace = ReplaceConfig::default();
+    let base = GameBase::load_from_csv(&base_csv, &config, &mut diag).unwrap();
+    let mut constant = ConstantData::load_data(&csv, &config, &mut diag).unwrap();
+    let mut vars = VariableData::new(base, &constant, &replace);
+    let mut idents = IdentifierDictionary::new(&config, &constant);
+    let headers = HeaderFileLoader::load_header_files(
+        &erb, &config, &replace, &RenameMap::default(), &constant, &mut vars, &mut idents, &mut diag,
+    ).unwrap();
+    assert!(!headers.had_error, "{:?}", diag.warnings());
+    HeaderFileLoader::load_erd_files(&csv, &erb, &config, &vars, &mut constant, &mut diag).unwrap();
+    vars.add_pseudo_character(&constant, &replace);
+    vars.int_1d_mut(VariableCode::TARGET)[0] = 0;
+    let mut console = HeadlessConsoleQuery::default();
+    let mut rng = Sfmt19937::from_seed(0);
+    let mut eval = |src: &str| -> Result<Value, EmueraError> {
+        let mut parse_ctx = ParseContext {
+            config: &config, constant: &constant, idents: &idents, diag: &mut diag,
+            allow_private_vars: None, position: None,
+        };
+        let ast = parse_expression_str(src, &mut parse_ctx)?;
+        let mut eval_ctx = EvalContext {
+            config: &config, replace: &replace, constant: &constant, vars: &mut vars,
+            rng: &mut rng, idents: &idents, diag: &mut diag, console: &mut console,
+            user_methods: None, current_function_key: None, private_var_defs: None,
+            game_dir: None, position: None,
+        };
+        let folded = restructure(ast, &mut eval_ctx)?;
+        eval_expr(&folded, &mut eval_ctx)
+    };
+    for (expression, expected) in [
+        ("HOGE:あああ", 0),
+        ("HOGE:ううう", 2),
+        ("CHOGE:AAA", 0),
+        ("CHOGE:0:AAA", 0),
+        ("HOGE2D:あああ:ききき", 0),
+        ("HOGE3D:あああ:ききき:すすす", 0),
+        ("COLUMNDIV:0:CREATED", 0),
+        (r#"GETNUM(HOGE, "ううう")"#, 2),
+        (r#"GETNUM(CHOGE, "BBB")"#, 1),
+        (r#"GETNUM(HOGE2D, "ききき", 2)"#, 1),
+        (r#"GETNUMB("HOGE3D", "すすす", 3)"#, 2),
+        (r#"GETNUM(COLUMNDIV, "WIDTH", 2)"#, 1),
+    ] {
+        assert_eq!(eval(expression).unwrap_or_else(|error| panic!("{expression}: {error}")), Value::Int(expected));
+    }
+    assert_eq!(eval("ERDNAME(HOGE3D, 2, 3)").unwrap(), Value::Str("すすす".into()));
+    assert!(eval("CHOGE:AAA:BBB").unwrap_err().to_string().contains("登録番号"));
+    assert!(eval(r#"HOGE:"missing""#).unwrap_err().to_string().contains("ERD変数HOGE"));
+}

@@ -5,7 +5,7 @@ pub mod runtime_bridge;
 pub mod string;
 pub mod system;
 
-use crate::ast::Expr;
+use crate::ast::{Expr, VarTarget};
 use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::value::{EvalContext, Value, ValueType};
@@ -70,6 +70,7 @@ pub fn check_builtin_args(
         | BuiltinMethodId::MinCArray
         | BuiltinMethodId::GetBit
         | BuiltinMethodId::GetNum
+        | BuiltinMethodId::ErdName
         | BuiltinMethodId::GetNumB
         | BuiltinMethodId::GetPalamLv
         | BuiltinMethodId::GetExpLv
@@ -179,6 +180,7 @@ pub fn eval_builtin(
         | BuiltinMethodId::MinCArray
         | BuiltinMethodId::GetBit
         | BuiltinMethodId::GetNum
+        | BuiltinMethodId::ErdName
         | BuiltinMethodId::GetNumB
         | BuiltinMethodId::GetPalamLv
         | BuiltinMethodId::GetExpLv
@@ -271,12 +273,38 @@ pub fn unique_restructure_builtin(
             }
             Ok(false)
         }
-        BuiltinMethodId::GetNum => {
-            if let Some(Some(arg1)) = args.get_mut(1) {
-                let taken = std::mem::replace(arg1, Expr::Null);
-                *arg1 = restructure(taken, ctx)?;
+        BuiltinMethodId::GetNum | BuiltinMethodId::GetNumB | BuiltinMethodId::ErdName => {
+            let start = if id == BuiltinMethodId::GetNumB { 0 } else { 1 };
+            for arg in args.iter_mut().skip(start).flatten() {
+                let taken = std::mem::replace(arg, Expr::Null);
+                *arg = restructure(taken, ctx)?;
             }
-            Ok(matches!(args.get(1).and_then(|a| a.as_ref()), Some(Expr::Str(_))))
+            // ERH declarations are evaluated before loading ERD mappings.
+            let erd_ready = !ctx.config.use_erd
+                || ctx.private_var_defs.is_some()
+                || !ctx.constant.erd.dims.is_empty();
+            let variable_ready = match args.first().and_then(Option::as_ref) {
+                Some(Expr::Var(var)) => match var.target {
+                    VarTarget::Builtin(_) | VarTarget::Local { .. } => true,
+                    VarTarget::UserGlobal(_) | VarTarget::UserChara { .. } => erd_ready,
+                    VarTarget::UserPrivate(_) => false,
+                },
+                Some(Expr::Str(name)) if id == BuiltinMethodId::GetNumB => {
+                    use crate::ident::ResolvedVariable;
+                    match ctx.idents.resolve_variable(name, None, None)? {
+                        Some(ResolvedVariable::UserGlobal(_) | ResolvedVariable::UserChara { .. }) => erd_ready,
+                        _ => true,
+                    }
+                }
+                _ => false,
+            };
+            let key_ready = match args.get(1).and_then(Option::as_ref) {
+                Some(Expr::Int(_)) => id == BuiltinMethodId::ErdName,
+                Some(Expr::Str(_)) => id != BuiltinMethodId::ErdName,
+                _ => false,
+            };
+            let dim_ready = matches!(args.get(2).and_then(Option::as_ref), None | Some(Expr::Int(_)));
+            Ok(variable_ready && key_ready && dim_ready)
         }
         BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
             let mut is_const = if let Some(Some(Expr::Var(v))) = args.first() {

@@ -267,7 +267,7 @@ fn strip_line_comment_respecting_quotes(line: &str, debug_mode: bool) -> String 
         }
         if c == ';' && !in_double {
             let rest: String = chars[i..].iter().collect();
-            if (debug_mode && rest.starts_with(";#;")) || rest.starts_with(";!;") {
+            if (debug_mode && rest.starts_with(";#;")) || rest.starts_with(";!;") || rest.starts_with(";^;") {
                 i += 3;
                 continue;
             }
@@ -285,24 +285,11 @@ impl ErbLoader {
     pub fn collect_erb_paths(
         erb_dir: &Path,
         search_subdirectory: bool,
-        sort_with_filename: bool,
+        _sort_with_filename: bool,
     ) -> Result<Vec<PathBuf>, EmueraError> {
         let mut files = Vec::new();
         collect_dir(erb_dir, search_subdirectory, &mut files)?;
-        if sort_with_filename {
-            files.sort_by(|a, b| {
-                let sa = a.to_string_lossy().to_ascii_lowercase();
-                let sb = b.to_string_lossy().to_ascii_lowercase();
-                sa.cmp(&sb)
-            });
-        } else {
-            // Keep deterministic order even when Config.SortWithFilename is false
-            files.sort_by(|a, b| {
-                let sa = a.to_string_lossy().to_ascii_lowercase();
-                let sb = b.to_string_lossy().to_ascii_lowercase();
-                sa.cmp(&sb)
-            });
-        }
+        files.sort_by(|a, b| emuera_core::compare_erb_paths_hash_priority(a, b, erb_dir));
         Ok(files)
     }
 
@@ -459,6 +446,7 @@ fn load_single_source(
     let use_rename = config.use_rename_file && !rename.is_empty();
     let rename_ref = if use_rename { Some(rename) } else { None };
     let mut reader = EraStreamReader::from_str(&src.content, &src.filename, use_rename);
+    reader.set_replace_continuation_br(config.replace_continuation_br.clone());
     let mut pp = PPState::default();
     let mut cur_label: Option<LabelId> = None;
     let mut rng = Sfmt19937::from_seed(0);
@@ -602,6 +590,7 @@ fn load_single_source(
                         diag,
                         &pos,
                         idents,
+                        config.check_duplicate_identifier.then_some(constant),
                     ),
                     Err(e) => {
                         diag.warn(e.to_string(), Some(pos), WarningLevel::Error);
@@ -649,6 +638,7 @@ fn apply_sharp_directive(
     diag: &mut DiagnosticSink,
     pos: &ScriptPosition,
     idents: &mut IdentifierDictionary,
+    check_erd_duplicates: Option<&ConstantData>,
 ) {
     match dir {
         SharpDirective::Pri => {
@@ -821,8 +811,26 @@ fn apply_sharp_directive(
                 );
                 return;
             }
+            if let Some(constant) = check_erd_duplicates {
+                warn_erd_identifier_duplicate(&def.name, constant, diag, pos);
+            }
             fl.private_vars.insert(key, def);
         }
+    }
+}
+
+fn warn_erd_identifier_duplicate(
+    name: &str,
+    constant: &ConstantData,
+    diag: &mut DiagnosticSink,
+    pos: &ScriptPosition,
+) {
+    if constant.is_any_erd_identifier(name) {
+        diag.warn(
+            format!("ローカル変数\"{name}\"がERDで定義された識別子と重複しています"),
+            Some(pos.clone()),
+            WarningLevel::Warn,
+        );
     }
 }
 
@@ -1100,6 +1108,10 @@ fn set_labels_arg(
                 fl.mark_error(msg);
                 failed = true;
                 break;
+            }
+
+            if config.check_duplicate_identifier {
+                warn_erd_identifier_duplicate(&var.name, constant, diag, &fl.position);
             }
 
             // Track ARG/ARGS required minimum length (`LabelDictionary.SortLabels`)
@@ -1409,6 +1421,13 @@ fn check_script(
                             | FunctionCode::TRYJUMPLIST
                     ) {
                         use_call_form = true;
+                    }
+                    if node.code == FunctionCode::REPEAT && idents.is_forbidden_var(VariableCode::COUNT) {
+                        diag.warn(
+                            "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります",
+                            Some(line_pos.clone()),
+                            WarningLevel::Warn,
+                        );
                     }
                     if node.code.is_debug() && !opts.debug_mode {
                         None
@@ -2333,7 +2352,9 @@ fn collect_expr_user_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_expr_user_calls(then_expr, out);
             collect_expr_user_calls(else_expr, out);
         }
-        Expr::VarStrArg { str_expr, .. } => collect_expr_user_calls(str_expr, out),
+        Expr::VarStrArg { str_expr, .. } | Expr::ErdStrArg { str_expr, .. } => {
+            collect_expr_user_calls(str_expr, out);
+        }
         Expr::Int(_) | Expr::Str(_) | Expr::Null => {}
     }
 }

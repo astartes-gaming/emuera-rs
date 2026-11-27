@@ -160,6 +160,13 @@ fn preserve_fixed_fields(new: &mut Config, old: &Config) {
     }
     copy_fixed! {
         IgnoreCase => ignore_case,
+        ForbidUpdateCheck => forbid_update_check,
+        UseERD => use_erd,
+        VarsizeDimConfig => varsize_dim_config,
+        CheckDuplicateIdentifier => check_duplicate_identifier,
+        ReplaceContinuationBR => replace_continuation_br,
+        ValidExtension => valid_extension,
+        ZipSaveData => zip_save_data,
         UseRenameFile => use_rename_file,
         UseReplaceFile => use_replace_file,
         UseMouse => use_mouse,

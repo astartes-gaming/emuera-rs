@@ -79,6 +79,7 @@ fn boot_with_console(
     .unwrap();
     assert!(!headers.had_error);
     let game = RuntimeGame {
+        setting: emuera_core::SettingJson::default(),
         contents: emuera_runtime::ContentStore::default(),
         config,
         replace,
@@ -1488,3 +1489,197 @@ QUIT
     // Last logical line: empty PRINTL produces single space line (M1).
     assert_eq!(display.last().unwrap().to_plain_text(), " ");
 }
+
+fn parity_game(config: &str, files: &[(&str, &str)]) -> (TempDir, RuntimeGame) {
+    let root = TempDir::new();
+    for (file, content) in [
+        ("emuera.config", config),
+        ("csv/GameBase.csv", "コード,12345\nバージョン名,EM+EE\nバージョン情報URL,https://example.test/game\n"),
+    ]
+    .into_iter()
+    .chain(files.iter().copied())
+    {
+        let path = root.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("\u{feff}{content}")).unwrap();
+    }
+    let mut warnings = Vec::new();
+    let game = RuntimeGame::load_with_options(&root.0, None, false, false, true, &mut warnings)
+        .unwrap_or_else(|error| panic!("{error}\n{warnings:#?}"));
+    (root, game)
+}
+
+#[test]
+fn em_ee_erd_variables_and_methods_through_runtime() {
+    let script = r#"
+@SYSTEM_TITLE
+ADDVOIDCHARA
+TARGET = 0
+HOGE:あああ = 10
+CHOGE:AAA = 20
+HOGE2D:あああ:ききき = 30
+HOGE3D:あああ:ききき:すすす = 40
+COLUMNDIV:0:CREATED = 50
+LOCALS '= "あああ"
+CVARSET CHOGE, "BBB", 60
+DAY:WEEKDAY = 7
+TIME:DAWN = 8
+MONEY:COINS = 9
+FLAG:0 = HOGE:LOCALS
+FLAG:1 = CHOGE:0:AAA
+FLAG:2 = HOGE2D:0:1
+FLAG:3 = HOGE3D:0:1:2
+FLAG:4 = COLUMNDIV:0:0
+FLAG:5 = CHOGE:0:BBB
+FLAG:6 = GETNUM(HOGE, "あああ")
+FLAG:7 = GETNUM(CHOGE, "BBB", )
+FLAG:8 = GETNUMB("CHOGE", "BBB")
+FLAG:9 = GETNUM(HOGE2D, "ききき", 2)
+FLAG:10 = GETNUMB("HOGE3D", "すすす", 3)
+FLAG:11 = GETNUM(HOGE, "あああ", 1)
+FLAG:12 = GETNUMB("HOGE", "あああ", 1)
+FLAG:13 = GETNUM(HOGE3D, "すすす")
+FLAG:14 = GETNUM(HOGE3D, "すすす", 4294967299)
+LOCAL = 3
+FLAG:15 = GETNUM(HOGE3D, "すすす", LOCAL)
+FLAG:16 = GETNUM(CDFLAG, "ROW", 1)
+FLAG:17 = GETNUMB("CDFLAG", "COLUMN_KEY", 2)
+FLAG:18 = GETNUM(CDFLAG, "ROW")
+FLAG:19 = GETNUM(ABL, "ABILITY", 1)
+FLAG:20 = DAY:1 + TIME:DAWN + MONEY:COINS
+FLAG:21 = GETNUM(DAY, "WEEKDAY")
+FLAG:22 = GETCONFIG("UseERD")
+FLAG:23 = GETCONFIG("VarsizeDimConfig")
+FLAG:24 = GETCONFIG("CheckDuplicateIdentifier")
+FLAG:25 = GETCONFIG("ZipSaveData")
+FLAG:26 = GETCONFIG("ForbidUpdateCheck")
+FLAG:27 = VARSIZE("HOGE2D", 2)
+FLAG:28 = VARSIZE("HOGE2D")
+RESULTS:1 '= ERDNAME(HOGE, 0)
+RESULTS:2 '= ERDNAME(HOGE, 0, 1)
+RESULTS:3 '= ERDNAME(CHOGE, 1)
+RESULTS:4 '= ERDNAME(HOGE3D, 2, LOCAL)
+RESULTS:5 '= ERDNAME(HOGE3D, -1, 3)
+RESULTS:6 '= ERDNAME(CDFLAG, 0, 1)
+RESULTS:7 '= GAMEBASE_VERSIONNAME
+RESULTS:8 '= GAMEBASE_URL
+RESULTS:9 '= DAYNAME:1
+RESULTS:10 '= TIMENAME:1
+RESULTS:11 '= MONEYNAME:1
+RESULTS:12 '= GETCONFIGS("ReplaceContinuationBR")
+RESULTS:13 '= GETCONFIGS("ValidExtension")
+ERDNAME HOGE3D, 2, 3
+QUIT
+"#;
+    let (_root, game) = parity_game(
+        "UseERD:YES\nVarsizeDimConfig:YES\nCheckDuplicateIdentifier:YES\nZipSaveData:YES\nForbidUpdateCheck:YES\nReplaceContinuationBR:,\nValidExtension:png/webp\n",
+        &[
+            ("setting.json", r#"{"UseNewRandom":true}"#),
+            ("csv/VariableSize.csv", "CDFLAG,3,3\n"),
+            ("csv/Day.csv", "1,MONDAY\n"),
+            ("csv/Day.als", "1,WEEKDAY\n"),
+            ("csv/Time.csv", "1,DAWN\n"),
+            ("csv/Money.csv", "1,COINS\n"),
+            ("csv/Abl.csv", "0,ABILITY\n"),
+            ("csv/Cdflag1.csv", "1,ROW\n"),
+            ("csv/Cdflag2.csv", "2,COLUMN_KEY\n"),
+            ("csv/Hoge.csv", "0,あああ\n1,ARG\n"),
+            ("erb/Choge.erd", "0,AAA\n1,BBB\n"),
+            ("erb/Hoge2D@1.erd", "0,あああ\n"),
+            ("erb/Hoge2D@2.erd", "1,ききき\n"),
+            ("erb/Hoge3D@1.erd", "0,あああ\n"),
+            ("erb/Hoge3D@2.erd", "1,ききき\n"),
+            ("erb/Hoge3D@3.erd", "2,すすす\n"),
+            ("erb/ColumnDiv@2.erd", "0,CREATED\n"),
+            ("erb/test.erh", "#DIM HOGE, 3\n#DIM CHARADATA CHOGE, 3\n#DIM HOGE2D, 3, 4\n#DIM HOGE3D, 3, 4, 5\n#DIM COLUMNDIV, 2, 3\n"),
+            ("erb/test.erb", script),
+        ],
+    );
+    assert!(game.setting.use_new_random);
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    quit(&mut process);
+    assert_eq!(
+        flags(&process, 29),
+        [10, 20, 30, 40, 50, 60, 0, 1, 1, 1, 2, -1, -1, -1, -1, 2, 1, 2, -1, -1, 24, 1, 1, 1, 1, 1, 1, 4, 3],
+    );
+    let actual: Vec<_> = process.game().var_data.str_1d(VariableCode::RESULTS)[..14]
+        .iter().map(|value| value.as_deref().unwrap_or_default()).collect();
+    assert_eq!(actual, [
+        "すすす", "あああ", "", "BBB", "すすす", "", "", "EM+EE",
+        "https://example.test/game", "MONDAY", "DAWN", "COINS", ",", "png/webp",
+    ]);
+}
+
+#[test]
+fn em_ee_disabling_erd_disables_lookup_methods() {
+    let (_root, game) = parity_game("UseERD:NO\n", &[
+        ("erb/test.erh", "#DIM HOGE, 2\n"),
+        ("erb/Hoge.erd", "1,AAA\n"),
+        ("erb/test.erb", r#"
+@SYSTEM_TITLE
+FLAG:0 = GETNUM(HOGE, "AAA")
+FLAG:1 = GETNUMB("HOGE", "AAA")
+ERDNAME HOGE, 1
+QUIT
+"#),
+    ]);
+    assert!(game.constant.erd.dims.is_empty());
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    quit(&mut process);
+    assert_eq!(flags(&process, 2), [-1, -1]);
+    assert_eq!(process.game().var_data.results(), "");
+}
+
+#[test]
+fn em_ee_forbidden_count_warns_at_load_and_fails_at_execution() {
+    let (_root, game) = parity_game("", &[
+        ("csv/VariableSize.csv", "COUNT,-1\n"),
+        ("erb/test.erb", "@SYSTEM_TITLE\nREPEAT 0\nREND\nQUIT\n"),
+    ]);
+    assert!(game.diag.warnings().iter().any(|warning| {
+        warning.level == WarningLevel::Warn
+            && warning.message == "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります"
+    }));
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    let error = process.run(100).unwrap_err();
+    assert!(error.to_string().contains("呼び出された変数\"COUNT\"は設定により使用が禁止されています"), "{error}");
+}
+
+#[test]
+fn em_ee_erd_identifier_collision_warnings_follow_config() {
+    for (enabled, config) in [
+        (true, "CheckDuplicateIdentifier:YES\n"),
+        (false, "CheckDuplicateIdentifier:NO\n"),
+    ] {
+        let (_root, game) = parity_game(config, &[
+            ("erb/test.erh", "#DIM HOGE, 3\n"),
+            ("erb/Hoge.erd", "0,AAA\n1,BBB\n2,ARG\n"),
+            ("erb/test.erb", "@SYSTEM_TITLE\nQUIT\n@TEST(ARG)\n#DIM AAA\n#DIMS BBB\nRETURN\n"),
+        ]);
+        for name in ["AAA", "BBB", "ARG"] {
+            let message = format!("ローカル変数\"{name}\"がERDで定義された識別子と重複しています");
+            assert_eq!(game.diag.warnings().iter().any(|warning| {
+                warning.level == WarningLevel::Warn && warning.message == message
+            }), enabled, "{name}");
+        }
+    }
+}
+
+#[test]
+fn em_ee_hash_subdirectory_wins_function_override_and_loads_its_header_first() {
+    let (_root, game) = parity_game("SearchSubdirectory:YES\nUseMacro:YES\n", &[
+        ("erb/aaa/#preferred/library.erh", "#DEFINE ORDER_SIZE 7\n"),
+        ("erb/aaa/aaa_regular/library.erh", "#DIM HEADER_ORDER, ORDER_SIZE\n"),
+        ("erb/aaa/#preferred/library.erb", "@SELECT_WINNER\nRETURN 7\n"),
+        ("erb/aaa/aaa_regular/library.erb", "@SELECT_WINNER\nRETURN 8\n"),
+        ("erb/main.erb", "@SYSTEM_TITLE\nCALL SELECT_WINNER\nFLAG:0 = RESULT\nFLAG:1 = VARSIZE(\"HEADER_ORDER\", 0)\nQUIT\n"),
+    ]);
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    quit(&mut process);
+    assert_eq!(flags(&process, 2), [7, 7]);
+}
+

@@ -593,7 +593,8 @@ const RUST_CONFIG_EDITABLE_KEYS = [
   "compati_function_noignore_case", "system_allow_full_space", "system_save_in_utf8", "compati_linefeed_as_1739", "use_language",
   "allow_long_input_by_mouse", "compati_call_event", "compati_sp_chara", "system_save_in_binary", "compati_func_arg_optional",
   "compati_func_arg_auto_convert", "system_ignore_triple_symbol", "times_not_rigorous_calculation", "system_no_target",
-  "system_ignore_string_set",
+  "system_ignore_string_set", "forbid_update_check", "use_erd", "varsize_dim_config", "check_duplicate_identifier",
+  "replace_continuation_br", "valid_extension", "zip_save_data",
 ];
 
 function sampleConfig() {
@@ -617,6 +618,13 @@ test("ConfigDialog schema: 4 tabs, covers every editable Config field exactly on
   assert.equal(code.fps, "FPS");
   assert.equal(code.compati_callname, "CompatiCALLNAME");
   assert.equal(code.system_save_in_utf8, "SystemSaveInUTF8");
+  assert.equal(code.use_erd, "UseERD");
+  assert.equal(code.varsize_dim_config, "VarsizeDimConfig");
+  assert.equal(code.check_duplicate_identifier, "CheckDuplicateIdentifier");
+  assert.equal(code.replace_continuation_br, "ReplaceContinuationBR");
+  assert.equal(code.valid_extension, "ValidExtension");
+  assert.equal(code.forbid_update_check, "ForbidUpdateCheck");
+  assert.equal(code.zip_save_data, "ZipSaveData");
 });
 
 test("ConfigDialog model: fixed_keys fields are protected; save_config reboot true/false; derived fields pass through", async () => {

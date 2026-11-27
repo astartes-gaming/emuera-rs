@@ -613,3 +613,34 @@ fn dollar_label_named_like_instruction_is_not_warned() {
     let (msg, fatal) = h.idents.check_user_label_name("LOOP", false);
     assert!(msg.is_some() && !fatal);
 }
+
+#[test]
+fn em_ee_semicolon_caret_uncomments_instructions_and_preprocessor_directives() {
+    let mut h = Harness::new();
+    let program = h.load_sources(&[("test.erb", "
+@TEST
+;^; [SKIPSTART]
+This must never be parsed.
+;^; [SKIPEND]
+;^; PRINTL kept
+; PRINTL ignored
+")], reduce_all());
+    let lines = &program.labels[0].lines;
+    assert_eq!(lines.len(), 1);
+    assert!(matches!(
+        lines[0].as_instruction().unwrap().arg.as_ref(),
+        Some(InstructionArg::RawStr(text)) if text == "kept"
+    ));
+    assert!(h.diag.warnings().iter().all(|warning| warning.level < WarningLevel::Error));
+}
+
+#[test]
+fn em_ee_erb_continuations_use_configured_separator() {
+    for (separator, expected) in [("", "ab"), (" ", "a b "), (",", "a,b,")] {
+        let mut h = Harness::new();
+        h.config.replace_continuation_br = separator.to_owned();
+        let program = h.load_sources(&[("test.erb", "@TEST\n{\nPRINTL a\nb\n}\n")], reduce_all());
+        let arg = program.labels[0].lines[0].as_instruction().unwrap().arg.as_ref();
+        assert!(matches!(arg, Some(InstructionArg::RawStr(text)) if text == expected), "{arg:?}");
+    }
+}

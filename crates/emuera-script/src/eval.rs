@@ -26,6 +26,10 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
             let key = eval_str(str_expr, ctx)?;
             ctx.constant.keyword_to_int(*parent_code, &key, *arg_index)
         }
+        Expr::ErdStrArg { var_name, dim, str_expr } => {
+            let key = eval_str(str_expr, ctx)?;
+            erd_subscript(var_name, *dim, &key, ctx)
+        }
         Expr::Unary { op, operand, .. } => match op {
             OperatorCode::Plus => eval_int(operand, ctx),
             OperatorCode::Minus => {
@@ -102,7 +106,7 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
 }
 
 /// Evaluates a user-defined expression-function call, passing `REF` parameters as unevaluated variables.
-fn eval_user_call(
+pub(crate) fn eval_user_call(
     name: &str,
     args: &[Option<Expr>],
     ctx: &mut EvalContext<'_>,
@@ -406,10 +410,28 @@ pub fn eval_case_match(
     }
 }
 
+fn erd_subscript(
+    var_name: &str,
+    dim: u8,
+    key: &str,
+    ctx: &EvalContext<'_>,
+) -> Result<i64, EmueraError> {
+    ctx.constant.erd_keyword_to_int(var_name, dim, key).ok_or_else(|| {
+        EmueraError::code(format!("ERD変数{var_name}に\"{key}\"の定義がありません"))
+    })
+}
+
 /// Constant-folds pure subexpressions (`IOperandTerm.Restructure`).
 pub fn restructure(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, EmueraError> {
     match expr {
         Expr::Int(_) | Expr::Str(_) | Expr::Null => Ok(expr),
+        Expr::ErdStrArg { var_name, dim, str_expr } => {
+            let inner = restructure(*str_expr, ctx)?;
+            if let Expr::Str(key) = inner {
+                return Ok(Expr::Int(erd_subscript(&var_name, dim, &key, ctx)?));
+            }
+            Ok(Expr::ErdStrArg { var_name, dim, str_expr: Box::new(inner) })
+        }
         Expr::VarStrArg {
             parent_code,
             arg_index,

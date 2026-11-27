@@ -238,20 +238,21 @@ pub fn eval(
         }
         BuiltinMethodId::VarSize => {
             let var_name = eval_str_arg(args, 0, ctx)?;
-            let dim = opt_int(args, 1, ctx)?.unwrap_or(0);
+            let first_dim = i64::from(ctx.config.varsize_dim_config);
+            let dim = opt_int(args, 1, ctx)?.unwrap_or(first_dim);
             let lens = resolve_var_lengths(&var_name, ctx)?;
             if lens.is_empty() {
                 return Err(EmueraError::code(format!(
                     "配列型でない変数{var_name}にVARSIZEを使用しました"
                 )));
             }
-            if dim < 0 || (dim as usize) >= lens.len() {
+            if !(first_dim..first_dim + lens.len() as i64).contains(&dim) {
                 return Err(EmueraError::code(format!(
                     "VARSIZE関数の2番目の引数({dim})が変数{var_name}の次元数({})の範囲外です",
                     lens.len()
                 )));
             }
-            Ok(Value::Int(lens[dim as usize] as i64))
+            Ok(Value::Int(lens[(dim - first_dim) as usize] as i64))
         }
         BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
             let Some(Some(Expr::Var(v))) = args.first() else {

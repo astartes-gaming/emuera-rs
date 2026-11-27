@@ -883,6 +883,8 @@ fn get_builtin_str(
             VariableCode::GAMEBASE_INFO => ctx.vars.game_base.detail.clone(),
             VariableCode::GAMEBASE_YEAR => ctx.vars.game_base.year.clone(),
             VariableCode::GAMEBASE_TITLE => ctx.vars.game_base.title.clone(),
+            VariableCode::GAMEBASE_VERSIONNAME => ctx.vars.game_base.version_name.clone(),
+            VariableCode::GAMEBASE_URL => ctx.vars.game_base.url.clone(),
             VariableCode::WINDOW_TITLE => ctx
                 .console
                 .window_title()

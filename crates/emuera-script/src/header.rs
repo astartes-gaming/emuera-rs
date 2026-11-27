@@ -4,7 +4,7 @@ use crate::value::{EvalContext, HeadlessConsoleQuery};
 use emuera_core::{
     Config, DiagnosticSink, EmueraError, EraStreamReader, LexAnalyzeFlag, LexEndWith, LexOptions,
     LexicalAnalyzer, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937, StringStream,
-    StrEndWith, WarningLevel, Word, WordCollection, discover_files, DefineMacro,
+    StrEndWith, WarningLevel, Word, WordCollection, discover_files_prioritized, DefineMacro,
 };
 use emuera_data::{ConstantData, VariableData};
 use std::collections::VecDeque;
@@ -44,12 +44,13 @@ impl HeaderFileLoader {
             return Ok(result);
         }
 
-        let header_files = discover_files(
+        let header_files = discover_files_prioritized(
             header_dir,
             ".ERH",
             None,
             config.search_subdirectory,
             config.sort_with_filename,
+            true,
         )?;
 
         let mut no_error = true;
@@ -97,6 +98,22 @@ impl HeaderFileLoader {
         result.had_error = !no_error;
         Ok(result)
     }
+
+    pub fn load_erd_files(
+        csv_dir: &Path,
+        erb_dir: &Path,
+        config: &Config,
+        vars: &VariableData,
+        constant: &mut ConstantData,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        let user_vars: Vec<_> = vars.user_def_defs.iter()
+            .map(|def| (def.name.as_str(), def.lengths.as_slice(), false))
+            .chain(vars.user_def_chara_defs.iter()
+                .map(|def| (def.name.as_str(), def.lengths.as_slice(), true)))
+            .collect();
+        constant.load_erd_data(csv_dir, erb_dir, &user_vars, config, diag)
+    }
 }
 
 fn load_single_header(
@@ -126,6 +143,7 @@ fn load_single_header(
         }
     };
 
+    reader.set_replace_continuation_br(config.replace_continuation_br.clone());
     let rename_ref = if use_rename { Some(rename) } else { None };
     let mut no_error = true;
 

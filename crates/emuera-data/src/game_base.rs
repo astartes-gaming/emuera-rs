@@ -14,6 +14,10 @@ pub struct GameBase {
     pub title: String,
     pub unique_code: i64,
     pub version: i64,
+    #[serde(default)]
+    pub version_name: String,
+    #[serde(default)]
+    pub url: String,
     pub version_defined: bool,
     pub compatible_min_version: i64,
     pub compatible_emuera_ver: String,
@@ -31,6 +35,8 @@ impl Default for GameBase {
             title: String::new(),
             unique_code: 0,
             version: 0,
+            version_name: String::new(),
+            url: String::new(),
             version_defined: false,
             compatible_min_version: -1,
             compatible_emuera_ver: "0.000.0.0".to_string(),
@@ -98,6 +104,8 @@ impl GameBase {
             let pos = ScriptPosition::new(reader.filename(), reader.line_no());
 
             match tokens[0] {
+                "バージョン名" => gb.version_name = tokens[1].to_string(),
+                "バージョン情報URL" => gb.url = tokens[1].to_string(),
                 "コード" => {
                     if let Some(code) = try_atoi(tokens[1]) {
                         gb.unique_code = code;

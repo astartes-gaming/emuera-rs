@@ -17,6 +17,13 @@ const ENUMS = {
 
 /** Short explanations shown under the label (only where the label alone is not enough). */
 export const CONFIG_DESCRIPTIONS = {
+  use_erd: "ERHで定義した変数にCSVまたはERDファイルで識別名を付けられるようにします。",
+  varsize_dim_config: "VARSIZE()の第2引数の次元番号をERDと同じ1始まり（1, 2, 3）にします。",
+  check_duplicate_identifier: "ERDの識別子とローカル変数の名前が重複している場合に起動時警告を出します。",
+  replace_continuation_br: "{ } による行連結で改行の代わりに挿入する文字列。",
+  valid_extension: "LOADTEXT / SAVETEXT でファイルパス指定時に許可する拡張子（カンマ区切り）。",
+  forbid_update_check: "UPDATECHECK命令を実行せず無効化します。",
+  zip_save_data: "バイナリ形式のセーブデータを圧縮して保存します。",
   allow_multiple_instances: "同じゲームを複数同時に起動できるようにします。",
   allow_long_input_by_mouse: "1文字入力の待ちでも、ボタンのクリックなら2文字以上を入力できるようにします。",
   window_x: "ゲーム画面の幅（ピクセル）。",
@@ -119,6 +126,12 @@ export const CONFIG_TABS = [
       F("text_editor", "TextEditor", "関連づけるテキストエディタ", "string"),
       F("editor_type", "EditorType", "テキストエディタコマンドライン指定", "enum"),
       F("editor_argument", "EditorArgument", "エディタに渡す行指定引数", "string"),
+      F("use_erd", "UseERD", "ERD機能を利用する"),
+      F("varsize_dim_config", "VarsizeDimConfig", "VARSIZEの次元指定をERD機能に合わせる"),
+      F("check_duplicate_identifier", "CheckDuplicateIdentifier", "ERDで定義した識別子とローカル変数の重複を確認する"),
+      F("replace_continuation_br", "ReplaceContinuationBR", "行連結の改行コードの置換文字列", "string"),
+      F("valid_extension", "ValidExtension", "LOADTEXTとSAVETEXTで使える拡張子", "string"),
+      F("forbid_update_check", "ForbidUpdateCheck", "UPDATECHECKを許可しない"),
     ],
   },
   {
@@ -133,6 +146,7 @@ export const CONFIG_TABS = [
       F("system_allow_full_space", "SystemAllowFullSpace", "全角スペースをホワイトスペースに含める"),
       F("system_save_in_utf8", "SystemSaveInUTF8", "セーブデータをUTF-8で保存する"),
       F("system_save_in_binary", "SystemSaveInBinary", "セーブデータをバイナリ形式で保存する"),
+      F("zip_save_data", "ZipSaveData", "セーブデータを圧縮して保存する"),
       F("compati_linefeed_as_1739", "CompatiLinefeedAs1739", "ver1739以前の非ボタン折り返しを再現する"),
       F("use_language", "useLanguage", "内部で使用する東アジア言語", "enum"),
       F("compati_call_event", "CompatiCallEvent", "イベント関数のCALLを許可する"),

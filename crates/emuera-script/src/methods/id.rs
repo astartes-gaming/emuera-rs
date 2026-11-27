@@ -168,6 +168,7 @@ define_builtin_methods! {
     (MinCArray, "MINCARRAY", Int, false, false),
     (GetBit, "GETBIT", Int, true, false),
     (GetNum, "GETNUM", Int, true, true),
+    (ErdName, "ERDNAME", Str, true, true),
     (GetPalamLv, "GETPALAMLV", Int, false, false),
     (GetExpLv, "GETEXPLV", Int, false, false),
     (FindElement, "FINDELEMENT", Int, true, true),
@@ -175,7 +176,7 @@ define_builtin_methods! {
     (InRange, "INRANGE", Int, true, false),
     (InRangeArray, "INRANGEARRAY", Int, false, false),
     (InRangeCArray, "INRANGECARRAY", Int, false, false),
-    (GetNumB, "GETNUMB", Int, true, false),
+    (GetNumB, "GETNUMB", Int, true, true),
     (ArrayMSort, "ARRAYMSORT", Int, false, true),
 
     // Strings & config
@@ -282,6 +283,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 167);
+        assert_eq!(BUILTIN_METHODS.len(), 168);
     }
 }

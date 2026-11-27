@@ -71,6 +71,7 @@ fn boot(root: &Path, saves: &TempDir, binary: Option<bool>) -> Process {
     .unwrap();
     assert!(!headers.had_error, "{:#?}", diag.warnings());
     let game = RuntimeGame {
+        setting: emuera_core::SettingJson::default(),
         contents: emuera_runtime::ContentStore::default(),
         config,
         replace,
