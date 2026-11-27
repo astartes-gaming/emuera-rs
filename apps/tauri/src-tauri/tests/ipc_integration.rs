@@ -231,7 +231,7 @@ fn host_input_origin_and_primitive_response() {
     // Bottom-left inside client height 321: top-left (12, 300) -> MOUSEY = 300 - 321 = -21, live hit test on bmap bottom-left = 0x7B (123)
     let host = app.update_host_input(HostInput {
         mouse_x: Some(12), mouse_y: Some(300), client_width: Some(640), client_height: Some(321), is_active: Some(true),
-        vk: Some(65), key_down: Some(true), mes_skip: Some(false),
+        vk: Some(65), key_down: Some(true), mes_skip: Some(false), ..Default::default()
     });
     assert_eq!(host.cbg_hit, 0x7B);
     let p = app.process_mut().unwrap();

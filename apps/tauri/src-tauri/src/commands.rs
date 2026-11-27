@@ -363,8 +363,8 @@ pub async fn save_watch_list(host: State<'_, SessionHost>, exprs: Vec<String>) -
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
-pub async fn update_host_input(host: State<'_, SessionHost>, mouse_x: Option<i32>, mouse_y: Option<i32>, client_width: Option<i32>, client_height: Option<i32>, is_active: Option<bool>, vk: Option<i32>, key_down: Option<bool>, mes_skip: Option<bool>) -> SessionResult<HostState> {
-    host.call(move |s| Ok(s.update_host_input(HostInput { mouse_x, mouse_y, client_width, client_height, is_active, vk, key_down, mes_skip })))
+pub async fn update_host_input(host: State<'_, SessionHost>, mouse_x: Option<i32>, mouse_y: Option<i32>, client_width: Option<i32>, client_height: Option<i32>, is_active: Option<bool>, vk: Option<i32>, key_down: Option<bool>, mes_skip: Option<bool>, text_box: Option<String>, hovered_button: Option<String>) -> SessionResult<HostState> {
+    host.call(move |s| Ok(s.update_host_input(HostInput { mouse_x, mouse_y, client_width, client_height, is_active, vk, key_down, mes_skip, text_box, hovered_button })))
 }
 
 pub(crate) fn llm_config_file(app: &AppHandle) -> SessionResult<PathBuf> {

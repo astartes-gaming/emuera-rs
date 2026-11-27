@@ -118,6 +118,7 @@ impl ScriptInput {
             Self::Primitive { result0, result1, result2, result3, result4 } if kind == InputType::PrimitiveMouseKey => {
                 return Ok(InputResponse::MouseKey {
                     result0: *result0, result1: *result1, result2: *result2, result3: *result3, result4: *result4,
+                    result5: 0, results: None,
                 });
             }
             Self::Primitive { .. } => return Err("Primitive input supplied for a non-primitive wait".into()),
@@ -500,7 +501,7 @@ impl TurnState {
                     _ => None,
                 }).unwrap_or(0))
             }
-            InputType::StrValue => ScriptInput::Text(self.buttons.iter().find_map(|button| match button {
+            InputType::StrValue | InputType::StrButton => ScriptInput::Text(self.buttons.iter().find_map(|button| match button {
                 ButtonValue::Str(value) => Some(value.clone()),
                 _ => None,
             }).unwrap_or_default()),

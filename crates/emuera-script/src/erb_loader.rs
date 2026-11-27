@@ -2625,25 +2625,31 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 }
             }
         }
-        InstructionArg::Input {
-            default_val: Some(e),
-            ..
-        } => collect_expr_user_calls(e, out),
-        InstructionArg::Input {
-            default_val: None, ..
-        } => {}
+        InstructionArg::Input { default_val, mouse, can_skip, .. } => {
+            for expr in [default_val, mouse, can_skip].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
         InstructionArg::TInput {
             timeout,
             default_val,
             disp_time,
             timeout_msg,
+            mouse,
+            can_skip,
             ..
         } => {
             collect_expr_user_calls(timeout, out);
             collect_expr_user_calls(default_val, out);
             collect_expr_user_calls(disp_time, out);
-            if let Some(m) = timeout_msg {
-                collect_expr_user_calls(m, out);
+            for expr in [timeout_msg, mouse, can_skip].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::BgImage { sprite, depth, opacity } => {
+            collect_expr_user_calls(sprite, out);
+            for expr in [depth, opacity].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
             }
         }
         InstructionArg::TWait { time, force } => {

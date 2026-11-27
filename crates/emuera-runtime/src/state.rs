@@ -213,10 +213,13 @@ pub struct LoopRuntimeState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingScriptInput {
     Wait,
-    InputInt,
-    InputStr,
-    TInputInt { def: i64, timeout_msg: String },
-    TInputStr { def: String, timeout_msg: String },
+    InputInt { mouse: bool },
+    InputStr { mouse: bool },
+    TInputInt { def: i64, timeout_msg: String, mouse: bool },
+    TInputStr { def: String, timeout_msg: String, mouse: bool },
+    BInputInt { mouse: bool },
+    BInputStr { mouse: bool },
+    InputAny,
     MouseKey,
     System,
 }

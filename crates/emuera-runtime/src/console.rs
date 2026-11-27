@@ -17,6 +17,7 @@ pub enum InputType {
     Void,
     AnyValue,
     PrimitiveMouseKey,
+    StrButton,
 }
 
 /// A pending input request (`InputRequest`). Created by the process, answered by the front end.
@@ -33,6 +34,14 @@ pub struct InputRequest {
     pub def_int_value: i64,
     pub def_str_value: String,
     pub time_up_mes: String,
+    #[serde(default)]
+    pub mouse_input: bool,
+    #[serde(default = "default_true")]
+    pub flush_before_wait: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl InputRequest {
@@ -49,6 +58,8 @@ impl InputRequest {
             def_int_value: 0,
             def_str_value: String::new(),
             time_up_mes: String::new(),
+            mouse_input: false,
+            flush_before_wait: true,
         }
     }
 
@@ -59,6 +70,7 @@ impl InputRequest {
             InputType::IntValue
                 | InputType::IntButton
                 | InputType::StrValue
+                | InputType::StrButton
                 | InputType::AnyValue
                 | InputType::PrimitiveMouseKey
         )
@@ -71,9 +83,9 @@ impl InputRequest {
             (InputType::EnterKey, InputResponse::Enter | InputResponse::AnyKey) => true,
             (InputType::AnyKey, InputResponse::Enter | InputResponse::AnyKey) => true,
             (InputType::Void, _) => true,
-            (InputType::IntValue | InputType::IntButton, InputResponse::Int(_)) => true,
-            (InputType::StrValue, InputResponse::Str(_)) => true,
-            (InputType::AnyValue, InputResponse::Int(_) | InputResponse::Str(_)) => true,
+            (InputType::IntValue | InputType::IntButton, InputResponse::Int(_) | InputResponse::IntMouse { .. }) => true,
+            (InputType::StrValue | InputType::StrButton, InputResponse::Str(_) | InputResponse::StrMouse { .. }) => true,
+            (InputType::AnyValue, InputResponse::Int(_) | InputResponse::Str(_) | InputResponse::IntMouse { .. } | InputResponse::StrMouse { .. }) => true,
             (InputType::PrimitiveMouseKey, InputResponse::MouseKey { .. }) => true,
             _ => false,
         }
@@ -94,7 +106,24 @@ pub enum InputResponse {
         result2: i64,
         result3: i64,
         result4: i64,
+        #[serde(default)]
+        result5: i64,
+        #[serde(default)]
+        results: Option<String>,
     },
+    IntMouse { value: i64, mouse_button: i64, modifiers: i64 },
+    StrMouse { value: String, mouse_button: i64, modifiers: i64 },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowInputState {
+    pub active: bool,
+    pub def_int: i64,
+    pub mouse_input: bool,
+    pub can_skip: bool,
+    pub force_skip: bool,
+    pub is_str: bool,
+    pub def_str: String,
 }
 
 /// Value attached to a printed button (`PRINTBUTTON`).
@@ -251,6 +280,22 @@ impl ConsoleQuery for LlmConsoleQuery<'_> {
     }
 
     forward_console_queries! {
+        fn mouse_b(&self) -> String;
+        fn get_text_box(&self) -> String;
+        fn set_text_box(&mut self, text: &str);
+        fn set_flow_input(&mut self, def: i64, mouse: Option<bool>, can_skip: Option<bool>, force_skip: Option<bool>);
+        fn set_flow_inputs(&mut self, enable: bool, def_str: Option<&str>);
+        fn emit_set_messkip(&mut self, skip: bool);
+        fn emit_print_html_island(&mut self, html: &str, no_newline: bool, lookup: Option<&emuera_script::SpriteSizeLookup<'_>>) -> Result<(), EmueraError>;
+        fn emit_clear_html_island(&mut self);
+        fn emit_set_tooltip_font(&mut self, name: &str);
+        fn emit_set_tooltip_font_size(&mut self, size: i32);
+        fn emit_set_tooltip_custom(&mut self, enabled: bool);
+        fn emit_set_tooltip_format(&mut self, format: i32);
+        fn emit_set_tooltip_img(&mut self, enabled: bool);
+        fn emit_add_bg_image(&mut self, sprite_name: &str, depth: i64, opacity: f32);
+        fn emit_remove_bg_image(&mut self, sprite_name: &str);
+        fn emit_clear_bg_image(&mut self);
         fn line_count(&self) -> i64;
         fn display_line(&self, line_no: i64) -> String;
         fn html_string_len(&self, html: &str, pixel: bool, config: &Config) -> i64;
@@ -414,6 +459,18 @@ pub trait RuntimeConsole: ConsoleQuery {
     /// Advances button generation state when entering a wait for input (`EmueraConsole.newGeneration`).
     fn flush_pending_line(&mut self) {}
     fn on_wait_input(&mut self, _req: &InputRequest) {}
+    fn html_island(&self) -> &[DisplayLine] { &[] }
+    fn bg_images(&self) -> &[emuera_console::BackgroundImageLayer] { &[] }
+    fn pending_display_line(&self) -> Option<DisplayLine> { None }
+    fn emit_pending_line_event(&mut self) {  }
+    fn has_active_button(&self, _int_only: bool) -> bool { false }
+    fn matches_active_int_button(&self, _val: i64) -> bool { false }
+    fn matches_active_str_button(&self, _val: &str) -> bool { false }
+    fn set_hovered_button(&mut self, _text: String) {  }
+    fn set_text_box_from_host(&mut self, _text: String) {  }
+    fn current_text_box(&self) -> &str { "" }
+    fn flow_input_state(&self) -> FlowInputState { FlowInputState::default() }
+    fn print_html_island_with_sprites(&mut self, _html: &str, _no_newline: bool, _sprites: Option<&dyn SpriteLookup>) -> Result<(), EmueraError> { Ok(()) }
     /// `PRINTBUTTONC` / `PRINTBUTTONLC`: pads to `print_c_length` then prints the button.
     fn print_button_c(&mut self, text: &str, value: ButtonValue, right_align: bool, config: &Config) {
         let pad = (config.print_c_length.max(0) as usize)
@@ -442,6 +499,10 @@ pub struct HeadlessConsole {
     pub current_line: String,
     pub events: Vec<OutputEvent>,
     frontend_events: Vec<FrontendEvent>,
+    has_pending_line_event: bool,
+    hovered_button: String,
+    text_box: String,
+    flow_input: FlowInputState,
     pub debug_lines: Vec<String>,
     pub style: ConsoleStyleState,
     pub print_c_col: i32,
@@ -465,7 +526,7 @@ pub struct HeadlessConsole {
 impl Default for HeadlessConsole {
     fn default() -> Self {
         let inner = VirtualConsole::new();
-        let tooltip = *inner.tooltip();
+        let tooltip = inner.tooltip().clone();
         Self {
             inner,
             mouse_pos: (0, 0),
@@ -480,6 +541,10 @@ impl Default for HeadlessConsole {
             current_line: String::new(),
             events: Vec::new(),
             frontend_events: Vec::new(),
+            has_pending_line_event: false,
+            hovered_button: String::new(),
+            text_box: String::new(),
+            flow_input: FlowInputState::default(),
             debug_lines: Vec::new(),
             style: ConsoleStyleState::default(),
             print_c_col: 0,
@@ -668,9 +733,16 @@ impl HeadlessConsole {
         let events = self.inner.take_frontend_events();
         update_debug_log(&mut self.debug_log, &events);
         self.frontend_events.extend(events);
+        if self.has_pending_line_event && self.inner.line_is_empty() {
+            self.emit_pending_line_event();
+        }
     }
 
     pub fn reset(&mut self) {
+        self.hovered_button.clear();
+        self.text_box.clear();
+        self.flow_input = FlowInputState::default();
+        self.has_pending_line_event = false;
         self.frontend_events.clear();
         self.inner.take_all_text();
         self.inner.debug_clear();
@@ -723,6 +795,89 @@ impl HeadlessConsole {
 }
 
 impl ConsoleQuery for HeadlessConsole {
+    fn mouse_b(&self) -> String {
+        self.hovered_button.clone()
+    }
+
+    fn get_text_box(&self) -> String {
+        self.text_box.clone()
+    }
+
+    fn set_text_box(&mut self, text: &str) {
+        self.text_box = text.to_owned();
+        self.inner.set_text_box(text.to_owned());
+        self.sync_frontend_events();
+    }
+
+    fn set_flow_input(&mut self, def: i64, mouse: Option<bool>, can_skip: Option<bool>, force_skip: Option<bool>) {
+        self.flow_input.active = true;
+        self.flow_input.def_int = def;
+        self.flow_input.mouse_input = mouse.unwrap_or(false);
+        self.flow_input.can_skip = can_skip.unwrap_or(false);
+        self.flow_input.force_skip = force_skip.unwrap_or(false);
+    }
+
+    fn set_flow_inputs(&mut self, enable: bool, def_str: Option<&str>) {
+        self.flow_input.is_str = enable;
+        if let Some(value) = def_str {
+            self.flow_input.def_str = value.to_owned();
+        }
+    }
+
+    fn emit_set_messkip(&mut self, skip: bool) {
+        self.messkip = skip;
+    }
+
+    fn emit_print_html_island(&mut self, html: &str, no_newline: bool, lookup: Option<&emuera_script::SpriteSizeLookup<'_>>) -> Result<(), EmueraError> {
+        let adapter = lookup.map(FnSpriteLookup);
+        self.print_html_island_with_sprites(html, no_newline, adapter.as_ref().map(|lookup| lookup as &dyn SpriteLookup))
+    }
+
+    fn emit_clear_html_island(&mut self) {
+        self.inner.clear_html_island();
+        self.sync_frontend_events();
+    }
+
+    fn emit_set_tooltip_font(&mut self, name: &str) {
+        self.inner.set_tooltip_font((!name.is_empty()).then(|| name.to_owned()));
+        self.sync_frontend_events();
+    }
+
+    fn emit_set_tooltip_font_size(&mut self, size: i32) {
+        self.inner.set_tooltip_font_size(size);
+        self.sync_frontend_events();
+    }
+
+    fn emit_set_tooltip_custom(&mut self, enabled: bool) {
+        self.inner.set_tooltip_custom(enabled);
+        self.sync_frontend_events();
+    }
+
+    fn emit_set_tooltip_format(&mut self, format: i32) {
+        self.inner.set_tooltip_format(format);
+        self.sync_frontend_events();
+    }
+
+    fn emit_set_tooltip_img(&mut self, enabled: bool) {
+        self.inner.set_tooltip_img(enabled);
+        self.sync_frontend_events();
+    }
+
+    fn emit_add_bg_image(&mut self, sprite_name: &str, depth: i64, opacity: f32) {
+        self.inner.add_bg_image(sprite_name.to_owned(), depth, opacity);
+        self.sync_frontend_events();
+    }
+
+    fn emit_remove_bg_image(&mut self, sprite_name: &str) {
+        self.inner.remove_bg_image(sprite_name);
+        self.sync_frontend_events();
+    }
+
+    fn emit_clear_bg_image(&mut self) {
+        self.inner.clear_bg_images();
+        self.sync_frontend_events();
+    }
+
     fn set_anime_timer(&mut self, ms: i32) { self.emit_set_anime_timer(ms); }
     fn get_key(&self, vk: i64) -> i64 {
         self.poll_key(vk).map_or(0, |(down, _, _)| i64::from(down))
@@ -1065,6 +1220,58 @@ impl ConsoleQuery for HeadlessConsole {
 }
 
 impl RuntimeConsole for HeadlessConsole {
+    fn html_island(&self) -> &[DisplayLine] {
+        self.inner.html_island()
+    }
+
+    fn bg_images(&self) -> &[emuera_console::BackgroundImageLayer] {
+        self.inner.bg_images()
+    }
+
+    fn pending_display_line(&self) -> Option<DisplayLine> {
+        self.inner.pending_display_line()
+    }
+
+    fn emit_pending_line_event(&mut self) {
+        let line = self.inner.pending_display_line();
+        self.has_pending_line_event = line.is_some();
+        self.frontend_events.push(FrontendEvent::PendingLine(line));
+    }
+
+    fn has_active_button(&self, int_only: bool) -> bool {
+        self.inner.has_active_button(int_only)
+    }
+
+    fn matches_active_int_button(&self, val: i64) -> bool {
+        self.inner.matches_active_int_button(val)
+    }
+
+    fn matches_active_str_button(&self, val: &str) -> bool {
+        self.inner.matches_active_str_button(val)
+    }
+
+    fn set_hovered_button(&mut self, text: String) {
+        self.hovered_button = text;
+    }
+
+    fn set_text_box_from_host(&mut self, text: String) {
+        self.text_box = text;
+    }
+
+    fn current_text_box(&self) -> &str {
+        &self.text_box
+    }
+
+    fn flow_input_state(&self) -> FlowInputState {
+        self.flow_input.clone()
+    }
+
+    fn print_html_island_with_sprites(&mut self, html: &str, no_newline: bool, sprites: Option<&dyn SpriteLookup>) -> Result<(), EmueraError> {
+        self.inner.print_html_island(html, no_newline, sprites)?;
+        self.sync_frontend_events();
+        Ok(())
+    }
+
     fn last_button_generation(&self) -> i64 {
         self.inner.last_button_generation()
     }
@@ -1255,6 +1462,10 @@ impl RuntimeConsole for HeadlessConsole {
         self.inner.clear_display();
         self.sync_frontend_events();
         self.sync_output();
+        if self.has_pending_line_event {
+            self.has_pending_line_event = false;
+            self.frontend_events.push(FrontendEvent::PendingLine(None));
+        }
         self.events.push(OutputEvent::ClearDisplay);
     }
 
@@ -1373,9 +1584,13 @@ impl RuntimeConsole for HeadlessConsole {
     }
 
     fn on_wait_input(&mut self, req: &InputRequest) {
-        self.flush_pending_line();
-        let is_int = matches!(req.input_type, InputType::IntValue | InputType::IntButton);
-        let is_str = req.input_type == InputType::StrValue;
+        if req.flush_before_wait {
+            self.flush_pending_line();
+        } else {
+            self.emit_pending_line_event();
+        }
+        let is_int = matches!(req.input_type, InputType::IntValue | InputType::IntButton | InputType::AnyValue);
+        let is_str = matches!(req.input_type, InputType::StrValue | InputType::StrButton | InputType::AnyValue);
         let line = self.position.as_ref().map(|p| (p.filename.clone(), p.line_no));
         self.inner
             .new_generation(req.need_value, is_int, is_str, line);

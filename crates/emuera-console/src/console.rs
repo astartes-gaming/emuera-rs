@@ -4,7 +4,7 @@ use crate::buffer::PrintStringBuffer;
 use crate::html;
 use crate::measure::{MonospaceStringMeasure, StringMeasure};
 use crate::parts::{
-    DisplayLine, DisplayPart, FrontendEvent, ImagePart, ShapePart, SpriteLookup,
+    BackgroundImageLayer, DisplayButton, DisplayLine, DisplayPart, FrontendEvent, ImagePart, ShapePart, SpriteLookup,
 };
 use crate::style::{
     ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle, TooltipSettings,
@@ -18,6 +18,8 @@ pub struct VirtualConsole {
     measure: Box<dyn StringMeasure>,
     buffer: PrintStringBuffer,
     lines: Vec<DisplayLine>,
+    html_island: Vec<DisplayLine>,
+    bg_images: Vec<BackgroundImageLayer>,
     generation: i64,
     last_button_generation: i64,
     updated_generation: bool,
@@ -80,6 +82,8 @@ impl VirtualConsole {
             style: StringStyle::from_config(&config),
             config,
             lines: Vec::new(),
+            html_island: Vec::new(),
+            bg_images: Vec::new(),
             generation: 0,
             last_button_generation: 0,
             updated_generation: false,
@@ -319,6 +323,115 @@ impl VirtualConsole {
         Ok(())
     }
 
+    pub fn print_html_island(
+        &mut self,
+        html: &str,
+        _no_newline: bool,
+        lookup: Option<&dyn SpriteLookup>,
+    ) -> Result<(), EmueraError> {
+        let lines = html::html_to_display_lines_with_sprites(
+            html, self.measure.as_ref(), &self.config, self.generation, lookup,
+        )?;
+        if lines.iter().any(|line| line_has_button(line, &|button| button.is_button)) {
+            self.update_generation();
+        }
+        self.html_island.extend(lines);
+        self.events.push(FrontendEvent::UpdateHtmlIsland(self.html_island.clone()));
+        Ok(())
+    }
+
+    pub fn clear_html_island(&mut self) {
+        self.html_island.clear();
+        self.events.push(FrontendEvent::UpdateHtmlIsland(Vec::new()));
+    }
+
+    pub fn html_island(&self) -> &[DisplayLine] {
+        &self.html_island
+    }
+
+    pub fn add_bg_image(&mut self, sprite_name: String, depth: i64, opacity: f32) {
+        self.bg_images.push(BackgroundImageLayer { sprite_name, depth, opacity });
+        self.bg_images.sort_by_key(|layer| std::cmp::Reverse(layer.depth));
+        self.events.push(FrontendEvent::UpdateBgImages(self.bg_images.clone()));
+    }
+
+    pub fn remove_bg_image(&mut self, sprite_name: &str) {
+        if let Some(index) = self.bg_images.iter().position(|layer| layer.sprite_name.eq_ignore_ascii_case(sprite_name)) {
+            self.bg_images.remove(index);
+            self.events.push(FrontendEvent::UpdateBgImages(self.bg_images.clone()));
+        }
+    }
+
+    pub fn clear_bg_images(&mut self) {
+        self.bg_images.clear();
+        self.events.push(FrontendEvent::UpdateBgImages(Vec::new()));
+    }
+
+    pub fn bg_images(&self) -> &[BackgroundImageLayer] {
+        &self.bg_images
+    }
+
+    pub fn set_text_box(&mut self, text: String) {
+        self.events.push(FrontendEvent::SetTextBox(text));
+    }
+
+    pub fn pending_display_line(&self) -> Option<DisplayLine> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let mut line = self.buffer.clone().flush(self.measure.as_ref(), false, false)
+            .into_iter().next()?;
+        line.set_alignment(self.align, &self.config);
+        Some(line)
+    }
+
+    fn any_active_button(&self, matches: impl Fn(&DisplayButton) -> bool) -> bool {
+        let cutoff = self.last_button_generation;
+        'lines: for line in self.lines.iter().rev() {
+            for button in line.buttons.iter().rev() {
+                if button.is_button {
+                    if button.generation < cutoff {
+                        break 'lines;
+                    }
+                    if matches(button) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.lines.iter().rev().any(|line| {
+            line.buttons.iter().any(|button| {
+                button.parts.iter().any(|part| match part {
+                    DisplayPart::Div(div) => div
+                        .children
+                        .iter()
+                        .any(|child| line_has_button(child, &|b| b.is_button && matches(b))),
+                    _ => false,
+                })
+            })
+        }) {
+            return true;
+        }
+        self.html_island
+            .iter()
+            .any(|line| line_has_button(line, &|b| b.is_button && matches(b)))
+    }
+
+    pub fn has_active_button(&self, int_only: bool) -> bool {
+        self.any_active_button(|button| !int_only || button.is_integer)
+    }
+
+    pub fn matches_active_int_button(&self, val: i64) -> bool {
+        self.any_active_button(|button| button.is_integer && button.input_int == val)
+    }
+
+    pub fn matches_active_str_button(&self, val: &str) -> bool {
+        self.any_active_button(|button| {
+            button.input_str.as_deref() == Some(val)
+                || (button.is_integer && button.input_int.to_string() == val)
+        })
+    }
+
     pub fn print_img(&mut self, name: &str) {
         self.print_img_with_sprites(name, None);
     }
@@ -497,6 +610,7 @@ impl VirtualConsole {
         self.next_line_no = 0;
         self.logical_line_count = 0;
         self.events.push(FrontendEvent::ClearDisplay);
+        self.clear_html_island();
     }
 
     /// Display lines of logical line `line_no` (0 = first printed).
@@ -740,20 +854,45 @@ impl VirtualConsole {
         &self.tooltip
     }
 
+    pub fn set_tooltip_font(&mut self, name: Option<String>) {
+        self.tooltip.font_name = name;
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
+    }
+
+    pub fn set_tooltip_font_size(&mut self, size: i32) {
+        self.tooltip.font_size = Some(size);
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
+    }
+
+    pub fn set_tooltip_custom(&mut self, enabled: bool) {
+        self.tooltip.custom = enabled;
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
+    }
+
+    pub fn set_tooltip_format(&mut self, format: i32) {
+        self.tooltip.format = format;
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
+    }
+
+    pub fn set_tooltip_img(&mut self, enabled: bool) {
+        self.tooltip.img_mode = enabled;
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
+    }
+
     pub fn set_tooltip_color(&mut self, fore: RgbColor, back: RgbColor) {
         self.tooltip.fore_color = fore;
         self.tooltip.back_color = back;
-        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip));
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
     }
 
     pub fn set_tooltip_delay(&mut self, ms: i32) {
         self.tooltip.delay_ms = ms;
-        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip));
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
     }
 
     pub fn set_tooltip_duration(&mut self, ms: i32) {
         self.tooltip.duration_ms = ms;
-        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip));
+        self.events.push(FrontendEvent::SetTooltipStyle(self.tooltip.clone()));
     }
 
     pub fn window_title(&self) -> Option<&str> {
@@ -909,7 +1048,7 @@ impl VirtualConsole {
         }
         let has_selectable_button = lines
             .iter()
-            .any(|line| line.buttons.iter().any(|button| button.is_button));
+            .any(|line| line_has_button(line, &|button| button.is_button));
         let mut current = self.lines.last().map_or(0, |l| l.line_no.max(0));
         for l in &mut lines {
             if l.is_logical_line {
@@ -991,6 +1130,15 @@ impl VirtualConsole {
             text.to_string()
         }
     }
+}
+
+fn line_has_button(line: &DisplayLine, matches: &impl Fn(&DisplayButton) -> bool) -> bool {
+    line.buttons.iter().any(|button| {
+        matches(button) || button.parts.iter().any(|part| match part {
+            DisplayPart::Div(div) => div.children.iter().any(|child| line_has_button(child, matches)),
+            _ => false,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1279,4 +1427,98 @@ mod tests {
         let text = String::from_utf16(&units).unwrap();
         assert_eq!(text, "abcd\r\ne\r\n");
     }
+    #[test]
+    fn island_background_and_frontend_events() {
+        let mut c = VirtualConsole::default();
+        c.print_html_island("<button value='island'>a</button>", false, None).unwrap();
+        c.print_html_island("<div size='100,100'><button value='002'>b</button></div>", true, None).unwrap();
+        assert_eq!(c.html_island().len(), 2);
+        assert!(c.display_lines().is_empty());
+        assert!(c.has_active_button(true));
+        assert!(c.matches_active_str_button("island"));
+        assert!(c.matches_active_str_button("002"));
+        assert!(c.matches_active_str_button("2"));
+        assert!(c.matches_active_int_button(2));
+        assert!(matches!(c.frontend_events().last(), Some(FrontendEvent::UpdateHtmlIsland(lines)) if lines.len() == 2));
+        c.clear_html_island();
+        assert!(!c.has_active_button(false));
+
+        for (name, depth) in [("front", 0), ("Back", 9), ("back", 9)] {
+            c.add_bg_image(name.to_owned(), depth, 0.5);
+        }
+        assert_eq!(c.bg_images().iter().map(|layer| layer.sprite_name.as_str()).collect::<Vec<_>>(), ["Back", "back", "front"]);
+        assert_eq!(c.bg_images()[0].opacity, 0.5);
+        c.remove_bg_image("BACK");
+        assert_eq!(c.bg_images()[0].sprite_name, "back");
+        let count = c.frontend_events().len();
+        c.remove_bg_image("absent");
+        assert_eq!(c.frontend_events().len(), count);
+        c.print_html_island("text", false, None).unwrap();
+        c.clear_display();
+        assert!(c.html_island().is_empty());
+        assert_eq!(c.bg_images().len(), 2);
+        c.clear_bg_images();
+        assert!(matches!(c.frontend_events().last(), Some(FrontendEvent::UpdateBgImages(layers)) if layers.is_empty()));
+    }
+
+    #[test]
+    fn nested_active_buttons_respect_generation_boundary() {
+        let mut c = VirtualConsole::default();
+        c.print_button_int("old", 3);
+        c.new_line();
+        c.generation += 1;
+        c.print_button_int("cur", 4);
+        c.new_line();
+        assert_eq!(c.last_button_generation(), 1);
+        assert!(c.matches_active_int_button(4));
+        assert!(c.matches_active_str_button("4"));
+        assert!(!c.matches_active_int_button(3));
+
+        // Plain non-button text (generation == 0) must not terminate active-button scan.
+        c.print("plain");
+        c.new_line();
+        assert!(c.has_active_button(false));
+        assert!(c.matches_active_int_button(4));
+        assert!(!c.matches_active_int_button(3));
+
+        // Nested <div> buttons and html_island buttons remain active across generation advances.
+        c.print_html("<div size='100,100'><button value='05'>divbtn</button></div>", false).unwrap();
+        c.print_html_island("<button value='6'>island</button>", false, None).unwrap();
+        c.new_generation(true, true, false, Some(("A.ERB".into(), 10)));
+        c.new_generation(true, true, false, Some(("A.ERB".into(), 11)));
+        assert_eq!(c.last_button_generation(), 2);
+        assert!(!c.matches_active_int_button(4));
+        assert!(c.matches_active_int_button(5));
+        assert!(c.matches_active_str_button("05"));
+        assert!(c.matches_active_int_button(6));
+
+        c.clear_html_island();
+        assert!(!c.matches_active_int_button(6));
+        assert!(c.matches_active_int_button(5));
+    }
+
+    #[test]
+    fn tooltip_textbox_and_pending_line() {
+        let mut c = VirtualConsole::default();
+        assert!(c.pending_display_line().is_none());
+        c.print("pending");
+        assert_eq!(c.pending_display_line().unwrap().to_plain_text(), "pending");
+        assert!(c.display_lines().is_empty());
+        c.new_line();
+        assert_eq!(c.display_lines()[0].to_plain_text(), "pending");
+        assert!(c.pending_display_line().is_none());
+
+        c.set_tooltip_font(Some("Example".to_owned()));
+        c.set_tooltip_font_size(25);
+        c.set_tooltip_custom(true);
+        c.set_tooltip_format(2);
+        c.set_tooltip_img(true);
+        let t = c.tooltip();
+        assert_eq!((t.font_name.as_deref(), t.font_size, t.custom, t.format, t.img_mode),
+            (Some("Example"), Some(25), true, 2, true));
+        assert!(matches!(c.frontend_events().last(), Some(FrontendEvent::SetTooltipStyle(style)) if style == t));
+        c.set_text_box("value".to_owned());
+        assert!(matches!(c.frontend_events().last(), Some(FrontendEvent::SetTextBox(text)) if text == "value"));
+    }
+
 }

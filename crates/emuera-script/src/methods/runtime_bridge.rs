@@ -14,6 +14,20 @@ pub fn check_args(
     args: &[Option<Expr>],
 ) -> Result<(), EmueraError> {
     match id {
+        BuiltinMethodId::MouseB | BuiltinMethodId::GetTextBox => {
+            check_fixed_types(name, args, &[])
+        }
+        BuiltinMethodId::SetTextBox => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::FlowInput => {
+            check_min_max(name, args, 1, 4)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            (1..args.len()).try_for_each(|i| optional_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::FlowInputs => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            optional_arg(name, args, 1, ValueType::Str)
+        }
         BuiltinMethodId::LlmReady | BuiltinMethodId::LlmLastError => {
             check_fixed_types(name, args, &[])
         }
@@ -513,6 +527,36 @@ pub fn eval(
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EmueraError> {
     match id {
+        BuiltinMethodId::MouseB => Ok(Value::Str(ctx.console.mouse_b())),
+        BuiltinMethodId::GetTextBox => Ok(Value::Str(ctx.console.get_text_box())),
+        BuiltinMethodId::SetTextBox => {
+            let text = arg_str(args, 0, ctx)?;
+            ctx.console.set_text_box(&text);
+            Ok(Value::Int(1))
+        }
+        BuiltinMethodId::FlowInput => {
+            let default = arg_int(args, 0, ctx)?;
+            let mut optional_bool = |i: usize| {
+                args.get(i)
+                    .and_then(Option::as_ref)
+                    .map(|expr| eval_int(expr, ctx).map(|value| value != 0))
+                    .transpose()
+            };
+            let mouse = optional_bool(1)?;
+            let can_skip = optional_bool(2)?;
+            let force_skip = optional_bool(3)?;
+            ctx.console.set_flow_input(default, mouse, can_skip, force_skip);
+            Ok(Value::Int(0))
+        }
+        BuiltinMethodId::FlowInputs => {
+            let enable = arg_int(args, 0, ctx)? != 0;
+            let default = args.get(1)
+                .and_then(Option::as_ref)
+                .map(|expr| eval_str(expr, ctx))
+                .transpose()?;
+            ctx.console.set_flow_inputs(enable, default.as_deref());
+            Ok(Value::Int(0))
+        }
         BuiltinMethodId::LlmReady => Ok(Value::Int(ctx.console.llm_ready())),
         BuiltinMethodId::LlmLastError => Ok(Value::Str(ctx.console.llm_last_error())),
         BuiltinMethodId::LlmCharaBrief => {

@@ -30,6 +30,10 @@ export function createConsoleState() {
     animeTimerMs: 0,
     debugLog: "",
     version: 0,
+    textBox: "",
+    textBoxVersion: 0,
+    bgImages: [],
+    htmlIsland: [],
   };
 }
 
@@ -43,6 +47,8 @@ export function stateFromSnapshot(snapshot) {
   if (snapshot.tooltip) s.tooltip = snapshot.tooltip;
   if (snapshot.cbg) s.cbg = snapshot.cbg;
   s.animeTimerMs = snapshot.anime_timer_ms ?? 0;
+  s.bgImages = Array.isArray(snapshot.bg_images) ? snapshot.bg_images.slice() : [];
+  s.htmlIsland = Array.isArray(snapshot.html_island) ? snapshot.html_island.slice() : [];
   return s;
 }
 
@@ -86,6 +92,13 @@ export function applyFrontendEvents(state, events, maxLog) {
         next.cbg = ev.UpdateCbg;
       } else if ("SetAnimeTimer" in ev) {
         next.animeTimerMs = ev.SetAnimeTimer;
+      } else if ("SetTextBox" in ev) {
+        next.textBox = ev.SetTextBox;
+        next.textBoxVersion = (next.textBoxVersion ?? 0) + 1;
+      } else if ("UpdateBgImages" in ev) {
+        next.bgImages = Array.isArray(ev.UpdateBgImages) ? ev.UpdateBgImages.slice() : [];
+      } else if ("UpdateHtmlIsland" in ev) {
+        next.htmlIsland = Array.isArray(ev.UpdateHtmlIsland) ? ev.UpdateHtmlIsland.slice() : [];
       }
     }
   }
@@ -128,6 +141,7 @@ export function partKind(part) {
     if ("Text" in part) return "Text";
     if ("Image" in part) return "Image";
     if ("Shape" in part) return "Shape";
+    if ("Div" in part) return "Div";
   }
   return null;
 }
@@ -140,6 +154,10 @@ export function partPlainText(part) {
       return part.Image.missing ? part.Image.alt_text : "";
     case "Shape":
       return part.Shape.kind === "Error" ? (part.Shape.alt_text ?? "") : "";
+    case "Div": {
+      const children = part.Div.children ?? [];
+      return children.map((line) => linePlainText(line)).join("\n");
+    }
     default:
       return "";
   }
@@ -262,10 +280,25 @@ function applyCss(el, css) {
   for (const [k, v] of Object.entries(css)) el.style.setProperty(k, v);
 }
 
-/**
- * Build the DOM for one display row. `ctx`: { doc, assetBaseUrl, assetVersion, tickMs, lineHeight,
- * focusColor, onButtonClick, onTooltip }.
- */
+/** Convert a MixedNum value to pixels given a font size. */
+function mixedNumToPx(mixed, fontSize) {
+  if (!mixed || typeof mixed.num !== "number") return 0;
+  return mixed.is_px ? mixed.num : (mixed.num * fontSize) / 100;
+}
+
+/** Convert a Sides object to per-side pixel values. */
+function sidesToPx(sides, fontSize) {
+  const fs = fontSize ?? 16;
+  return {
+    top: mixedNumToPx(sides?.top, fs),
+    right: mixedNumToPx(sides?.right, fs),
+    bottom: mixedNumToPx(sides?.bottom, fs),
+    left: mixedNumToPx(sides?.left, fs),
+  };
+}
+
+/** Build the DOM for one display row. `ctx`: { doc, assetBaseUrl, assetVersion, tickMs, lineHeight,
+ * focusColor, onButtonClick, onTooltip }. */
 export function buildLineElement(line, ctx) {
   const doc = ctx.doc;
   const row = doc.createElement("div");
@@ -374,16 +407,93 @@ export function buildLineElement(line, ctx) {
           }
           bEl.appendChild(wrap);
         }
+      } else if (kind === "Div") {
+        const p = part.Div;
+        const fontSize = ctx.fontSize ?? 16;
+        const div = doc.createElement("div");
+        div.className = "em-div";
+
+        // Positioning
+        if (p.display === "Absolute") {
+          div.style.position = "absolute";
+        } else {
+          div.style.position = "relative";
+          div.style.display = "inline-block";
+          div.style.verticalAlign = "top";
+        }
+
+        // Coordinates
+        div.style.left = `${p.xpos ?? 0}px`;
+        div.style.top = `${p.ypos ?? 0}px`;
+
+        // Size (content-box)
+        div.style.width = `${p.width ?? 0}px`;
+        div.style.height = `${p.height ?? 0}px`;
+        div.style.boxSizing = "content-box";
+
+        // Z-index
+        div.style.zIndex = String(p.depth ?? 0);
+
+        // Box model
+        const bm = p.box_model ?? {};
+        const margin = sidesToPx(bm.margin, fontSize);
+        const padding = sidesToPx(bm.padding, fontSize);
+        const borderWidth = sidesToPx(bm.border_width, fontSize);
+        const borderRadius = sidesToPx(bm.border_radius, fontSize);
+
+        div.style.marginTop = `${margin.top}px`;
+        div.style.marginRight = `${margin.right}px`;
+        div.style.marginBottom = `${margin.bottom}px`;
+        div.style.marginLeft = `${margin.left}px`;
+
+        div.style.paddingTop = `${padding.top}px`;
+        div.style.paddingRight = `${padding.right}px`;
+        div.style.paddingBottom = `${padding.bottom}px`;
+        div.style.paddingLeft = `${padding.left}px`;
+
+        div.style.borderStyle = "solid";
+        div.style.borderWidth = `${borderWidth.top}px ${borderWidth.right}px ${borderWidth.bottom}px ${borderWidth.left}px`;
+
+        const bc = bm.border_color ?? {};
+        div.style.borderTopColor = bc.top ? rgbCss(bc.top) : "transparent";
+        div.style.borderRightColor = bc.right ? rgbCss(bc.right) : "transparent";
+        div.style.borderBottomColor = bc.bottom ? rgbCss(bc.bottom) : "transparent";
+        div.style.borderLeftColor = bc.left ? rgbCss(bc.left) : "transparent";
+
+        // Border radius: top-left=top, top-right=right, bottom-right=bottom, bottom-left=left
+        div.style.borderTopLeftRadius = `${borderRadius.top}px`;
+        div.style.borderTopRightRadius = `${borderRadius.right}px`;
+        div.style.borderBottomRightRadius = `${borderRadius.bottom}px`;
+        div.style.borderBottomLeftRadius = `${borderRadius.left}px`;
+
+        // Background color
+        if (bm.background_color) {
+          div.style.backgroundColor = rgbCss(bm.background_color);
+        }
+
+        // Overflow
+        div.style.overflow = "hidden";
+
+        // Children
+        const children = p.children ?? [];
+        for (const childLine of children) {
+          const childEl = buildLineElement(childLine, ctx);
+          div.appendChild(childEl);
+        }
+
+        bEl.appendChild(div);
       }
     }
     if (button.is_button) {
       bEl.addEventListener("mouseenter", () => {
         bEl.querySelectorAll?.("img").forEach((im) => (im.dataset.hovering = "1"));
         hoverSetters.forEach((f) => f(true));
+        ctx.onButtonHover?.(button, true);
       });
       bEl.addEventListener("mouseleave", () => {
         bEl.querySelectorAll?.("img").forEach((im) => (im.dataset.hovering = "0"));
         hoverSetters.forEach((f) => f(false));
+        ctx.onButtonHover?.(button, false);
       });
       bEl.addEventListener("click", (e) => ctx.onButtonClick?.(button, e));
     }
@@ -464,4 +574,52 @@ export function renderCbg(doc, bgEl, fgEl, cbg, ctx) {
   };
   fill(bgEl, background);
   fill(fgEl, foreground);
+}
+
+/** Return a new array of bg image layers sorted by depth descending (larger depth drawn first). Stable for equal depths. */
+export function bgImageLayers(layers) {
+  const arr = Array.isArray(layers) ? layers.slice() : [];
+  // Stable sort: use index as tiebreaker
+  const indexed = arr.map((layer, idx) => ({ layer, idx }));
+  indexed.sort((a, b) => {
+    const da = a.layer.depth ?? 0;
+    const db = b.layer.depth ?? 0;
+    if (db !== da) return db - da; // descending by depth
+    return a.idx - b.idx; // stable: preserve original order for equal depths
+  });
+  return indexed.map((item) => item.layer);
+}
+
+/** Render background images into a container. */
+export function renderBgImages(doc, container, layers, ctx) {
+  container.replaceChildren();
+  const sorted = bgImageLayers(layers);
+  for (const layer of sorted) {
+    const img = doc.createElement("img");
+    img.className = "bg-image";
+    img.src = spriteAssetUrl(ctx.assetBaseUrl, layer.sprite_name, ctx.tickMs ?? 0, ctx.assetVersion ?? 0);
+    img.alt = "";
+    const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
+    Object.assign(img.style, {
+      position: "absolute",
+      inset: "0",
+      width: "100%",
+      height: "100%",
+      objectFit: "contain",
+      pointerEvents: "none",
+      opacity: String(opacity),
+    });
+    container.appendChild(img);
+  }
+}
+
+/** Render HTML island lines into a container. */
+export function renderHtmlIsland(doc, container, lines, ctx) {
+  container.replaceChildren();
+  const arr = Array.isArray(lines) ? lines : [];
+  for (const line of arr) {
+    const el = buildLineElement(line, ctx);
+    container.appendChild(el);
+  }
+  container.hidden = arr.length === 0;
 }

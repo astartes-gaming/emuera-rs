@@ -11,9 +11,9 @@
 use crate::buffer::buttons_to_display_lines;
 use crate::measure::StringMeasure;
 use crate::parts::{
-    DisplayButton, DisplayLine, DisplayPart, ImagePart, ShapePart, SpriteLookup, StyledStringPart,
+    DivPart, DisplayButton, DisplayLine, DisplayPart, ImagePart, ShapePart, SpriteLookup, StyledStringPart,
 };
-use crate::style::{ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle};
+use crate::style::{BoxSides, DivDisplayMode, MixedNum, StyledBoxModel, ConsoleConfig, DisplayLineAlignment, FontStyleFlags, StringStyle};
 use emuera_core::lexer::NoMacros;
 use emuera_core::{
     EmueraError, LexAnalyzeFlag, LexEndWith, LexOptions, LexicalAnalyzer, OperatorCode,
@@ -253,6 +253,8 @@ struct State {
     current_button_tag: Option<ButtonTag>,
     flag_br: bool,
     flag_button: bool,
+    in_div: bool,
+    clear_button_stack: Vec<bool>,
 }
 
 impl State {
@@ -270,6 +272,8 @@ impl State {
             current_button_tag: None,
             flag_br: false,
             flag_button: false,
+            in_div: false,
+            clear_button_stack: Vec::new(),
         }
     }
 
@@ -371,6 +375,17 @@ pub fn html_to_display_lines_with_sprites(
     generation: i64,
     sprites: Option<&dyn SpriteLookup>,
 ) -> Result<Vec<DisplayLine>, EmueraError> {
+    parse_display_lines(html, measure, cfg, generation, sprites, false)
+}
+
+fn parse_display_lines(
+    html: &str,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    generation: i64,
+    sprites: Option<&dyn SpriteLookup>,
+    in_div: bool,
+) -> Result<Vec<DisplayLine>, EmueraError> {
     let gen_value = generation;
     let mut css: Vec<DisplayPart> = Vec::new();
     let mut buttons: Vec<Option<DisplayButton>> = Vec::new();
@@ -378,6 +393,7 @@ pub fn html_to_display_lines_with_sprites(
     let has_comment = html.contains("<!--");
     let has_return = html.contains('\n');
     let mut state = State::new();
+    state.in_div = in_div;
     while !st.eos() {
         let mut found = st.find_char('<');
         if has_return
@@ -421,25 +437,43 @@ pub fn html_to_display_lines_with_sprites(
             st.shift_next();
         } else {
             st.shift_next();
+            let clear = clear_button_policy(&state);
+            let depth = state.clear_button_stack.len();
             let part = tag_analyze(&mut state, &mut st, cfg, sprites)?;
+            if depth != state.clear_button_stack.len() && !css.is_empty() {
+                buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value, clear)));
+            }
             if st.current() != '>' {
                 return Err(EmueraError::code("タグ終端'>'が見つかりません"));
             }
+            let starts_div = matches!(&part, Some(DisplayPart::Div(_)));
             if let Some(p) = part {
                 css.push(p);
             }
             st.shift_next();
+            if starts_div {
+                let Some(DisplayPart::Div(div)) = css.last_mut() else { unreachable!() };
+                let inner = take_div_contents(&mut st)?;
+                let horizontal = [&div.box_model.margin, &div.box_model.border_width, &div.box_model.padding]
+                    .into_iter()
+                    .flat_map(|sides| [sides.left, sides.right])
+                    .map(|side| i64::from(side.resolve_px(cfg.font_size)))
+                    .sum::<i64>();
+                let inner_w = (i64::from(div.width) - horizontal).clamp(1, i64::from(i32::MAX)) as i32;
+                let sub_cfg = ConsoleConfig { drawable_width: inner_w, window_x: inner_w, ..cfg.clone() };
+                div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true)?;
+            }
         }
 
         if state.flag_br {
             state.last_button_tag = state.current_button_tag.clone();
             if !css.is_empty() {
-                buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value)));
+                buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value, clear_button_policy(&state))));
             }
             buttons.push(None);
         }
         if state.flag_button && !css.is_empty() {
-            buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value)));
+            buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value, clear_button_policy(&state))));
         }
         state.flag_br = false;
         state.flag_button = false;
@@ -449,11 +483,12 @@ pub fn html_to_display_lines_with_sprites(
     if state.current_button_tag.is_some()
         || state.font_style != FontStyleFlags::REGULAR
         || !state.font_tags.is_empty()
+        || !state.clear_button_stack.is_empty()
     {
         return Err(EmueraError::code("閉じられていないタグがあります"));
     }
     if !css.is_empty() {
-        buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value)));
+        buttons.push(Some(css_to_button(&mut css, &state, cfg, gen_value, clear_button_policy(&state))));
     }
 
     if buttons.iter().flatten().any(|b| b.point_x_locked) {
@@ -475,12 +510,35 @@ pub fn html_to_display_lines_with_sprites(
     Ok(lines)
 }
 
+fn clear_button_policy(state: &State) -> Option<bool> {
+    (!state.clear_button_stack.is_empty())
+        .then(|| state.clear_button_stack.iter().any(|&no_tooltip| no_tooltip))
+}
+
+fn clear_button(button: &mut DisplayButton, no_tooltip: bool) {
+    button.is_button = false;
+    button.is_integer = false;
+    button.input_int = 0;
+    button.input_str = None;
+    if no_tooltip {
+        button.title = None;
+    }
+    for part in &mut button.parts {
+        if let DisplayPart::Div(div) = part {
+            for child in div.children.iter_mut().flat_map(|line| &mut line.buttons) {
+                clear_button(child, no_tooltip);
+            }
+        }
+    }
+}
+
 /// `cssToButton`: turns the pending parts into one button, using `LastButtonTag`.
 fn css_to_button(
     css: &mut Vec<DisplayPart>,
     state: &State,
     cfg: &ConsoleConfig,
     generation: i64,
+    clear: Option<bool>,
 ) -> DisplayButton {
     let parts = std::mem::take(css);
     let mut ret = match &state.last_button_tag {
@@ -499,6 +557,12 @@ fn css_to_button(
         if tag.point_x_locked {
             ret.lock_point_x(tag.point_x, cfg);
         }
+    }
+    if let Some(no_tooltip) = clear {
+        clear_button(&mut ret, no_tooltip);
+    }
+    if ret.parts.iter().any(|part| matches!(part, DisplayPart::Div(_))) {
+        ret.generation = generation;
     }
     ret
 }
@@ -547,6 +611,111 @@ fn read_attr(wc: &mut WordCollection) -> Option<(String, String)> {
 }
 
 /// `tagAnalyze`: `st` points just past `<`; on return it must point at `>`.
+// Scan tag boundaries without interpreting the child HTML. Attribute values and
+// comments can contain text that looks like a closing div tag.
+fn take_div_contents(st: &mut StringStream) -> Result<String, EmueraError> {
+    let start = st.position();
+    while let Some(offset) = st.find_char('<') {
+        st.jump(offset);
+        let tag_start = st.position();
+        if st.current_equal_to("<!--") {
+            let Some(end) = st.find_str("-->") else {
+                break;
+            };
+            st.jump(end + 3);
+            continue;
+        }
+        st.shift_next();
+        let name_start = st.position();
+        let mut quote = None;
+        while !st.eos() {
+            let c = st.current();
+            if let Some(delimiter) = quote {
+                if c == '\\' {
+                    st.shift_next();
+                } else if c == delimiter {
+                    quote = None;
+                }
+            } else if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == '>' {
+                let tag = st.substring(name_start, st.position() - name_start);
+                st.shift_next();
+                if tag.trim().eq_ignore_ascii_case("/div") {
+                    return Ok(st.substring(start, tag_start - start));
+                }
+                if tag.split_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("div")) {
+                    return Err(EmueraError::code("<div>タグが入れ子にされています"));
+                }
+                break;
+            }
+            st.shift_next();
+        }
+    }
+    Err(EmueraError::code("</div>が見つかりません"))
+}
+
+fn parse_div(mut wc: WordCollection, st: &StringStream, cfg: &ConsoleConfig) -> Result<DivPart, EmueraError> {
+    let mut box_model = StyledBoxModel::default();
+    let mut dims = [None; 4];
+    let mut depth = 0;
+    let mut display = DivDisplayMode::default();
+    let mut seen = std::collections::HashSet::new();
+    while !wc.eol() {
+        let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+        let key = name.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(dup_attr("div", &name));
+        }
+        let value = unescape(&raw)?;
+        let dimensions = match key.as_str() {
+            "xpos" => Some((0, 1)),
+            "ypos" => Some((1, 1)),
+            "width" => Some((2, 1)),
+            "height" => Some((3, 1)),
+            "size" => Some((2, 2)),
+            "rect" => Some((0, 4)),
+            _ => None,
+        };
+        if let Some((start, count)) = dimensions {
+            let mut values = value.split(',');
+            for dim in &mut dims[start..start + count] {
+                if dim.is_some() {
+                    return Err(dup_attr("div", &name));
+                }
+                *dim = Some(MixedNum::parse(values.next().unwrap_or_default())?);
+            }
+            if values.next().is_some() {
+                return Err(tag_error(st));
+            }
+            continue;
+        }
+        match key.as_str() {
+            "depth" => depth = dotnet_i32_try_parse(&value).ok_or_else(|| tag_error(st))?,
+            "display" if value.eq_ignore_ascii_case("absolute") => display = DivDisplayMode::Absolute,
+            "display" if value.eq_ignore_ascii_case("relative") => display = DivDisplayMode::Relative,
+            "display" => return Err(tag_error(st)),
+            "color" => box_model.background_color = Some(unpack_color(string_to_color_i32(&value)?)),
+            "bcolor" => box_model.border_color = BoxSides::parse_with(&value, |v| {
+                string_to_color_i32(v).map(|c| Some(unpack_color(c)))
+            })?,
+            "border" => box_model.border_width = BoxSides::parse_with(&value, MixedNum::parse)?,
+            "radius" => box_model.border_radius = BoxSides::parse_with(&value, MixedNum::parse)?,
+            "margin" => box_model.margin = BoxSides::parse_with(&value, MixedNum::parse)?,
+            "padding" => box_model.padding = BoxSides::parse_with(&value, MixedNum::parse)?,
+            _ => return Err(unknown_attr("div", &name)),
+        }
+    }
+    let [xpos, ypos, width, height] = dims.map(|dim| dim.map(|n| n.resolve_px(cfg.font_size)));
+    let (Some(width @ 0..), Some(height @ 0..)) = (width, height) else {
+        return Err(EmueraError::code("<div>タグには0以上のwidthとheightが必要です"));
+    };
+    Ok(DivPart {
+        xpos: xpos.unwrap_or_default(), ypos: ypos.unwrap_or_default(), width, height,
+        depth, display, box_model, children: Vec::new(), point_x: 0,
+    })
+}
+
 fn tag_analyze(
     state: &mut State,
     st: &mut StringStream,
@@ -577,6 +746,11 @@ fn tag_analyze(
             return Ok(None);
         }
         match lower.as_str() {
+            "clearbutton" => {
+                if state.clear_button_stack.pop().is_none() {
+                    return Err(EmueraError::code("</clearbutton>の前に<clearbutton>がありません"));
+                }
+            }
             "p" => {
                 if !state.flag_p || state.flag_p_closed {
                     return Err(EmueraError::code("</p>の前に<p>がありません"));
@@ -705,80 +879,72 @@ fn tag_analyze(
             state.flag_p = true;
             Ok(None)
         }
+        "div" => {
+            if state.in_div {
+                return Err(EmueraError::code("<div>タグが入れ子にされています"));
+            }
+            Ok(Some(DisplayPart::Div(parse_div(wc.ok_or_else(|| no_attr(&tag))?, st, cfg)?)))
+        }
+        "clearbutton" => {
+            let mut no_tooltip = false;
+            if let Some(mut wc) = wc {
+                let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+                if !name.eq_ignore_ascii_case("notooltip") {
+                    return Err(unknown_attr(&tag, &name));
+                }
+                if !wc.eol() {
+                    return Err(tag_error(st));
+                }
+                let value = unescape(&raw)?;
+                no_tooltip = match value.to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(tag_error(st)),
+                };
+            }
+            state.clear_button_stack.push(no_tooltip);
+            Ok(None)
+        }
         "img" => {
             let Some(mut wc) = wc else {
                 return Err(no_attr(&tag));
             };
-            let mut src: Option<String> = None;
-            let mut srcb: Option<String> = None;
-            let (mut height, mut width, mut ypos) = (0i32, 0i32, 0i32);
+            let (mut src, mut srcb, mut srcm) = (None, None, None);
+            let (mut height, mut width, mut ypos) = (None, None, None);
+            let mut seen = std::collections::HashSet::new();
             while !wc.eol() {
                 let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
+                let key = name.to_ascii_lowercase();
+                if !seen.insert(key.clone()) {
+                    return Err(dup_attr(&tag, &name));
+                }
                 let value = unescape(&raw)?;
-                let parse_num = |attr: &str| {
-                    dotnet_i32_try_parse(&value).ok_or_else(|| {
-                        EmueraError::code(format!(
-                            "<{tag}>タグの{attr}属性の属性値が数値として解釈できません"
-                        ))
-                    })
-                };
-                match name.to_lowercase().as_str() {
-                    "src" => {
-                        if src.is_some() {
-                            return Err(dup_attr(&tag, &name));
-                        }
-                        src = Some(value);
-                    }
-                    "srcb" => {
-                        if srcb.is_some() {
-                            return Err(dup_attr(&tag, &name));
-                        }
-                        srcb = Some(value);
-                    }
-                    "height" => {
-                        if height != 0 {
-                            return Err(dup_attr(&tag, &name));
-                        }
-                        height = parse_num("height")?;
-                    }
-                    "width" => {
-                        if width != 0 {
-                            return Err(dup_attr(&tag, &name));
-                        }
-                        width = parse_num("width")?;
-                    }
-                    "ypos" => {
-                        if ypos != 0 {
-                            return Err(dup_attr(&tag, &name));
-                        }
-                        ypos = parse_num("ypos")?;
-                    }
+                let parse_num = || MixedNum::parse(&value).map_err(|_| EmueraError::code(format!(
+                    "<{tag}>タグの{name}属性の属性値が数値として解釈できません"
+                )));
+                match key.as_str() {
+                    "src" => src = Some(value),
+                    "srcb" => srcb = Some(value),
+                    "srcm" => srcm = Some(value),
+                    "height" => height = Some(parse_num()?),
+                    "width" => width = Some(parse_num()?),
+                    "ypos" => ypos = Some(parse_num()?),
                     _ => return Err(unknown_attr(&tag, &name)),
                 }
             }
             let Some(src) = src else {
                 return Err(EmueraError::code(format!("<{tag}>タグにsrc属性が設定されていません")));
             };
-            let part = match sprites.and_then(|s| s.sprite_size(&src)) {
-                Some((w, h)) if h > 0 => ImagePart::with_sprite_size(
-                    &src,
-                    srcb.as_deref(),
-                    height,
-                    width,
-                    ypos,
-                    w,
-                    h,
-                    cfg,
-                ),
-                _ => ImagePart::new(&src, srcb.as_deref(), height, width, ypos, cfg),
-            };
-            Ok(Some(DisplayPart::Image(part)))
+            Ok(Some(DisplayPart::Image(ImagePart::with_mixed_dims(
+                &src, srcb.as_deref(), srcm, [height, width, ypos].map(Option::unwrap_or_default),
+                sprites.and_then(|s| s.sprite_size(&src)), cfg,
+            ))))
         }
         "shape" => {
             let Some(mut wc) = wc else {
                 return Err(no_attr(&tag));
             };
-            let mut param: Option<Vec<i32>> = None;
+            let mut param: Option<Vec<MixedNum>> = None;
             let mut shape_type: Option<String> = None;
             let mut color = -1i32;
             let mut bcolor = -1i32;
@@ -810,9 +976,9 @@ fn tag_analyze(
                         }
                         let parsed = value
                             .split(',')
-                            .map(dotnet_i32_try_parse)
-                            .collect::<Option<Vec<i32>>>()
-                            .ok_or_else(|| {
+                            .map(MixedNum::parse)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|_| {
                                 EmueraError::code(format!(
                                     "<{tag}>タグの{name}属性の属性値が数値として解釈できません"
                                 ))
@@ -834,7 +1000,7 @@ fn tag_analyze(
             };
             let c = if color >= 0 { unpack_color(color) } else { cfg.fore_color };
             let b = if bcolor >= 0 { unpack_color(bcolor) } else { cfg.focus_color };
-            Ok(Some(DisplayPart::Shape(ShapePart::create(
+            Ok(Some(DisplayPart::Shape(ShapePart::create_mixed(
                 &shape_type,
                 &param,
                 c,
@@ -879,7 +1045,11 @@ fn tag_analyze(
                             if btn.title.is_some() {
                                 return Err(dup_attr(&tag, &name));
                             }
-                            btn.title = Some(attr_value);
+                            btn.title = Some(if is_button {
+                                attr_value.replace("<br>", "\n").replace("<bR>", "\n").replace("<Br>", "\n").replace("<BR>", "\n")
+                            } else {
+                                attr_value
+                            });
                         }
                         "pos" => {
                             if btn.point_x_locked {
@@ -1074,6 +1244,33 @@ fn style_end_tag(style: &StringStyle, cfg: &ConsoleConfig) -> String {
     b
 }
 
+fn write_div_html(out: &mut String, div: &DivPart, cfg: &ConsoleConfig) {
+    use std::fmt::Write as _;
+    let display = match div.display {
+        DivDisplayMode::Relative => "relative",
+        DivDisplayMode::Absolute => "absolute",
+    };
+    let _ = write!(out, "<div rect='{}px,{}px,{}px,{}px' depth='{}' display='{display}'",
+        div.xpos, div.ypos, div.width, div.height, div.depth);
+    let model = &div.box_model;
+    for (name, sides) in [("margin", model.margin), ("padding", model.padding),
+        ("border", model.border_width), ("radius", model.border_radius)] {
+        let _ = write!(out, " {name}='{},{},{},{}'", sides.top, sides.right, sides.bottom, sides.left);
+    }
+    if let Some(color) = model.background_color {
+        let _ = write!(out, " color='#{}'", hex6(color));
+    }
+    let colors = model.border_color;
+    if let [Some(t), Some(r), Some(b), Some(l)] = [colors.top, colors.right, colors.bottom, colors.left] {
+        let _ = write!(out, " bcolor='#{},#{},#{},#{}'", hex6(t), hex6(r), hex6(b), hex6(l));
+    }
+    out.push('>');
+    let needs_wrapper = div.children.first().is_some_and(|line| line.align != DisplayLineAlignment::Left)
+        || div.children.iter().flat_map(|line| &line.buttons).any(|button| button.point_x_locked);
+    out.push_str(&display_lines_to_html(&div.children, needs_wrapper, cfg));
+    out.push_str("</div>");
+}
+
 /// `HtmlManager.DisplayLine2Html`. `need_p_and_nobr` wraps the result in
 /// `<p align='..'><nobr>..</nobr></p>` using the first line's alignment.
 pub fn display_lines_to_html(
@@ -1133,6 +1330,7 @@ pub fn display_lines_to_html(
                     }
                     DisplayPart::Image(img) => b.push_str(&img.alt_text),
                     DisplayPart::Shape(s) => b.push_str(&s.alt_text),
+                    DisplayPart::Div(div) => write_div_html(&mut b, div, cfg),
                 }
             }
             if has_tag {
@@ -1769,4 +1967,83 @@ mod tests {
         assert_eq!(display_lines_to_html(&again, true, &c), html);
         assert_eq!(html_to_plain_text(&html).unwrap(), "abc");
     }
+    #[test]
+    fn div_geometry_children_and_round_trip() {
+        let source = "a<div rect='-2px,50,32px,100' depth='-7' display='ABSOLUTE' \
+            margin='1px,2px' border='3px' padding='4px' radius='5px' color='Blue' bcolor='Red,Blue'>\
+            <!-- </div> <div> --><button value='09' title='a</div><bR>b'>x</button></DIV>b";
+        let lines = parse(source).unwrap();
+        let [DisplayPart::Text(before), DisplayPart::Div(div), DisplayPart::Text(after)] =
+            lines[0].buttons[0].parts.as_slice() else { panic!("{lines:?}") };
+        assert_eq!((div.xpos, div.ypos, div.width, div.height, div.depth), (-2, 10, 32, 20, -7));
+        assert_eq!(div.display, DivDisplayMode::Absolute);
+        assert_eq!(div.box_model.margin.left.resolve_px(20), 2);
+        assert_eq!(div.box_model.border_radius.top.resolve_px(20), 5);
+        assert_eq!(div.box_model.background_color, Some(RgbColor::new(0, 0, 255)));
+        assert_eq!(div.box_model.border_color.left, Some(RgbColor::new(0, 0, 255)));
+        assert_eq!(div.point_x, before.point_x + before.width);
+        assert_eq!(div.point_x, after.point_x);
+        assert_eq!(lines[0].to_plain_text(), "axb");
+        let child = &div.children[0].buttons[0];
+        assert_eq!((child.is_button, child.input_int, child.generation), (true, 9, 5));
+        assert_eq!(child.title.as_deref(), Some("a</div>\nb"));
+        let round_trip = parse(&display_lines_to_html(&lines, false, &cfg())).unwrap();
+        assert_eq!(round_trip, lines);
+    }
+
+    #[test]
+    fn div_width_controls_wrapping_and_rejects_invalid_tags() {
+        let lines = parse("<div size='40px,100' margin='0,4px' padding='0,7px' border='0,3px'>abc</div>").unwrap();
+        let DisplayPart::Div(div) = &lines[0].buttons[0].parts[0] else { panic!() };
+        assert_eq!(div.children.len(), 3);
+        let lines = parse("<div size='1px,100' padding='500px'><p align='right'>abc</p></div>").unwrap();
+        let DisplayPart::Div(div) = &lines[0].buttons[0].parts[0] else { panic!() };
+        assert_eq!(div.children[0].buttons[0].point_x, 1 - div.children[0].buttons[0].width);
+        assert_eq!(
+            err_msg(parse("<div size='100,100'><div size='100,100'></div></div>")),
+            "<div>\u{30bf}\u{30b0}\u{304c}\u{5165}\u{308c}\u{5b50}\u{306b}\u{3055}\u{308c}\u{3066}\u{3044}\u{307e}\u{3059}"
+        );
+        for invalid in [
+            "<div height='10px'></div>", "<div width='10px'></div>", "<div size='1px,-1px'></div>",
+            "<div size='10,10'>", "<div size='10,10' width='10'></div>",
+            "<div size='10,10' extra='10'></div>", "<div rect='0,0,10'></div>",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn clearbutton_scopes_and_tooltips() {
+        let lines = parse("<button value='7' title='a<Br>b'>a<clearbutton>b\
+            <clearbutton notooltip='TRUE'>c</clearbutton>d</clearbutton>e</button>").unwrap();
+        let buttons = all_buttons(&lines);
+        assert_eq!(buttons.iter().map(|b| b.is_button).collect::<Vec<_>>(), [true, false, false, false, true]);
+        assert_eq!(buttons[1].title.as_deref(), Some("a\nb"));
+        assert_eq!((buttons[2].title.as_deref(), buttons[2].input_int, buttons[2].input_str.as_deref()), (None, 0, None));
+        assert_eq!(buttons[3].title.as_deref(), Some("a\nb"));
+        for invalid in ["</clearbutton>", "<clearbutton>x", "<clearbutton notooltip='yes'>x</clearbutton>"] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn mixed_image_and_shape_units() {
+        struct Sprites;
+        impl SpriteLookup for Sprites {
+            fn sprite_size(&self, _: &str) -> Option<(i32, i32)> { Some((40, 20)) }
+        }
+        let lines = html_to_display_lines_with_sprites(
+            "<img src='base' srcm='mask' width='125' height='7PX' ypos='-4px'>\
+            <shape type='rect' param='10px,5,100px,20px'>",
+            &MonospaceStringMeasure::default(), &cfg(), 0, Some(&Sprites),
+        ).unwrap();
+        let [DisplayPart::Image(image), DisplayPart::Shape(shape)] =
+            lines[0].buttons[0].parts.as_slice() else { panic!("{lines:?}") };
+        assert_eq!(image.srcm.as_deref(), Some("mask"));
+        assert_eq!((image.dest_w, image.dest_h, image.dest_y), (25, 7, -4));
+        assert_eq!((shape.rect_w, shape.rect_h, shape.rect_y, shape.orig_x), (100, 20, 1, 10.0));
+        assert!(image.alt_text.contains("srcm='mask'"));
+        assert!(shape.alt_text.contains("10px, 5, 100px, 20px"));
+    }
+
 }

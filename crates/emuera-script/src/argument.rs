@@ -200,6 +200,8 @@ pub enum InstructionArg {
     ReturnF(Option<Expr>),
     Input {
         default_val: Option<Expr>,
+        mouse: Option<Expr>,
+        can_skip: Option<Expr>,
         is_str: bool,
     },
     TInput {
@@ -207,6 +209,8 @@ pub enum InstructionArg {
         default_val: Expr,
         disp_time: Expr,
         timeout_msg: Option<Expr>,
+        mouse: Option<Expr>,
+        can_skip: Option<Expr>,
         is_str: bool,
     },
     TWait {
@@ -266,6 +270,11 @@ pub enum InstructionArg {
         dt: Expr,
         column: Expr,
         options: Vec<(DtColumnOption, Expr)>,
+    },
+    BgImage {
+        sprite: Expr,
+        depth: Option<Expr>,
+        opacity: Option<Expr>,
     },
 }
 

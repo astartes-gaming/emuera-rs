@@ -59,6 +59,40 @@ pub type SpriteSizeLookup<'a> = dyn Fn(&str) -> Option<(i32, i32)> + 'a;
 
 /// Decouples expression evaluation from the Phase 4-7 console/GUI subsystems.
 pub trait ConsoleQuery {
+    fn mouse_b(&self) -> String {
+        String::new()
+    }
+    fn get_text_box(&self) -> String {
+        String::new()
+    }
+    fn set_text_box(&mut self, _text: &str) {}
+    fn set_flow_input(
+        &mut self,
+        _def: i64,
+        _mouse: Option<bool>,
+        _can_skip: Option<bool>,
+        _force_skip: Option<bool>,
+    ) {
+    }
+    fn set_flow_inputs(&mut self, _enable: bool, _def_str: Option<&str>) {}
+    fn emit_set_messkip(&mut self, _skip: bool) {}
+    fn emit_print_html_island(
+        &mut self,
+        _html: &str,
+        _no_newline: bool,
+        _lookup: Option<&SpriteSizeLookup<'_>>,
+    ) -> Result<(), EmueraError> {
+        Ok(())
+    }
+    fn emit_clear_html_island(&mut self) {}
+    fn emit_set_tooltip_font(&mut self, _name: &str) {}
+    fn emit_set_tooltip_font_size(&mut self, _size: i32) {}
+    fn emit_set_tooltip_custom(&mut self, _enabled: bool) {}
+    fn emit_set_tooltip_format(&mut self, _format: i32) {}
+    fn emit_set_tooltip_img(&mut self, _enabled: bool) {}
+    fn emit_add_bg_image(&mut self, _sprite_name: &str, _depth: i64, _opacity: f32) {}
+    fn emit_remove_bg_image(&mut self, _sprite_name: &str) {}
+    fn emit_clear_bg_image(&mut self) {}
     fn llm_ready(&self) -> i64 {
         0
     }

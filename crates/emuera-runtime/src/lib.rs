@@ -15,12 +15,14 @@ pub mod state;
 pub mod system_proc;
 
 pub use console::{
+    FlowInputState,
     ButtonValue, ConsoleAlign, ConsoleStyleState, HeadlessConsole, InputRequest, InputResponse,
     InputType, OutputEvent, RuntimeConsole,
 };
 pub use emuera_script::{DefinedNameType, IdentifierDictionary};
 pub use emuera_content::{CbgState, ContentStore};
 pub use emuera_console::{
+    BackgroundImageLayer,
     CbgLayerKind, CbgLayerView, CbgViewSnapshot, SpriteLookup,
     ConsoleConfig, DisplayButton, DisplayLine, DisplayLineAlignment, DisplayPart, FrontendEvent,
     StringMeasure, StringStyle, TooltipSettings, VirtualConsole,

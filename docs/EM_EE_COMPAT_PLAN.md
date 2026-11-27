@@ -141,3 +141,21 @@ Phase 3（拡張データ構造・`VarExt*.csv`・EM バイナリ拡張/`ZipSave
   - **Low** (`save_load.rs`): EM バイナリ読込 (`read_em_section`) で未登録キーもペイロードを先に消費してから `VarExt` 判定により読み捨て。
 - **自動テスト**: `cargo test --offline --workspace`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`node --test apps/tauri/frontend/frontend.test.mjs`、`cargo build --offline -p emuera-tauri`、および `protoNTR` 3ターン起動スモークテストを実施（詳細はセッション報告参照）。
 
+
+---
+
+## 6. Phase 4 実施結果
+
+### 6.1 スクリプト・実行層（`emuera-console` / `emuera-script` / `emuera-runtime`）
+- 入力: `BINPUT` / `BINPUTS` / `ONEBINPUT` / `ONEBINPUTS`（表示中ボタンとの照合）, `INPUTANY`, `FLOWINPUT` / `FLOWINPUTS`, `INPUT*` / `TINPUT*` の Mouse・CanSkip 拡張引数, `INPUTMOUSEKEY` のボタンクリック（`RESULT:5` + `RESULTS`）, `MOUSEB`, `GETTEXTBOX` / `SETTEXTBOX`, `SKIPLOG`。
+- 表示: `PRINTN` / `PRINTVN` / `PRINTSN` / `PRINTFORMN` / `PRINTFORMSN`, `HTML_PRINT_ISLAND` / `HTML_PRINT_ISLAND_CLEAR`, HTML `<div>`（`StyledBoxModel`・`MixedNum`）, `TOOLTIP_SETFONT` / `SETFONTSIZE` / `CUSTOM` / `FORMAT` / `IMG`, `SETBGIMAGE` / `REMOVEBGIMAGE` / `CLEARBGIMAGE`。
+- 新しい `FrontendEvent`: `SetTextBox` / `UpdateBgImages` / `UpdateHtmlIsland`。
+
+### 6.2 Tauri アプリ層
+- `HostInput` に `text_box`（GETTEXTBOX 用の入力欄内容）と `hovered_button`（MOUSEB 用のホバー中ボタン）を追加。`SessionSnapshot` に `bg_images` / `html_island`。
+- `renderer.mjs`: 上記イベントの状態管理、`<div>` パーツ描画、`renderBgImages`（depth 降順・不透明度 0..1）、`renderHtmlIsland`。`app.mjs`: `#bg-images`（最背面）・`#html-island`（ログ上の固定表示）の描画、SETTEXTBOX の入力欄反映、入力欄内容・ホバー中ボタンの送信、カスタムツールチップのフォント。
+- テスト: `apps/tauri/frontend/em_phase4.test.mjs`（9件）。
+
+### 6.3 未対応・近似
+- `<div>` の幅・位置はバックエンドが算出した px をそのまま使用（EM+EE 実機との 1px 単位の一致は未検証）。
+- `TOOLTIP_IMG` / `TOOLTIP_FORMAT` は設定値の保持のみで、フロントエンドのツールチップ表示はフォント指定まで。

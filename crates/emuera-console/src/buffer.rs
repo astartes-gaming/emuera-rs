@@ -251,7 +251,7 @@ fn part_str(part: &DisplayPart) -> &str {
         DisplayPart::Text(text) => &text.text,
         DisplayPart::Image(image) if image.missing => &image.alt_text,
         DisplayPart::Shape(shape) if shape.kind == ShapeKind::Error => &shape.alt_text,
-        DisplayPart::Image(_) | DisplayPart::Shape(_) => "",
+        DisplayPart::Image(_) | DisplayPart::Shape(_) | DisplayPart::Div(_) => "",
     }
 }
 

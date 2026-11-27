@@ -251,6 +251,51 @@ fn parse_form_str_stream(
     fold_str_form(sf, ctx)
 }
 
+// Prefer script expressions for quoted strings, variables and numeric arguments.
+fn parse_form_or_expr(
+    st: &mut StringStream,
+    string_only: bool,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<Option<Expr>, EmueraError> {
+    let opts = lex_opts(ctx, debug_mode);
+    LexicalAnalyzer::skip_white_space(st, &opts);
+    if st.eos() || matches!(st.current(), ',' | ';') {
+        return Ok(None);
+    }
+    let start = st.position();
+    let quoted = st.current() == '"' || st.current_equal_to("@\"");
+    let expression = (|| {
+        let mut words = LexicalAnalyzer::analyse(
+            st, LexEndWith::Comma, LexAnalyzeFlag::NONE, &opts, ctx.idents, None,
+        )?;
+        let expr = {
+            let mut pctx = ParseContext {
+                config: ctx.config,
+                constant: ctx.constant,
+                idents: ctx.idents,
+                diag: ctx.diag,
+                allow_private_vars: ctx.private_var_defs,
+                position: ctx.position.clone(),
+            };
+            parse_expression(&mut words, TermEndWith::EOL, &mut pctx)?
+        };
+        match expr {
+            Some(expr) if words.eol() && (!string_only || expr.value_type() == ValueType::Str) => {
+                Ok(expr)
+            }
+            _ => Err(EmueraError::code("Invalid argument expression")),
+        }
+    })();
+    match expression {
+        Ok(expr) => return Ok(Some(restructure(expr, ctx)?)),
+        Err(err) if quoted => return Err(err),
+        Err(_) => st.set_position(start),
+    }
+    let form = parse_form_str_stream(st, FormStrEndWith::Comma, ctx, debug_mode)?;
+    Ok(Some(Expr::StrForm(form)))
+}
+
 fn fold_str_form(mut sf: StrFormExpr, ctx: &mut EvalContext<'_>) -> Result<StrFormExpr, EmueraError> {
     for part in &mut sf.parts {
         match part {
@@ -1202,18 +1247,62 @@ pub fn build_instruction_arg(
             }
             Ok(InstructionArg::CallEvent { sub_name: id })
         }
-        ArgKind::SpInput => Ok(InstructionArg::Input {
-            default_val: parse_opt_int(raw_arg, ctx, debug_mode)?,
-            is_str: false,
-        }),
-        ArgKind::SpInputS => Ok(InstructionArg::Input {
-            default_val: parse_single_str(raw_arg, true, ctx, debug_mode)?,
-            is_str: true,
-        }),
+        ArgKind::SpInput => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            check_len_range(&args, 0, 3, fn_name)?;
+            Ok(InstructionArg::Input {
+                default_val: opt_int_at(&args, 0, fn_name)?,
+                mouse: opt_int_at(&args, 1, fn_name)?,
+                can_skip: opt_int_at(&args, 2, fn_name)?,
+                is_str: false,
+            })
+        }
+        ArgKind::SpInputS => {
+            let mut st = StringStream::new(raw_arg.trim());
+            let default_val = parse_form_or_expr(&mut st, true, ctx, debug_mode)?;
+            let mut args = Vec::new();
+            if st.current() == ',' {
+                st.shift_next();
+                let mut wc = analyse_eol(
+                    &st.substring_from_current(), LexAnalyzeFlag::NONE, ctx, debug_mode,
+                )?;
+                args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+                check_len_range(&args, 0, 2, fn_name)?;
+            }
+            Ok(InstructionArg::Input {
+                default_val,
+                mouse: opt_int_at(&args, 0, fn_name)?,
+                can_skip: opt_int_at(&args, 1, fn_name)?,
+                is_str: true,
+            })
+        }
+        ArgKind::SpSetBgImage | ArgKind::SpRemoveBgImage => {
+            let max_args = if code.arg_kind() == ArgKind::SpSetBgImage { 3 } else { 1 };
+            let mut st = StringStream::new(raw_arg.trim());
+            let mut args = Vec::new();
+            loop {
+                let arg = parse_form_or_expr(&mut st, false, ctx, debug_mode)?;
+                args.push(arg);
+                check_len_range(&args, 1, max_args, fn_name)?;
+                if st.current() != ',' {
+                    break;
+                }
+                st.shift_next();
+            }
+            let mut args = args.into_iter();
+            let sprite = args.next().flatten()
+                .ok_or_else(|| EmueraError::code(format!("{fn_name} requires a sprite")))?;
+            Ok(InstructionArg::BgImage {
+                sprite,
+                depth: args.next().flatten(),
+                opacity: args.next().flatten(),
+            })
+        }
         ArgKind::SpTInput => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
             let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
-            check_len_range(&args, 2, 4, fn_name)?;
+            check_len_range(&args, 2, 6, fn_name)?;
             let timeout = require_int_at(&args, 0, fn_name)?;
             let default_val = require_int_at(&args, 1, fn_name)?;
             let disp_time = opt_int_at(&args, 2, fn_name)?.unwrap_or(Expr::Int(1));
@@ -1223,13 +1312,15 @@ pub fn build_instruction_arg(
                 default_val,
                 disp_time,
                 timeout_msg,
+                mouse: opt_int_at(&args, 4, fn_name)?,
+                can_skip: opt_int_at(&args, 5, fn_name)?,
                 is_str: false,
             })
         }
         ArgKind::SpTInputS => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
             let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
-            check_len_range(&args, 2, 4, fn_name)?;
+            check_len_range(&args, 2, 6, fn_name)?;
             let timeout = require_int_at(&args, 0, fn_name)?;
             let default_val = require_str_at(&args, 1, fn_name)?;
             let disp_time = opt_int_at(&args, 2, fn_name)?.unwrap_or(Expr::Int(1));
@@ -1239,6 +1330,8 @@ pub fn build_instruction_arg(
                 default_val,
                 disp_time,
                 timeout_msg,
+                mouse: opt_int_at(&args, 4, fn_name)?,
+                can_skip: opt_int_at(&args, 5, fn_name)?,
                 is_str: true,
             })
         }

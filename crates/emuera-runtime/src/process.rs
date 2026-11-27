@@ -396,6 +396,16 @@ impl Process {
                 req.id
             )));
         }
+        let valid_button = match (&self.state.pending_input_kind, &response) {
+            (Some(PendingScriptInput::BInputInt { .. }), InputResponse::Int(value) | InputResponse::IntMouse { value, .. }) =>
+                self.console.matches_active_int_button(*value),
+            (Some(PendingScriptInput::BInputStr { .. }), InputResponse::Str(value) | InputResponse::StrMouse { value, .. }) =>
+                self.console.matches_active_str_button(value),
+            _ => true,
+        };
+        if !valid_button {
+            return Err(EmueraError::code("選択可能なボタンの値ではありません"));
+        }
         self.pending = None;
         self.last_response = Some(response);
         Ok(())
@@ -2006,7 +2016,7 @@ fn exec_instruction(
         | C::TINPUT
         | C::TINPUTS
         | C::TONEINPUT
-        | C::TONEINPUTS => exec_input(env, code, arg, pos),
+        | C::TONEINPUTS | C::BINPUT | C::BINPUTS | C::ONEBINPUT | C::ONEBINPUTS | C::INPUTANY => exec_input(env, code, arg, pos),
         C::INPUTMOUSEKEY => {
             let time = match arg {
                 InstructionArg::OptInt(Some(e)) => ev_int(env, pos, e)?,
@@ -3662,6 +3672,34 @@ fn input_skip_check(env: &mut ExecEnv<'_>) -> Result<bool, EmueraError> {
     Ok(true)
 }
 
+fn store_input_default(vars: &mut VariableData, index: usize, value: Value) {
+    match value {
+        Value::Int(value) => {
+            if let Some(slot) = vars.int_1d_mut(VariableCode::RESULT).get_mut(index) {
+                *slot = value;
+            }
+        }
+        Value::Str(value) => {
+            if let Some(slot) = vars.str_1d_mut(VariableCode::RESULTS).get_mut(index) {
+                *slot = Some(value);
+            }
+        }
+    }
+}
+
+pub(crate) fn store_mouse_input(vars: &mut VariableData, mouse_button: i64, modifiers: i64) {
+    if mouse_button != 0 {
+        let result = vars.int_1d_mut(VariableCode::RESULT);
+        for (slot, value) in result.iter_mut().skip(1).zip([mouse_button, modifiers]) {
+            *slot = value;
+        }
+    }
+}
+
+fn input_flag(env: &mut ExecEnv<'_>, pos: &ScriptPosition, expr: Option<&Expr>) -> Result<bool, EmueraError> {
+    Ok(expr.map(|expr| ev_int(env, pos, expr)).transpose()?.unwrap_or(0) != 0)
+}
+
 fn exec_input(
     env: &mut ExecEnv<'_>,
     code: FunctionCode,
@@ -3672,39 +3710,72 @@ fn exec_input(
     if input_skip_check(env)? {
         return shift(env);
     }
+    if code == C::INPUTANY {
+        let req = env.new_request(InputType::AnyValue);
+        return env.request_script_input(req, PendingScriptInput::InputAny);
+    }
+    let button = matches!(code, C::BINPUT | C::BINPUTS | C::ONEBINPUT | C::ONEBINPUTS);
+    if let InstructionArg::Input { default_val, mouse, can_skip, is_str } = arg {
+        if button && let ExecConsole::Runtime(console) = &mut env.console {
+            console.flush_pending_line();
+        }
+        let mouse = input_flag(env, pos, mouse.as_ref())?;
+        let skip = input_flag(env, pos, can_skip.as_ref())? && env.console.messkip();
+        let one = matches!(code, C::ONEINPUT | C::ONEINPUTS | C::ONEBINPUT | C::ONEBINPUTS);
+        let default = default_val.as_ref().map(|expr| {
+            if *is_str {
+                let value = ev_str(env, pos, expr)?;
+                Ok::<_, EmueraError>(Value::Str(if one { value.chars().take(1).collect() } else { value }))
+            } else {
+                let value = ev_int(env, pos, expr)?;
+                Ok(Value::Int(if one && value > 9 { first_digit(value) } else { value }))
+            }
+        }).transpose()?;
+        let no_buttons = button && !skip && match &env.console {
+            ExecConsole::Runtime(console) => !console.has_active_button(!*is_str),
+            ExecConsole::Query(_) => true,
+        };
+        if skip || no_buttons {
+            let value = match default {
+                Some(value) => value,
+                None if button => return Err(EmueraError::code(format!(
+                    "{}: {}", code.canonical_name(),
+                    if skip { "スキップするにはデフォルト値が必要です" } else { "選択可能なボタンが存在しません" }
+                ))),
+                None if *is_str => Value::Str(String::new()),
+                None => Value::Int(0),
+            };
+            if skip && mouse {
+                store_input_default(env.vars, 1, value.clone());
+            }
+            if button || !mouse {
+                store_input_default(env.vars, 0, value);
+            }
+            return shift(env);
+        }
+        let (input_type, kind) = match (button, is_str) {
+            (true, true) => (InputType::StrButton, PendingScriptInput::BInputStr { mouse }),
+            (true, false) => (InputType::IntButton, PendingScriptInput::BInputInt { mouse }),
+            (false, true) => (InputType::StrValue, PendingScriptInput::InputStr { mouse }),
+            (false, false) => (InputType::IntValue, PendingScriptInput::InputInt { mouse }),
+        };
+        let mut req = env.new_request(input_type);
+        req.one_input = one;
+        req.mouse_input = mouse;
+        match default {
+            Some(Value::Str(value)) if button || !one || !value.is_empty() => {
+                req.has_def_value = true;
+                req.def_str_value = value;
+            }
+            Some(Value::Int(value)) if button || !one || value >= 0 => {
+                req.has_def_value = true;
+                req.def_int_value = value;
+            }
+            _ => {}
+        }
+        return env.request_script_input(req, kind);
+    }
     match (code, arg) {
-        (C::INPUT | C::ONEINPUT, InstructionArg::Input { default_val, .. }) => {
-            let one = code == C::ONEINPUT;
-            let mut req = env.new_request(InputType::IntValue);
-            req.one_input = one;
-            if let Some(e) = default_val {
-                let mut def = ev_int(env, pos, e)?;
-                if one && def > 9 {
-                    def = first_digit(def);
-                }
-                if !one || def >= 0 {
-                    req.has_def_value = true;
-                    req.def_int_value = def;
-                }
-            }
-            env.request_script_input(req, PendingScriptInput::InputInt)
-        }
-        (C::INPUTS | C::ONEINPUTS, InstructionArg::Input { default_val, .. }) => {
-            let one = code == C::ONEINPUTS;
-            let mut req = env.new_request(InputType::StrValue);
-            req.one_input = one;
-            if let Some(e) = default_val {
-                let mut def = ev_str(env, pos, e)?;
-                if one {
-                    def = def.chars().take(1).collect();
-                }
-                if !one || !def.is_empty() {
-                    req.has_def_value = true;
-                    req.def_str_value = def;
-                }
-            }
-            env.request_script_input(req, PendingScriptInput::InputStr)
-        }
         (
             C::TINPUT | C::TONEINPUT | C::TINPUTS | C::TONEINPUTS,
             InstructionArg::TInput {
@@ -3713,9 +3784,13 @@ fn exec_input(
                 disp_time,
                 timeout_msg,
                 is_str,
+                mouse,
+                can_skip,
             },
         ) => {
             let one = matches!(code, C::TONEINPUT | C::TONEINPUTS);
+            let mouse = input_flag(env, pos, mouse.as_ref())?;
+            let skip = input_flag(env, pos, can_skip.as_ref())? && env.console.messkip();
             let time = ev_int(env, pos, timeout)?;
             let disp = ev_int(env, pos, disp_time)?;
             let msg = match timeout_msg {
@@ -3727,8 +3802,13 @@ fn exec_input(
                 if one {
                     def = def.chars().take(1).collect();
                 }
+                if skip {
+                    store_input_default(env.vars, usize::from(mouse), Value::Str(def));
+                    return shift(env);
+                }
                 let mut req = env.new_request(InputType::StrValue);
                 req.one_input = one;
+                req.mouse_input = mouse;
                 req.has_def_value = true;
                 req.def_str_value = def.clone();
                 req.timelimit = time;
@@ -3739,6 +3819,7 @@ fn exec_input(
                     PendingScriptInput::TInputStr {
                         def,
                         timeout_msg: msg,
+                        mouse,
                     },
                 )
             } else {
@@ -3749,8 +3830,13 @@ fn exec_input(
                         def = first_digit(def);
                     }
                 }
+                if skip {
+                    store_input_default(env.vars, usize::from(mouse), Value::Int(def));
+                    return shift(env);
+                }
                 let mut req = env.new_request(InputType::IntValue);
                 req.one_input = one;
+                req.mouse_input = mouse;
                 req.has_def_value = true;
                 req.def_int_value = def;
                 req.timelimit = time;
@@ -3761,6 +3847,7 @@ fn exec_input(
                     PendingScriptInput::TInputInt {
                         def,
                         timeout_msg: msg,
+                        mouse,
                     },
                 )
             }
@@ -3798,22 +3885,29 @@ fn apply_script_input(
                 | FunctionCode::ONEINPUTS
                 | FunctionCode::TONEINPUT
                 | FunctionCode::TONEINPUTS
+                | FunctionCode::ONEBINPUT
+                | FunctionCode::ONEBINPUTS
         )
     );
     let timed_out = resp == InputResponse::Timeout;
+    let mouse = match &resp {
+        InputResponse::IntMouse { mouse_button, modifiers, .. }
+        | InputResponse::StrMouse { mouse_button, modifiers, .. } => (*mouse_button, *modifiers),
+        _ => (0, 0),
+    };
     match kind {
         PendingScriptInput::Wait => {
             env.console.emit_set_is_timeout(timed_out);
         }
-        PendingScriptInput::InputInt | PendingScriptInput::TInputInt { .. } => {
+        PendingScriptInput::InputInt { .. } | PendingScriptInput::TInputInt { .. } | PendingScriptInput::BInputInt { .. } => {
             let mut value = match (&kind, resp) {
-                (PendingScriptInput::TInputInt { def, timeout_msg }, InputResponse::Timeout) => {
+                (PendingScriptInput::TInputInt { def, timeout_msg, .. }, InputResponse::Timeout) => {
                     if !timeout_msg.is_empty() {
                         env.console.emit_print_single_line(timeout_msg);
                     }
                     *def
                 }
-                (_, InputResponse::Int(v)) => v,
+                (_, InputResponse::Int(v) | InputResponse::IntMouse { value: v, .. }) => v,
                 (_, InputResponse::Str(s)) => s.trim().parse::<i64>().map_err(|_| {
                     EmueraError::code(format!("整数の入力が必要ですが\"{s}\"が入力されました"))
                 })?,
@@ -3828,18 +3922,19 @@ fn apply_script_input(
             }
             env.console.emit_set_is_timeout(timed_out);
             env.vars.set_result(value);
+            store_mouse_input(env.vars, mouse.0, mouse.1);
             env.console.emit_print(&value.to_string());
             env.console.emit_new_line();
         }
-        PendingScriptInput::InputStr | PendingScriptInput::TInputStr { .. } => {
+        PendingScriptInput::InputStr { .. } | PendingScriptInput::TInputStr { .. } | PendingScriptInput::BInputStr { .. } => {
             let mut value = match (&kind, resp) {
-                (PendingScriptInput::TInputStr { def, timeout_msg }, InputResponse::Timeout) => {
+                (PendingScriptInput::TInputStr { def, timeout_msg, .. }, InputResponse::Timeout) => {
                     if !timeout_msg.is_empty() {
                         env.console.emit_print_single_line(timeout_msg);
                     }
                     def.clone()
                 }
-                (_, InputResponse::Str(s)) => s,
+                (_, InputResponse::Str(s) | InputResponse::StrMouse { value: s, .. }) => s,
                 (_, InputResponse::Int(v)) => v.to_string(),
                 (_, _) => String::new(),
             };
@@ -3850,6 +3945,26 @@ fn apply_script_input(
             env.console.emit_print(&value);
             env.console.emit_new_line();
             env.vars.set_results(value);
+            store_mouse_input(env.vars, mouse.0, mouse.1);
+        }
+        PendingScriptInput::InputAny => {
+            let text = match resp {
+                InputResponse::Int(value) | InputResponse::IntMouse { value, .. } => {
+                    env.vars.set_result(value);
+                    value.to_string()
+                }
+                InputResponse::Str(value) | InputResponse::StrMouse { value, .. } => {
+                    if let Ok(number) = value.trim().parse::<i64>() {
+                        env.vars.set_result(number);
+                    } else {
+                        env.vars.set_results(value.clone());
+                    }
+                    value
+                }
+                _ => return Err(EmueraError::code("Invalid INPUTANY response")),
+            };
+            env.console.emit_print(&text);
+            env.console.emit_new_line();
         }
         PendingScriptInput::MouseKey => {
             let values = match resp {
@@ -3859,9 +3974,16 @@ fn apply_script_input(
                     result2,
                     result3,
                     result4,
-                } => [result0, result1, result2, result3, result4],
+                    result5,
+                    results,
+                } => {
+                    if let Some(value) = results {
+                        env.vars.set_results(value);
+                    }
+                    [result0, result1, result2, result3, result4, result5]
+                }
                 // `endTimer`: a primitive wait that timed out reports type 4.
-                InputResponse::Timeout => [4, 0, 0, 0, 0],
+                InputResponse::Timeout => [4, 0, 0, 0, 0, 0],
                 other => {
                     return Err(EmueraError::code(format!(
                         "INPUTMOUSEKEYに対して不正な入力({other:?})が与えられました"

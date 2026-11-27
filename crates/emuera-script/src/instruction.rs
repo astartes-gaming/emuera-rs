@@ -293,6 +293,27 @@ pub enum FunctionCode {
     LLM_MEM_ADD,
     LLM_MEM_SEARCH,
     DT_COLUMN_OPTIONS,
+    PRINTN,
+    PRINTVN,
+    PRINTSN,
+    PRINTFORMN,
+    PRINTFORMSN,
+    INPUTANY,
+    BINPUT,
+    BINPUTS,
+    ONEBINPUT,
+    ONEBINPUTS,
+    SKIPLOG,
+    HTML_PRINT_ISLAND,
+    HTML_PRINT_ISLAND_CLEAR,
+    TOOLTIP_SETFONT,
+    TOOLTIP_SETFONTSIZE,
+    TOOLTIP_CUSTOM,
+    TOOLTIP_FORMAT,
+    TOOLTIP_IMG,
+    SETBGIMAGE,
+    REMOVEBGIMAGE,
+    CLEARBGIMAGE,
 }
 
 /// Flag bitmask mirroring `FunctionIdentifier.cs` traits.
@@ -388,6 +409,8 @@ pub enum ArgKind {
     SpOutputLog,
     SpLlm,
     SpDtColumnOptions,
+    SpSetBgImage,
+    SpRemoveBgImage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +469,11 @@ impl FunctionCode {
             Self::WAIT
                 | Self::INPUT
                 | Self::INPUTS
+                | Self::INPUTANY
+                | Self::BINPUT
+                | Self::BINPUTS
+                | Self::ONEBINPUT
+                | Self::ONEBINPUTS
                 | Self::TINPUT
                 | Self::TINPUTS
                 | Self::TONEINPUT
@@ -597,6 +625,27 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "PRINTFORM" => FunctionCode::PRINTFORM,
         "PRINTFORML" => FunctionCode::PRINTFORML,
         "PRINTFORMW" => FunctionCode::PRINTFORMW,
+        "PRINTN" => FunctionCode::PRINTN,
+        "PRINTVN" => FunctionCode::PRINTVN,
+        "PRINTSN" => FunctionCode::PRINTSN,
+        "PRINTFORMN" => FunctionCode::PRINTFORMN,
+        "PRINTFORMSN" => FunctionCode::PRINTFORMSN,
+        "INPUTANY" => FunctionCode::INPUTANY,
+        "BINPUT" => FunctionCode::BINPUT,
+        "BINPUTS" => FunctionCode::BINPUTS,
+        "ONEBINPUT" => FunctionCode::ONEBINPUT,
+        "ONEBINPUTS" => FunctionCode::ONEBINPUTS,
+        "SKIPLOG" => FunctionCode::SKIPLOG,
+        "HTML_PRINT_ISLAND" => FunctionCode::HTML_PRINT_ISLAND,
+        "HTML_PRINT_ISLAND_CLEAR" => FunctionCode::HTML_PRINT_ISLAND_CLEAR,
+        "TOOLTIP_SETFONT" => FunctionCode::TOOLTIP_SETFONT,
+        "TOOLTIP_SETFONTSIZE" => FunctionCode::TOOLTIP_SETFONTSIZE,
+        "TOOLTIP_CUSTOM" => FunctionCode::TOOLTIP_CUSTOM,
+        "TOOLTIP_FORMAT" => FunctionCode::TOOLTIP_FORMAT,
+        "TOOLTIP_IMG" => FunctionCode::TOOLTIP_IMG,
+        "SETBGIMAGE" => FunctionCode::SETBGIMAGE,
+        "REMOVEBGIMAGE" => FunctionCode::REMOVEBGIMAGE,
+        "CLEARBGIMAGE" => FunctionCode::CLEARBGIMAGE,
         "PRINTFORMS" => FunctionCode::PRINTFORMS,
         "PRINTFORMSL" => FunctionCode::PRINTFORMSL,
         "PRINTFORMSW" => FunctionCode::PRINTFORMSW,
@@ -926,6 +975,27 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::PRINTFORM => m("PRINTFORM", MS, A::FormStr),
         C::PRINTFORML => m("PRINTFORML", MS, A::FormStr),
         C::PRINTFORMW => m("PRINTFORMW", F::NONE, A::FormStr),
+        C::PRINTN => m("PRINTN", EX, A::StrRaw),
+        C::PRINTVN => m("PRINTVN", EX, A::SpPrintV),
+        C::PRINTSN => m("PRINTSN", EX, A::StrExpression),
+        C::PRINTFORMN => m("PRINTFORMN", EX, A::FormStr),
+        C::PRINTFORMSN => m("PRINTFORMSN", EX, A::StrExpression),
+        C::INPUTANY => m("INPUTANY", EX, A::Void),
+        C::BINPUT => m("BINPUT", EX, A::SpInput),
+        C::BINPUTS => m("BINPUTS", EX, A::SpInputS),
+        C::ONEBINPUT => m("ONEBINPUT", EX, A::SpInput),
+        C::ONEBINPUTS => m("ONEBINPUTS", EX, A::SpInputS),
+        C::SKIPLOG => m("SKIPLOG", MS.or(EX), A::IntExpression),
+        C::HTML_PRINT_ISLAND => m("HTML_PRINT_ISLAND", MS.or(EX), A::SpHtmlPrint),
+        C::HTML_PRINT_ISLAND_CLEAR => m("HTML_PRINT_ISLAND_CLEAR", MS.or(EX), A::Void),
+        C::TOOLTIP_SETFONT => m("TOOLTIP_SETFONT", MS.or(EX), A::StrExpression),
+        C::TOOLTIP_SETFONTSIZE => m("TOOLTIP_SETFONTSIZE", MS.or(EX), A::IntExpression),
+        C::TOOLTIP_CUSTOM => m("TOOLTIP_CUSTOM", MS.or(EX), A::IntExpression),
+        C::TOOLTIP_FORMAT => m("TOOLTIP_FORMAT", MS.or(EX), A::IntExpression),
+        C::TOOLTIP_IMG => m("TOOLTIP_IMG", MS.or(EX), A::IntExpression),
+        C::SETBGIMAGE => m("SETBGIMAGE", MS.or(EX), A::SpSetBgImage),
+        C::REMOVEBGIMAGE => m("REMOVEBGIMAGE", MS.or(EX), A::SpRemoveBgImage),
+        C::CLEARBGIMAGE => m("CLEARBGIMAGE", MS.or(EX), A::Void),
         C::PRINTFORMS => m("PRINTFORMS", MS, A::StrExpression),
         C::PRINTFORMSL => m("PRINTFORMSL", MS, A::StrExpression),
         C::PRINTFORMSW => m("PRINTFORMSW", F::NONE, A::StrExpression),

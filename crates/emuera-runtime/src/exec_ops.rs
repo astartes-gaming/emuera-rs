@@ -112,7 +112,61 @@ pub(crate) fn exec_non_flow_instruction(
                 return env.request_script_input(req, PendingScriptInput::Wait);
             }
         }
-        PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC | HTML_PRINT | PRINT_IMG | PRINT_RECT
+        PRINTN | PRINTVN | PRINTSN | PRINTFORMN | PRINTFORMSN => {
+            if env.state.skip_print() {
+                return Ok(StepResult::Continue);
+            }
+            let value = print_text(env, arg, code == PRINTFORMSN)?;
+            env.console.emit_set_use_user_style(true);
+            env.console.emit_set_use_set_color_style(true);
+            env.console.emit_print(&value);
+            let mut req = env.new_request(InputType::EnterKey);
+            req.flush_before_wait = false;
+            return env.request_script_input(req, PendingScriptInput::Wait);
+        }
+        SKIPLOG => {
+            let skip = ints(env, arg)?.first().copied().unwrap_or(0) != 0;
+            env.console.emit_set_messkip(skip);
+        }
+        HTML_PRINT_ISLAND_CLEAR => env.console.emit_clear_html_island(),
+        TOOLTIP_SETFONT => {
+            let name = text(env, arg)?;
+            env.console.emit_set_tooltip_font(&name);
+        }
+        TOOLTIP_SETFONTSIZE => {
+            let size = ints(env, arg)?.first().copied().unwrap_or(0);
+            let size = i32::try_from(size).ok().filter(|size| *size > 0)
+                .ok_or_else(|| EmueraError::code("TOOLTIP_SETFONTSIZE requires a positive i32"))?;
+            env.console.emit_set_tooltip_font_size(size);
+        }
+        TOOLTIP_CUSTOM | TOOLTIP_FORMAT | TOOLTIP_IMG => {
+            let value = ints(env, arg)?.first().copied().unwrap_or(0);
+            match code {
+                TOOLTIP_CUSTOM => env.console.emit_set_tooltip_custom(value != 0),
+                TOOLTIP_FORMAT => env.console.emit_set_tooltip_format(value.clamp(0, 2) as i32),
+                _ => env.console.emit_set_tooltip_img(value != 0),
+            }
+        }
+        SETBGIMAGE | REMOVEBGIMAGE => {
+            let InstructionArg::BgImage { sprite, depth, opacity } = arg else {
+                return Err(EmueraError::exe("Missing background image arguments"));
+            };
+            let name = env.with_eval_ctx(pos.clone(), |ctx| emuera_script::eval_str(sprite, ctx))?;
+            if code == REMOVEBGIMAGE {
+                env.console.emit_remove_bg_image(&name);
+            } else {
+                let (depth, opacity) = env.with_eval_ctx(pos, |ctx| {
+                    let depth = depth.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0);
+                    let opacity = opacity.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(255);
+                    Ok::<_, EmueraError>((depth, opacity))
+                })?;
+                if !name.is_empty() && env.contents.sprite_base_size(&name).is_some() {
+                    env.console.emit_add_bg_image(&name, depth, opacity.clamp(0, 255) as f32 / 255.0);
+                }
+            }
+        }
+        CLEARBGIMAGE => env.console.emit_clear_bg_image(),
+        PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC | HTML_PRINT | HTML_PRINT_ISLAND | PRINT_IMG | PRINT_RECT
         | PRINT_SPACE | DRAWLINE | DRAWLINEFORM | CUSTOMDRAWLINE | BAR | BARL | PRINT_ABL | PRINT_TALENT
         | PRINT_MARK | PRINT_EXP | PRINT_PALAM | PRINT_ITEM | PRINT_SHOPITEM | REUSELASTLINE => {
             if !env.state.skip_print() {
@@ -405,6 +459,7 @@ pub(crate) fn exec_non_flow_instruction(
         | THROW | SAVEGAME | LOADGAME | SAVEDATA | LOADDATA | DELDATA | SAVEGLOBAL | LOADGLOBAL
         | SAVECHARA | LOADCHARA | RESETDATA | RESETGLOBAL | CALLTRAIN | STOPCALLTRAIN | DOTRAIN
         | INPUT | INPUTS | TINPUT | TINPUTS | ONEINPUT | ONEINPUTS | TONEINPUT | TONEINPUTS
+        | BINPUT | BINPUTS | ONEBINPUT | ONEBINPUTS | INPUTANY
         | WAIT | FORCEWAIT | WAITANYKEY | TWAIT | AWAIT | INPUTMOUSEKEY | SKIPDISP | NOSKIP
         | ENDNOSKIP | QUIT_AND_RESTART | FORCE_QUIT | FORCE_QUIT_AND_RESTART | FORCE_BEGIN | TRYCALLF
         | TRYCALLFORMF => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
@@ -441,12 +496,16 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 ),
             }
         }
-        (HTML_PRINT, InstructionArg::HtmlPrint { html, no_newline }) => {
+        (HTML_PRINT | HTML_PRINT_ISLAND, InstructionArg::HtmlPrint { html, no_newline }) => {
             let (html, no_newline) = env.with_eval_ctx(position(env), |ctx| {
                 Ok::<_, EmueraError>((emuera_script::eval_str(html, ctx)?, no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
             })?;
             let contents = &*env.contents;
             match &mut env.console {
+                crate::console::ExecConsole::Runtime(console) if code == HTML_PRINT_ISLAND =>
+                    console.print_html_island_with_sprites(&html, no_newline, Some(&crate::console::ContentSprites(contents)))?,
+                crate::console::ExecConsole::Query(console) if code == HTML_PRINT_ISLAND =>
+                    console.emit_print_html_island(&html, no_newline, Some(&|name| contents.sprite_base_size(name)))?,
                 crate::console::ExecConsole::Runtime(console) => console.print_html_with_sprites(
                     &html, no_newline, Some(&crate::console::ContentSprites(contents)),
                 )?,

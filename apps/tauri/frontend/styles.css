@@ -121,6 +121,10 @@ input[type=color] { width: 44px; height: 28px; padding: 2px; border: 1px solid v
 .cbg { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .cbg-bg { z-index: 0; }
 .cbg-fg { z-index: 2; }
+/* EM+EE: SETBGIMAGE layers sit behind everything; HTML_PRINT_ISLAND floats above the log, unscrolled. */
+.bg-images { position: absolute; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+.html-island { position: absolute; top: 0; left: 0; right: 0; z-index: 3; font-family: var(--font-family); font-size: var(--font-size); line-height: var(--line-height); }
+.em-div .line { white-space: pre; }
 .cbg-layer { position: absolute; image-rendering: pixelated; user-select: none; }
 .line { white-space: pre; min-height: var(--line-height); line-height: var(--line-height); color: var(--fore); font-size: var(--font-size); }
 .line.positioned { position: relative; height: var(--line-height); width: var(--window-x, 100%); }

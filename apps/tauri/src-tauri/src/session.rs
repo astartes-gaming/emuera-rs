@@ -128,6 +128,9 @@ pub struct SessionSnapshot {
     pub quit: bool,
     pub error: Option<String>,
     pub warnings: Vec<Warning>,
+    /// EM+EE SETBGIMAGE layers and HTML_PRINT_ISLAND lines currently shown.
+    pub bg_images: Vec<emuera_console::BackgroundImageLayer>,
+    pub html_island: Vec<DisplayLine>,
 }
 
 #[derive(Serialize)]
@@ -200,6 +203,10 @@ pub struct HostInput {
     pub vk: Option<i32>,
     pub key_down: Option<bool>,
     pub mes_skip: Option<bool>,
+    /// EM+EE GETTEXTBOX: current contents of the input box.
+    pub text_box: Option<String>,
+    /// EM+EE MOUSEB: input string of the button under the mouse ("" when none).
+    pub hovered_button: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -389,10 +396,12 @@ impl AppSession {
             use_mouse: c.use_mouse, use_menu: c.use_menu, use_key_macro: c.use_key_macro,
             use_debug_command: c.use_debug_command, allow_long_input_by_mouse: c.allow_long_input_by_mouse,
             lines: console.map(|c| c.display_lines().to_vec()).unwrap_or_default(),
-            tooltip: self.tooltip, cbg: self.cbg.clone(), anime_timer_ms: self.anime_timer_ms,
+            tooltip: self.tooltip.clone(), cbg: self.cbg.clone(), anime_timer_ms: self.anime_timer_ms,
             asset_version: self.current_asset_version(), asset_base_url: ASSET_BASE_URL, pending_input: self.pending(),
             running: matches!(self.outcome, Some(RunOutcome::Await { .. } | RunOutcome::StepLimitReached { .. })),
             quit: self.quit, error: self.error.clone(), warnings: self.warnings.clone(),
+            bg_images: self.process.as_ref().map(|p| p.console().bg_images().to_vec()).unwrap_or_default(),
+            html_island: self.process.as_ref().map(|p| p.console().html_island().to_vec()).unwrap_or_default(),
         }
     }
 
@@ -421,7 +430,7 @@ impl AppSession {
             Ok(mut game) => {
                 self.warnings.extend(game.diag.drain());
                 let mut console = HeadlessConsole::new();
-                self.tooltip = Some(*console.tooltip());
+                self.tooltip = Some(console.tooltip().clone());
                 if let Err(error) = self.macros.load_from_file(&macro_path, game.config.use_language) {
                     self.warnings.push(Warning { message: error.to_string(), position: None, level: emuera_core::WarningLevel::Warn });
                 }
@@ -454,7 +463,7 @@ impl AppSession {
             match event {
                 FrontendEvent::SetAnimeTimer(ms) => self.anime_timer_ms = *ms,
                 FrontendEvent::SetBgColor(color) => self.bg_color = Some(*color),
-                FrontendEvent::SetTooltipStyle(style) => self.tooltip = Some(*style),
+                FrontendEvent::SetTooltipStyle(style) => self.tooltip = Some(style.clone()),
                 FrontendEvent::UpdateCbg(cbg) => self.cbg = cbg.clone(),
                 _ => {}
             }
@@ -666,14 +675,14 @@ impl AppSession {
             1 => {
                 let cbg_hit = self.process.as_ref().map_or(-1, |p| p.cbg_hit_test(px as i32, py_top as i32, height));
                 InputResponse::MouseKey {
-                    result0: 1, result1: key_or_button, result2: px, result3: py_bottom, result4: i64::from(cbg_hit),
+                    result0: 1, result1: key_or_button, result2: px, result3: py_bottom, result4: i64::from(cbg_hit), result5: 0, results: None,
                 }
             }
             2 => InputResponse::MouseKey {
-                result0: 2, result1: key_or_button, result2: px, result3: py_bottom, result4: 0,
+                result0: 2, result1: key_or_button, result2: px, result3: py_bottom, result4: 0, result5: 0, results: None,
             },
             3 => InputResponse::MouseKey {
-                result0: 3, result1: key_or_button, result2: key_or_button | modifiers.unwrap_or(0), result3: 0, result4: 0,
+                result0: 3, result1: key_or_button, result2: key_or_button | modifiers.unwrap_or(0), result3: 0, result4: 0, result5: 0, results: None,
             },
             _ => return self.batch(true, Some("不正なプリミティブ入力種別です。".into())),
         };
@@ -721,6 +730,8 @@ impl AppSession {
         console.set_client_size(width, height);
         if let Some(active) = input.is_active { console.set_active(active); }
         if let Some(skip) = input.mes_skip { console.set_messkip(skip); }
+        if let Some(text) = input.text_box { console.set_text_box_from_host(text); }
+        if let Some(text) = input.hovered_button { console.set_hovered_button(text); }
         if let (Some(vk), Some(down)) = (input.vk, input.key_down) { console.set_key_state(vk, down); }
         HostState { cbg_hit: process.cbg_hit_test(mx, my_top, height) }
     }
@@ -842,7 +853,7 @@ fn parse_single_response(request: &InputRequest, text: String) -> SessionResult<
             Err(_) if text.trim().is_empty() && request.has_def_value => InputResponse::Int(request.def_int_value),
             Err(_) => return Err("整数を入力してください。".into()),
         },
-        InputType::StrValue => InputResponse::Str(text),
+        InputType::StrValue | InputType::StrButton => InputResponse::Str(text),
         InputType::AnyValue => parsed.map(InputResponse::Int).unwrap_or(InputResponse::Str(text)),
         InputType::PrimitiveMouseKey => return Err("プリミティブ入力待ちです。".into()),
     })

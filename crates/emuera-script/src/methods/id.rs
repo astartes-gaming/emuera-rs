@@ -354,6 +354,11 @@ define_builtin_methods! {
     (DtSelect, "DT_SELECT", Int, false, true),
     (DtToXml, "DT_TOXML", Str, false, true),
     (DtFromXml, "DT_FROMXML", Int, false, true),
+    (MouseB, "MOUSEB", Str, false, false),
+    (GetTextBox, "GETTEXTBOX", Str, false, false),
+    (SetTextBox, "SETTEXTBOX", Int, false, false),
+    (FlowInput, "FLOWINPUT", Int, false, false),
+    (FlowInputs, "FLOWINPUTS", Int, false, false),
 }
 
 #[cfg(test)]
@@ -365,6 +370,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 249);
+        assert_eq!(BUILTIN_METHODS.len(), 254);
     }
 }

@@ -98,13 +98,119 @@ impl Default for ConsoleConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MixedNum {
+    pub num: i32,
+    pub is_px: bool,
+}
+
+impl MixedNum {
+    pub fn parse(s: &str) -> Result<Self, emuera_core::EmueraError> {
+        let s = s.trim();
+        let px_prefix = s.strip_suffix(['x', 'X']).and_then(|s| s.strip_suffix(['p', 'P']));
+        let is_px = px_prefix.is_some();
+        let number = px_prefix.unwrap_or(s).trim();
+        let num = number.parse().map_err(|_| emuera_core::EmueraError::code(
+            format!("Invalid mixed number: {s}"),
+        ))?;
+        Ok(Self { num, is_px })
+    }
+
+    pub fn resolve_px(self, font_size: i32) -> i32 {
+        if self.is_px {
+            self.num
+        } else {
+            (i64::from(self.num) * i64::from(font_size) / 100)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+    }
+
+    pub fn resolve_px_f32(self, font_size: i32) -> f32 {
+        if self.is_px {
+            self.num as f32
+        } else {
+            (self.num as f32 * font_size as f32) / 100.0
+        }
+    }
+}
+
+impl std::fmt::Display for MixedNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.num, if self.is_px { "px" } else { "" })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BoxSides<T> {
+    pub top: T,
+    pub right: T,
+    pub bottom: T,
+    pub left: T,
+}
+
+impl<T: Clone> BoxSides<T> {
+    pub fn parse_with<F>(raw: &str, mut parse_elem: F) -> Result<Self, emuera_core::EmueraError>
+    where
+        F: FnMut(&str) -> Result<T, emuera_core::EmueraError>,
+    {
+        let mut tokens = raw.split(',').map(str::trim);
+        let mut values = Vec::new();
+        for token in tokens.by_ref().take(4) {
+            if token.is_empty() {
+                return Err(emuera_core::EmueraError::code("Empty box side"));
+            }
+            values.push(parse_elem(token)?);
+        }
+        if tokens.next().is_some() {
+            return Err(emuera_core::EmueraError::code("Too many box sides"));
+        }
+        let (top, right, bottom, left) = match values.as_slice() {
+            [a] => (a, a, a, a),
+            [v, h] => (v, h, v, h),
+            [t, h, b] => (t, h, b, h),
+            [t, r, b, l] => (t, r, b, l),
+            _ => return Err(emuera_core::EmueraError::code("Missing box sides")),
+        };
+        Ok(Self {
+            top: top.clone(), right: right.clone(), bottom: bottom.clone(), left: left.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DivDisplayMode {
+    #[default]
+    Relative,
+    Absolute,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StyledBoxModel {
+    pub margin: BoxSides<MixedNum>,
+    pub padding: BoxSides<MixedNum>,
+    pub border_width: BoxSides<MixedNum>,
+    pub border_radius: BoxSides<MixedNum>,
+    pub border_color: BoxSides<Option<RgbColor>>,
+    pub background_color: Option<RgbColor>,
+}
+
 /// Tooltip appearance (`duration_ms == 0` uses the platform default per `EmueraConsole.cs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TooltipSettings {
     pub fore_color: RgbColor,
     pub back_color: RgbColor,
     pub delay_ms: i32,
     pub duration_ms: i32,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub font_name: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<i32>,
+    #[serde(default)]
+    pub format: i32,
+    #[serde(default)]
+    pub img_mode: bool,
 }
 
 impl Default for TooltipSettings {
@@ -114,6 +220,11 @@ impl Default for TooltipSettings {
             back_color: RgbColor::new(255, 255, 225),
             delay_ms: 500,
             duration_ms: 0,
+            custom: false,
+            font_name: None,
+            font_size: None,
+            format: 0,
+            img_mode: false,
         }
     }
 }
@@ -253,4 +364,45 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<ConsoleConfig>(&json).unwrap(), cfg);
     }
+    #[test]
+    fn mixed_number_units_and_limits() {
+        let px = MixedNum::parse(" -50PX ").unwrap();
+        assert_eq!(px, MixedNum { num: -50, is_px: true });
+        assert_eq!(px.resolve_px(20), -50);
+        let fractional = MixedNum::parse("-7").unwrap();
+        assert_eq!(fractional.resolve_px(20), -1);
+        assert_eq!(fractional.resolve_px_f32(20), -1.4);
+        for raw in ["", "px", "12.5px", "2147483648", "aPX", "\u{ff11}\u{ff12}"] {
+            assert!(MixedNum::parse(raw).is_err(), "{raw:?}");
+        }
+        for num in [i32::MIN, i32::MAX] {
+            assert_eq!(MixedNum { num, is_px: false }.resolve_px(i32::MAX), num);
+        }
+    }
+
+    #[test]
+    fn box_sides_expansion_and_validation() {
+        for (raw, expected) in [
+            ("1", [1, 1, 1, 1]), ("1, 2", [1, 2, 1, 2]),
+            ("1,2,3", [1, 2, 3, 2]), ("1,2,3,4", [1, 2, 3, 4]),
+        ] {
+            let b = BoxSides::parse_with(raw, MixedNum::parse).unwrap();
+            assert_eq!([b.top, b.right, b.bottom, b.left].map(|n| n.num), expected);
+        }
+        for raw in ["", "1,", "1,2,3,4,5", "1,w"] {
+            assert!(BoxSides::parse_with(raw, MixedNum::parse).is_err(), "{raw:?}");
+        }
+        let strings = BoxSides::parse_with("a, b", |s| Ok(s.to_owned())).unwrap();
+        assert_eq!(strings.left, "b");
+    }
+
+    #[test]
+    fn tooltip_extensions_default_for_legacy_json() {
+        let mut old = serde_json::to_value(TooltipSettings::default()).unwrap();
+        for key in ["custom", "font_name", "font_size", "format", "img_mode"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(serde_json::from_value::<TooltipSettings>(old).unwrap(), TooltipSettings::default());
+    }
+
 }

@@ -4,6 +4,7 @@
 import {
   createConsoleState, stateFromSnapshot, applyFrontendEvents, extractPlainLog,
   createLineRenderer, renderCbg, rgbCss, buttonInputText, cbgButtonTooltip,
+  renderBgImages, renderHtmlIsland,
 } from "./renderer.mjs";
 import { InputHistory, createMacroController, resolveMacroKey } from "./macros.mjs";
 import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog, showLlmDialog, showRemoteConfirmDialog } from "./dialogs.mjs";
@@ -1071,7 +1072,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       doc, assetBaseUrl: st.assetBaseUrl, assetVersion: st.assetVersion,
       tickMs: c.animeTimerMs > 0 ? ctrl.tickMs : 0,
       lineHeight: snap.line_height, focusColor: rgbCss(snap.focus_color, "#ff0"),
+      fontSize: snap.font_size,
       cbgHit: st.cbgHit,
+      // EM+EE MOUSEB: tell the runtime which button is under the mouse.
+      onButtonHover: (b, on) => ctrl.updateHostInput({ hovered_button: on ? buttonInputText(b) : "" }),
       onButtonClick: (b, e) => {
         if (e.button === 0) {
           e.stopPropagation();
@@ -1104,6 +1108,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       if (grew && !wasBottom) jumpBtn.classList.add("has-new");
       if (!searchBar.classList.contains("hidden")) runSearch({ keepIndex: true, scroll: false });
     }
+    renderEmLayers(c, ctx);
     renderAsyncStream();
     if (wasBottom) snapBottom();
     else updateBacklogUi();
@@ -1119,6 +1124,29 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   function placeholderFor(p) {
     const t = { EnterKey: "Enter で続行", AnyKey: "任意のキー", IntValue: "数値を入力", IntButton: "数値を入力", StrValue: "文字列を入力", AnyValue: "入力", PrimitiveMouseKey: "マウス/キー入力待ち", Void: "" }[p.input_type] ?? "";
     return p.one_input ? `${t} (1文字)` : t;
+  }
+
+  // EM+EE layers: SETBGIMAGE backgrounds, HTML_PRINT_ISLAND overlay, SETTEXTBOX, tooltip font.
+  let lastBgImages = null;
+  let lastIsland = null;
+  let lastTextBoxVersion = 0;
+  function renderEmLayers(c, ctx) {
+    if (c.bgImages !== lastBgImages) {
+      lastBgImages = c.bgImages;
+      renderBgImages(doc, $("bg-images"), c.bgImages ?? [], ctx);
+    }
+    if (c.htmlIsland !== lastIsland) {
+      lastIsland = c.htmlIsland;
+      renderHtmlIsland(doc, $("html-island"), c.htmlIsland ?? [], ctx);
+    }
+    if ((c.textBoxVersion ?? 0) !== lastTextBoxVersion) {
+      lastTextBoxVersion = c.textBoxVersion ?? 0;
+      input.value = c.textBox ?? "";
+      lastLength = input.value.length;
+    }
+    const tip = c.tooltip ?? {};
+    tooltipEl.style.fontFamily = tip.font_name ? `"${String(tip.font_name).replace(/["\\]/g, "")}", var(--ui-font)` : "";
+    tooltipEl.style.fontSize = tip.font_size > 0 ? `${tip.font_size}px` : "";
   }
 
   function renderChip() {
@@ -1478,6 +1506,8 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (p) { input.value = ""; lastLength = 0; p.catch(() => {}); } else lastLength = Math.min(lastLength, input.value.length);
   }
   input.addEventListener("input", (e) => {
+    // EM+EE GETTEXTBOX reads the live input-box contents.
+    ctrl.updateHostInput({ text_box: input.value });
     if (e.isComposing || composing) return;
     afterInput();
   });
