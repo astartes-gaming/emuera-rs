@@ -606,6 +606,41 @@ fn load_single_source(
                     );
                     continue;
                 };
+                if matches!(code, FunctionCode::VARI | FunctionCode::VARS) {
+                    // EM+EE dynamic variable: register like `#DIM(S) DYNAMIC ...` so later lines of
+                    // the function resolve the name.
+                    let dim = vari_as_dim(code == FunctionCode::VARS, &raw_arg);
+                    let parsed = {
+                        let fl = program.get_label(label_id);
+                        let mut eval_ctx = EvalContext {
+                            config,
+                            replace,
+                            constant,
+                            vars,
+                            rng: &mut rng,
+                            idents,
+                            diag,
+                            console: &mut console,
+                            user_methods: None,
+                            current_function_key: Some(fl.key.clone()),
+                            private_var_defs: Some(&fl.private_vars),
+                            game_dir: None,
+                            position: Some(pos.clone()),
+                        };
+                        parse_sharp_line(&dim, &mut eval_ctx, opts.debug_mode)
+                    };
+                    match parsed {
+                        Ok(dir) => apply_sharp_directive(
+                            program.get_label_mut(label_id),
+                            dir,
+                            diag,
+                            &pos,
+                            idents,
+                            config.check_duplicate_identifier.then_some(constant),
+                        ),
+                        Err(e) => diag.warn(e.to_string(), Some(pos.clone()), WarningLevel::Error),
+                    }
+                }
                 program.get_label_mut(label_id).lines.push(LogicalLine {
                     position: pos,
                     kind: LineKind::Instruction(Box::new(InstructionNode::new(code, raw_arg))),
@@ -817,6 +852,21 @@ fn apply_sharp_directive(
             fl.private_vars.insert(key, def);
         }
     }
+}
+
+/// `VARI X = 1` → `DIM DYNAMIC X = 1`; `VARI X, 3` → `DIM DYNAMIC X, 4`.
+/// The EM+EE reference sample declares `VARI INTEGER, 3` and then writes `INTEGER:3`, so the
+/// array length is the given size + 1.
+fn vari_as_dim(is_str: bool, raw_arg: &str) -> String {
+    let kw = if is_str { "DIMS" } else { "DIM" };
+    let arg = raw_arg.trim();
+    if !arg.contains('=')
+        && let Some((name, size)) = arg.rsplit_once(',')
+        && let Ok(n) = size.trim().parse::<i64>()
+    {
+        return format!("{kw} DYNAMIC {}, {}", name.trim(), n + 1);
+    }
+    format!("{kw} DYNAMIC {arg}")
 }
 
 fn warn_erd_identifier_duplicate(
@@ -2373,6 +2423,9 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
         InstructionArg::OptInt(Some(e))
         | InstructionArg::OptStr(Some(e))
         | InstructionArg::ReturnF(Some(e)) => collect_expr_user_calls(e, out),
+        InstructionArg::OutputLog { file, hide_info } => {
+            file.iter().chain(hide_info.iter()).for_each(|e| collect_expr_user_calls(e, out));
+        }
         InstructionArg::OptInt(None)
         | InstructionArg::OptionalVar(_)
         | InstructionArg::OptStr(None)

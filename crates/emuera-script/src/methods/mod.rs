@@ -2,6 +2,7 @@ pub mod chara;
 pub mod id;
 pub mod math;
 pub mod runtime_bridge;
+pub mod reflect;
 pub mod string;
 pub mod system;
 
@@ -120,6 +121,7 @@ pub fn check_builtin_args(
         | BuiltinMethodId::SaveText
         | BuiltinMethodId::LoadText => system::check_args(id, name, args),
 
+        id if reflect::handles(id) => reflect::check_args(id, name, args),
         _ => runtime_bridge::check_args(id, name, args),
     }
 }
@@ -230,6 +232,7 @@ pub fn eval_builtin(
         | BuiltinMethodId::SaveText
         | BuiltinMethodId::LoadText => system::eval(id, args, ctx),
 
+        id if reflect::handles(id) => reflect::eval(id, args, ctx),
         _ => runtime_bridge::eval(id, args, ctx),
     }
 }

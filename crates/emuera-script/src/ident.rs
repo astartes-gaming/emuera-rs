@@ -255,6 +255,16 @@ const BUILTIN_INSTRUCTIONS: &[&str] = &[
     "CALLF",
     "CALLFORMF",
     "RESTART",
+    "QUIT_AND_RESTART",
+    "FORCE_QUIT",
+    "FORCE_QUIT_AND_RESTART",
+    "FORCE_BEGIN",
+    "TRYCALLF",
+    "TRYCALLFORMF",
+    "VARI",
+    "VARS",
+    "UPDATECHECK",
+    "CALLSHARP",
     "GOTO",
     "TRYGOTO",
     "GOTOFORM",
@@ -471,6 +481,29 @@ impl IdentifierDictionary {
 
     pub fn use_macro(&self) -> bool {
         !self.macros.is_empty()
+    }
+
+    /// Names of user-defined global and character variables (`#DIM` / `#DIMS` in ERH), sorted.
+    pub fn user_var_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .user_global_vars
+            .values()
+            .map(|d| d.name.clone())
+            .chain(self.user_chara_vars.values().map(|(_, d)| d.name.clone()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `#DEFINE` macro names, sorted.
+    pub fn macro_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.macros.values().map(|m| m.keyword.clone()).collect();
+        names.sort();
+        names
+    }
+
+    pub fn has_macro(&self, name: &str) -> bool {
+        self.get_macro(name).is_some()
     }
 
     pub fn macro_count(&self) -> usize {

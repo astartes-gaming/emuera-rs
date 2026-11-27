@@ -283,13 +283,38 @@ impl VirtualConsole {
             return Ok(());
         }
         self.print_flush(false);
-        let lines = html::html_to_display_lines_with_sprites(
+        let mut lines = html::html_to_display_lines_with_sprites(
             html,
             self.measure.as_ref(),
             &self.config,
             self.generation,
             sprites,
         )?;
+        let starts: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.is_logical_line.then_some(i))
+            .collect();
+        if let [start] = starts.as_slice() {
+            lines[*start].raw_html = Some(html.to_owned());
+        } else {
+            for (i, &start) in starts.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(lines.len());
+                let mut logical = lines[start].clone();
+                logical.buttons.extend(
+                    lines[start + 1..end]
+                        .iter()
+                        .flat_map(|line| line.buttons.iter().cloned()),
+                );
+                let needs_wrapper = logical.align != DisplayLineAlignment::Left
+                    || logical.buttons.iter().any(|button| button.point_x_locked);
+                lines[start].raw_html = Some(html::display_lines_to_html(
+                    std::slice::from_ref(&logical),
+                    needs_wrapper,
+                    &self.config,
+                ));
+            }
+        }
         self.push_lines(lines);
         Ok(())
     }
@@ -480,6 +505,81 @@ impl VirtualConsole {
             .iter()
             .filter(|l| l.line_no == line_no)
             .collect()
+    }
+
+    /// GETDISPLAYLINE uses the original forward logical line number.
+    pub fn get_display_line(&self, line_no: i64) -> String {
+        if !(0..self.logical_line_count).contains(&line_no) {
+            return String::new();
+        }
+        let mut lines = self
+            .lines
+            .iter()
+            .filter(|line| i64::from(line.line_no) == line_no);
+        let Some(first) = lines.next() else {
+            return String::new();
+        };
+        if let Some(raw_html) = &first.raw_html {
+            return raw_html.clone();
+        }
+        std::iter::once(first)
+            .chain(lines)
+            .map(DisplayLine::to_plain_text)
+            .collect()
+    }
+
+    /// Measures the first rendered HTML line.
+    pub fn html_string_len(
+        &self,
+        html: &str,
+        return_pixel: bool,
+        sprites: Option<&dyn SpriteLookup>,
+    ) -> Result<i64, EmueraError> {
+        html::html_string_len(
+            html,
+            return_pixel,
+            self.measure.as_ref(),
+            &self.config,
+            sprites,
+        )
+    }
+
+    /// Counts the HTML lines rendered within the given width.
+    pub fn html_string_lines(
+        &self,
+        html: &str,
+        width_half_chars: i64,
+        sprites: Option<&dyn SpriteLookup>,
+    ) -> Result<i64, EmueraError> {
+        Ok(html::html_split_to_width(
+            html,
+            width_half_chars,
+            self.measure.as_ref(),
+            &self.config,
+            sprites,
+        )?
+        .len() as i64)
+    }
+
+    /// Returns the zero-based rendered HTML fragment at the given width.
+    pub fn html_sub_string(
+        &self,
+        html: &str,
+        width_half_chars: i64,
+        line_no: i64,
+        sprites: Option<&dyn SpriteLookup>,
+    ) -> Result<String, EmueraError> {
+        let lines = html::html_split_to_width(
+            html,
+            width_half_chars,
+            self.measure.as_ref(),
+            &self.config,
+            sprites,
+        )?;
+        Ok(usize::try_from(line_no)
+            .ok()
+            .and_then(|index| lines.into_iter().nth(index))
+            .unwrap_or_default())
     }
 
     /// Pops and returns the last logical line (with its wrapped continuations).
@@ -722,6 +822,32 @@ impl VirtualConsole {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         Ok(std::fs::write(path, bytes).is_ok())
+    }
+
+    /// Writes the EM+EE log as UTF-8 with BOM and an optional variant header.
+    pub fn output_log_emee(
+        &self,
+        path: &Path,
+        hide_info: bool,
+        variant_info: Option<&str>,
+    ) -> Result<bool, EmueraError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return Ok(false);
+        }
+        let mut text = String::from('\u{feff}');
+        if !hide_info
+            && let Some(info) = variant_info.filter(|info| !info.trim().is_empty())
+        {
+            text.push_str(info);
+            text.push_str("\r\n");
+        }
+        for line in &self.lines {
+            text.push_str(&line.to_plain_text());
+            text.push_str("\r\n");
+        }
+        Ok(std::fs::write(path, text).is_ok())
     }
 
     /// Plain text of every displayed logical line (continuations joined).
@@ -1101,6 +1227,34 @@ mod tests {
         assert!(!s.color_changed);
         assert_eq!(s.button_color, c.config().focus_color);
         assert_eq!(s.font_style, FontStyleFlags::BOLD);
+    }
+
+    #[test]
+    fn output_log_emee_writes_utf8_bom_and_optional_header() {
+        let mut c = console_with(|cfg| {
+            cfg.drawable_width = 40;
+            cfg.font_size = 20;
+        });
+        c.print("abcde");
+        c.new_line();
+        c.print("pending");
+
+        let dir = std::env::temp_dir().join(format!("emuera_emee_log_{}", std::process::id()));
+        let path = dir.join("output.txt");
+        for (hide_info, info, expected) in [
+            (false, Some("EM+EE \u{2605}"), "EM+EE \u{2605}\r\nabcd\r\ne\r\n"),
+            (true, Some("EM+EE"), "abcd\r\ne\r\n"),
+            (false, Some(" \t"), "abcd\r\ne\r\n"),
+            (false, None, "abcd\r\ne\r\n"),
+        ] {
+            assert!(c.output_log_emee(&path, hide_info, info).unwrap());
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+            assert_eq!(&bytes[3..], expected.as_bytes());
+        }
+        assert!(!c.output_log_emee(&path.join("blocked.txt"), false, None).unwrap());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

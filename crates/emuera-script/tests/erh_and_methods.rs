@@ -722,7 +722,10 @@ fn savetext_loadtext_argument_checks() {
     assert!(env.eval("LOADTEXT()").is_err());
     assert!(env.eval("LOADTEXT(1, , 1)").is_err());
     assert!(env.eval("LOADTEXT(1, 0, 0, 0)").is_err());
-    assert!(env.eval("LOADTEXT(\"x\")").is_err());
+    // EM+EE: a string names a file relative to the game folder; one without a ValidExtension
+    // extension is refused with an empty result instead of a type error.
+    assert_eq!(env.eval("LOADTEXT(\"x\")").unwrap(), Value::Str(String::new()));
+    assert!(env.eval("LOADTEXT(\"../x.txt\")").is_ok_and(|v| v == Value::Str(String::new())));
     assert!(env.eval("FIND_CHARADATA(1)").is_err());
     assert!(env.eval("FIND_CHARADATA(\"a\", \"b\")").is_err());
     // Valid arities pass check_args; with no bridge invoker the failure is a runtime one.

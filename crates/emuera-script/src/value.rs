@@ -80,6 +80,41 @@ pub trait ConsoleQuery {
     fn line_count(&self) -> i64 {
         0
     }
+    /// EM+EE `GETDISPLAYLINE`: plain text of display line `line_no` (empty when out of range).
+    fn display_line(&self, _line_no: i64) -> String {
+        String::new()
+    }
+    /// EM+EE `HTML_STRINGLEN`: width of the first printed line, in half-width columns or pixels.
+    fn html_string_len(&self, html: &str, pixel: bool, config: &Config) -> i64 {
+        let cols = emuera_core::strlen_lang(&crate::methods::string::html_plain_text(html), config.use_language) as i64;
+        if pixel { cols * i64::from(config.font_size.max(1)) / 2 } else { cols }
+    }
+    /// EM+EE `HTML_STRINGLINES`: number of lines when wrapped at `width` half-width columns.
+    fn html_string_lines(&self, html: &str, width: i64, config: &Config) -> i64 {
+        let (mut lines, mut rest) = (0, html.to_owned());
+        loop {
+            lines += 1;
+            let (_, tail) = self.html_substring(&rest, width, config);
+            if tail.is_empty() || tail == rest {
+                return lines;
+            }
+            rest = tail;
+        }
+    }
+    /// EM+EE `HTML_SUBSTRING`: splits the printed text at `width` half-width columns.
+    fn html_substring(&self, html: &str, width: i64, config: &Config) -> (String, String) {
+        let plain = crate::methods::string::html_plain_text(html);
+        let mut used = 0usize;
+        let limit = width.max(0) as usize;
+        for (i, ch) in plain.char_indices() {
+            let w = emuera_core::strlen_lang(ch.encode_utf8(&mut [0; 4]), config.use_language);
+            if used + w > limit {
+                return (plain[..i].to_owned(), plain[i..].to_owned());
+            }
+            used += w;
+        }
+        (plain, String::new())
+    }
     fn is_timeout(&self) -> i64 {
         0
     }
@@ -385,6 +420,23 @@ pub enum GraphicsCall {
 
 /// Bridge trait for Phase 3/4 `#FUNCTION`/`#FUNCTIONS` calls and function-scoped private `#DIM` vars.
 pub trait UserMethodInvoker {
+    /// EM+EE `EXISTFUNCTION`: 0 = none / built-in, 1 = normal function, 2 = `#FUNCTION`, 3 = `#FUNCTIONS`.
+    fn function_kind(&self, _name: &str, _ignore_case: bool) -> i64 {
+        0
+    }
+    /// EM+EE `ENUMFUNC*`: names of every non-event and event function defined in ERB.
+    fn function_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Folder holding the game (Emuera.exe's folder): base of EM+EE relative file paths.
+    fn exe_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+    /// EM+EE `GETDOINGFUNCTION`: name of the function currently executing.
+    fn doing_function(&self) -> String {
+        String::new()
+    }
+
     fn call_user_method(
         &mut self,
         name: &str,

@@ -1683,3 +1683,144 @@ fn em_ee_hash_subdirectory_wins_function_override_and_loads_its_header_first() {
     assert_eq!(flags(&process, 2), [7, 7]);
 }
 
+#[test]
+fn em_ee_phase2_reflection_and_dynamic_variable_methods() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF EXISTFUNCTION("NOPE") != 0 || EXISTFUNCTION("HELPER") != 1 || EXISTFUNCTION("FN_I") != 2 || EXISTFUNCTION("FN_S") != 3
+    THROW EXISTFUNCTION kinds
+SIF EXISTFUNCTION("helper") != 0 || EXISTFUNCTION("helper", 1) != 1 || EXISTFUNCTION("STRLENS") != 0
+    THROW EXISTFUNCTION case / builtin
+SIF EXISTMETH("FN_I") != 1 || EXISTMETH("FN_S") != 2 || EXISTMETH("HELPER") != 0
+    THROW EXISTMETH
+SIF GETMETH("FN_I", -1, 20) != 21 || GETMETH("MISSING", -7) != -7 || GETMETHS("FN_S", "d") != "fs" || GETMETHS("FN_I", "d") != "d"
+    THROW GETMETH
+SIF EXISTVAR("MYVAR") != (1 | 8) || EXISTVAR("MYSTR") != 2 || EXISTVAR("MYCONST") != (1 | 4) || EXISTVAR("NOPE") != 0 || EXISTVAR("FLAG") != 1
+    THROW EXISTVAR bits
+SIF ENUMFUNCBEGINSWITH("FN_") != 2 || RESULTS:0 != "FN_I" || RESULTS:1 != "FN_S" || ENUMFUNCENDSWITH("PER") != 1 || ENUMFUNCWITH("N_") != 2
+    THROW ENUMFUNC
+SIF ENUMVARBEGINSWITH("MY") != 4 || ENUMVARWITH("STR") != 1 || RESULTS:0 != "MYSTR"
+    THROW ENUMVAR
+SIF ENUMMACROWITH("MAC") != 1 || RESULTS:0 != "MYMAC" || ISDEFINED("MYMAC") != 1 || ISDEFINED("NOPE") != 0
+    THROW ENUMMACRO / ISDEFINED
+FLAG:3 = 42
+SIF GETVAR("FLAG:3") != 42 || GETVARS("MYSTR") != "init" || GETVAR("MYCONST") != 7
+    THROW GETVAR
+SIF SETVAR("FLAG:4", 9) != 1 || FLAG:4 != 9
+    THROW SETVAR int
+SETVAR "MYSTR", "changed"
+SIF MYSTR != "changed"
+    THROW SETVAR as instruction
+VARSETEX "MYVAR", 5
+SIF MYVAR:0:0 != 5 || MYVAR:2:3 != 5
+    THROW VARSETEX all dims
+VARSETEX "MYVAR:1:0", 8, 0, 1, 3
+SIF MYVAR:1:0 != 5 || MYVAR:1:1 != 8 || MYVAR:1:2 != 8 || MYVAR:1:3 != 5 || MYVAR:0:1 != 5
+    THROW VARSETEX range
+SIF REGEXPMATCH("a1b22c333", "[0-9]+") != 3
+    THROW REGEXPMATCH count
+SIF REGEXPMATCH("k=v; x=y", "([a-z])=([a-z])", 1) != 2 || RESULT:1 != 3 || RESULTS:0 != "k=v" || RESULTS:2 != "v" || RESULTS:4 != "x"
+    THROW REGEXPMATCH output
+SIF REGEXPMATCH("ab", "(a)(b)", FLAG:5, MYARR) != 1 || FLAG:5 != 3 || MYARR:1 != "a" || MYARR:2 != "b"
+    THROW REGEXPMATCH ref
+SIF EXISTFILE("csv/TRAIN.CSV") != 1 || EXISTFILE("csv/NONE.CSV") != 0 || EXISTFILE("../x") != 0
+    THROW EXISTFILE
+SIF ENUMFILES("csv", "CHARA*.CSV") != 2 || ENUMFILES("csv") != 4 || ENUMFILES("..") != 0
+    THROW ENUMFILES
+SIF GETDOINGFUNCTION() != "SYSTEM_TITLE" || GETMEMORYUSAGE() < 0 || CLEARMEMORY() != 0
+    THROW GETDOINGFUNCTION / memory
+CALL HELPER
+SIF HTML_STRINGLEN("<b>abc</b>") != 3 || HTML_STRINGLINES("abcdef", 4) != 2 || HTML_SUBSTRING("abcdef", 4) != "abcd" || RESULTS:1 != "ef"
+    THROW HTML_STRING*
+PRINTL first
+PRINTL second
+SIF GETDISPLAYLINE(LINECOUNT - 1) != "second" || GETDISPLAYLINE(-1) != "" || GETDISPLAYLINE(99999) != ""
+    THROW GETDISPLAYLINE
+QUIT
+@HELPER
+SIF GETDOINGFUNCTION() != "HELPER"
+    THROW GETDOINGFUNCTION in callee
+@FN_I(X)
+#FUNCTION
+RETURNF X + 1
+@FN_S
+#FUNCTIONS
+RETURNF "fs"
+"#,
+        "#DIM MYVAR, 3, 4\n#DIMS MYSTR = \"init\"\n#DIM CONST MYCONST = 7\n#DIMS MYARR, 5\n#DEFINE MYMAC 1\n",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn em_ee_phase2_flow_and_dynamic_variable_instructions() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+TRYCALLF NOT_DEFINED
+TRYCALLFORMF NOT_%"DEFINED"%
+TRYCALLF FN_SET(5)
+SIF FLAG:0 != 5
+    THROW TRYCALLF did not call an existing #FUNCTION
+VARS QUESTION = "answer"
+VARI ANSWER = 42
+VARI INTEGER, 3
+REPEAT 4
+    INTEGER:COUNT = COUNT * 14
+REND
+SIF QUESTION != "answer" || ANSWER != 42 || INTEGER:3 != 42
+    THROW VARI/VARS
+UPDATECHECK
+SIF RESULT != 3
+    THROW UPDATECHECK offline result
+FORCE_BEGIN FIRST
+@EVENTFIRST
+FLAG:1 = 1
+QUIT_AND_RESTART
+@FN_SET(X)
+#FUNCTION
+FLAG:0 = X
+RETURNF 0
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 2), [5, 1]);
+    assert!(process.restart_requested(), "QUIT_AND_RESTART asks the host to reboot");
+}
+
+#[test]
+fn em_ee_phase2_callsharp_is_reported_as_unsupported() {
+    let (_root, _saves, mut process) = fixture("@SYSTEM_TITLE\nCALLSHARP Plugin.Main\nQUIT\n", "", false);
+    let err = process.run(1_000).unwrap_err();
+    assert!(err.to_string().contains("CALLSHARP"), "{err}");
+}
+
+#[test]
+fn em_ee_phase2_text_io_paths_and_outputlog_file_name() {
+    let (root, saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF SAVETEXT("hello", "notes/memo.txt") == 0
+    THROW SAVETEXT path
+SIF LOADTEXT("notes/memo.txt") != "hello"
+    THROW LOADTEXT path
+SIF SAVETEXT("x", "notes/evil.erb") != 0 || SAVETEXT("x", "../escape.txt") != 0 || LOADTEXT("../escape.txt") != ""
+    THROW SAVETEXT/LOADTEXT must refuse other extensions and parent folders
+SIF SAVETEXT("numbered", 3) == 0 || LOADTEXT(3) != "numbered"
+    THROW numbered text files still work
+PRINTL logged line
+OUTPUTLOG "logs/custom.log", 1
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert!(root.0.join("notes/memo.txt").is_file());
+    assert!(!root.0.join("notes/evil.erb").exists());
+    let log = fs::read(saves.0.join("logs/custom.log")).expect("OUTPUTLOG wrote the named file");
+    let utf16: Vec<u16> = log.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    let text = format!("{}{}", String::from_utf8_lossy(&log), String::from_utf16_lossy(&utf16));
+    assert!(text.contains("logged line"), "log content: {text:?}");
+}

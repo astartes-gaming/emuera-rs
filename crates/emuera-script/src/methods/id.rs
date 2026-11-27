@@ -231,6 +231,36 @@ define_builtin_methods! {
     (IsActive, "ISACTIVE", Int, false, false),
     (SaveText, "SAVETEXT", Int, false, false),
     (LoadText, "LOADTEXT", Str, false, false),
+    // EM+EE Phase 2 (methods/reflect.rs)
+    (ExistFunction, "EXISTFUNCTION", Int, false, false),
+    (ExistMeth, "EXISTMETH", Int, false, false),
+    (GetMeth, "GETMETH", Int, false, false),
+    (GetMethS, "GETMETHS", Str, false, false),
+    (ExistVar, "EXISTVAR", Int, false, false),
+    (EnumFuncBeginsWith, "ENUMFUNCBEGINSWITH", Int, false, false),
+    (EnumFuncEndsWith, "ENUMFUNCENDSWITH", Int, false, false),
+    (EnumFuncWith, "ENUMFUNCWITH", Int, false, false),
+    (EnumVarBeginsWith, "ENUMVARBEGINSWITH", Int, false, false),
+    (EnumVarEndsWith, "ENUMVARENDSWITH", Int, false, false),
+    (EnumVarWith, "ENUMVARWITH", Int, false, false),
+    (EnumMacroBeginsWith, "ENUMMACROBEGINSWITH", Int, false, false),
+    (EnumMacroEndsWith, "ENUMMACROENDSWITH", Int, false, false),
+    (EnumMacroWith, "ENUMMACROWITH", Int, false, false),
+    (IsDefined, "ISDEFINED", Int, false, false),
+    (GetVar, "GETVAR", Int, false, false),
+    (GetVarS, "GETVARS", Str, false, false),
+    (SetVar, "SETVAR", Int, false, false),
+    (VarSetEx, "VARSETEX", Int, false, false),
+    (RegExpMatch, "REGEXPMATCH", Int, false, false),
+    (EnumFiles, "ENUMFILES", Int, false, false),
+    (ExistFile, "EXISTFILE", Int, false, false),
+    (GetMemoryUsage, "GETMEMORYUSAGE", Int, false, false),
+    (ClearMemory, "CLEARMEMORY", Int, false, false),
+    (GetDoingFunction, "GETDOINGFUNCTION", Str, false, false),
+    (GetDisplayLine, "GETDISPLAYLINE", Str, false, false),
+    (HtmlStringLen, "HTML_STRINGLEN", Int, false, false),
+    (HtmlStringLines, "HTML_STRINGLINES", Int, false, false),
+    (HtmlSubString, "HTML_SUBSTRING", Str, false, false),
     (GCreated, "GCREATED", Int, false, false),
     (GWidth, "GWIDTH", Int, false, false),
     (GHeight, "GHEIGHT", Int, false, false),
@@ -283,6 +313,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 168);
+        assert_eq!(BUILTIN_METHODS.len(), 197);
     }
 }

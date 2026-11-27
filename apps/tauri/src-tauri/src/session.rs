@@ -515,7 +515,30 @@ impl AppSession {
                 self.advance_epoch();
             }
         }
+        if self.quit && self.process.as_ref().is_some_and(Process::restart_requested) {
+            return self.reboot_batch();
+        }
         self.batch(false, self.error.clone())
+    }
+
+    /// Reboots the game and describes the fresh screen as frontend events (`@REBOOT`,
+    /// EM+EE `QUIT_AND_RESTART`).
+    fn reboot_batch(&mut self) -> StepBatch {
+        let snap = self.reboot_game();
+        let mut events = vec![
+            FrontendEvent::ClearDisplay,
+            FrontendEvent::SetTitle(snap.title),
+            FrontendEvent::SetBgColor(snap.bg_color),
+            FrontendEvent::UpdateCbg(snap.cbg),
+            FrontendEvent::SetAnimeTimer(snap.anime_timer_ms),
+        ];
+        if let Some(tip) = snap.tooltip {
+            events.push(FrontendEvent::SetTooltipStyle(tip));
+        }
+        if !snap.lines.is_empty() {
+            events.push(FrontendEvent::PrintLines(snap.lines));
+        }
+        self.batch_with_events(events, false, snap.error)
     }
 
     fn submit(&mut self, response: InputResponse, mes_skip: bool) -> StepBatch {
@@ -541,21 +564,7 @@ impl AppSession {
         let cmd = &text[1..];
         let trimmed = cmd.trim();
         if trimmed.eq_ignore_ascii_case("REBOOT") {
-            let snap = self.reboot_game();
-            let mut events = vec![
-                FrontendEvent::ClearDisplay,
-                FrontendEvent::SetTitle(snap.title),
-                FrontendEvent::SetBgColor(snap.bg_color),
-                FrontendEvent::UpdateCbg(snap.cbg),
-                FrontendEvent::SetAnimeTimer(snap.anime_timer_ms),
-            ];
-            if let Some(tip) = snap.tooltip {
-                events.push(FrontendEvent::SetTooltipStyle(tip));
-            }
-            if !snap.lines.is_empty() {
-                events.push(FrontendEvent::PrintLines(snap.lines));
-            }
-            return self.batch_with_events(events, false, snap.error);
+            return self.reboot_batch();
         }
         if trimmed.eq_ignore_ascii_case("OUTPUT") || trimmed.eq_ignore_ascii_case("OUTPUTLOG") {
             let err = self.storage_root().map(|r| r.join("emuera.log"))

@@ -1422,6 +1422,31 @@ pub fn build_instruction_arg(
             }
         }
         ArgKind::SpSet => build_set_arg(raw_arg, ctx, debug_mode),
+        ArgKind::SpOutputLog => {
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            let mut wc = LexicalAnalyzer::analyse(
+                &mut st,
+                LexEndWith::EoL,
+                LexAnalyzeFlag::NONE,
+                &opts,
+                ctx.idents,
+                Some((ctx.diag, ctx.position.as_ref())),
+            )?;
+            let mut args = if wc.eol() { Vec::new() } else { parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)? };
+            if args.len() > 2 {
+                return Err(EmueraError::code("OUTPUTLOGの引数が多すぎます"));
+            }
+            let hide_info = if args.len() == 2 { args.pop().flatten() } else { None };
+            let file = args.pop().flatten();
+            if file.as_ref().is_some_and(|e| e.value_type() != ValueType::Str) {
+                return Err(EmueraError::code("OUTPUTLOGの1番目の引数は文字列でなければなりません"));
+            }
+            if hide_info.as_ref().is_some_and(|e| e.value_type() != ValueType::Int) {
+                return Err(EmueraError::code("OUTPUTLOGの2番目の引数は整数でなければなりません"));
+            }
+            Ok(InstructionArg::OutputLog { file, hide_info })
+        }
         ArgKind::SpMethod => {
             let mut st = StringStream::new(raw_arg);
             let opts = lex_opts(ctx, debug_mode);

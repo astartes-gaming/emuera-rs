@@ -87,3 +87,30 @@
 - `cargo build -p emuera-tauri` 成功
 - `E:\AI_temp\Emuera1824+v24\era紅魔館protoNTR` および `E:\AI_temp\Emuera.NET 1824+v24+EMv18+EEv56+Rikaichan` への書き込みゼロ・回帰ゼロ
 
+---
+
+## 4. Phase 2 実施結果
+
+### 4.1 式中関数（`crates/emuera-script/src/methods/reflect.rs`、命令としても使用可）
+| 区分 | 関数 |
+|---|---|
+| 関数リフレクション | `EXISTFUNCTION`（0=なし/組込, 1=通常, 2=`#FUNCTION`, 3=`#FUNCTIONS`、第2引数非0で大文字小文字無視）, `EXISTMETH`, `GETMETH`, `GETMETHS`, `ENUMFUNCBEGINSWITH/ENDSWITH/WITH`, `GETDOINGFUNCTION` |
+| 変数・マクロ | `EXISTVAR`（整数1/文字列2/定数4/2次元8/3次元16 の OR）, `ENUMVAR*`, `ENUMMACRO*`, `ISDEFINED`, `GETVAR`, `GETVARS`, `SETVAR`, `VARSETEX` |
+| 文字列・ファイル | `REGEXPMATCH`（2/3/4 引数形式）, `ENUMFILES`, `EXISTFILE`（Emuera.exe 基準・`..` 拒否・`\` 区切り正規化・シンボリックリンク非追跡） |
+| 画面・メモリ | `GETDISPLAYLINE`, `HTML_STRINGLEN`, `HTML_STRINGLINES`, `HTML_SUBSTRING`（RESULTS:0/1）, `GETMEMORYUSAGE`（Windows はワーキングセット）, `CLEARMEMORY`（GC が無いため常に 0） |
+
+### 4.2 命令
+- `QUIT_AND_RESTART` / `FORCE_QUIT_AND_RESTART`: `Process::restart_requested()` を立てて終了し、Tauri セッションがゲームを再起動する。`FORCE_QUIT`: `QUIT` と同じ。
+- `FORCE_BEGIN`: `BEGIN` の実行可否チェックを省略。
+- `TRYCALLF` / `TRYCALLFORMF`: 呼び出し先が無ければ何もしない。
+- `VARI` / `VARS`: 読み込み時に関数ローカルの `#DIM(S) DYNAMIC` として登録（`VARI X, n` は公式サンプルに合わせ要素数 n+1）。実行時は何もしない。
+- `UPDATECHECK`: 通信しない。`ForbidUpdateCheck` なら 4、それ以外は 3。`CALLSHARP`: 実行時に未対応エラー。
+
+### 4.3 テキスト I/O 拡張
+- `SAVETEXT` / `LOADTEXT`: ファイル番号の位置に文字列を渡すと Emuera.exe 基準の相対パス。`..`・絶対パス・`ValidExtension` 外の拡張子は失敗（0 / 空文字列）。
+- `OUTPUTLOG [file][, hideInfo]`: サブフォルダ付きファイル名を許可（`..` は拒否）、第2引数非0でバージョン情報を省略。
+
+### 4.4 未対応・近似
+- `ARRAYMSORTEX`: 未実装（次フェーズ以降）。
+- `HTML_STRING*` は HTML をプレーンテキスト化した半角換算の近似（太字等の幅補正なし）。
+- `VARI`/`VARS` を同じ関数内で再実行しても値はリセットされない（関数呼び出し時のみ初期化）。

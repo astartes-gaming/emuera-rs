@@ -234,6 +234,17 @@ pub enum FunctionCode {
     CALLF,
     CALLFORMF,
     RESTART,
+    // EM+EE Phase 2
+    QUIT_AND_RESTART,
+    FORCE_QUIT,
+    FORCE_QUIT_AND_RESTART,
+    FORCE_BEGIN,
+    TRYCALLF,
+    TRYCALLFORMF,
+    VARI,
+    VARS,
+    UPDATECHECK,
+    CALLSHARP,
     GOTO,
     TRYGOTO,
     GOTOFORM,
@@ -372,6 +383,8 @@ pub enum ArgKind {
     SpPower,
     SpSet,
     SpMethod,
+    /// EM+EE `OUTPUTLOG [file][, hideInfo]`.
+    SpOutputLog,
     SpLlm,
 }
 
@@ -537,6 +550,8 @@ impl FunctionCode {
                 | Self::TRYCJUMPFORM
                 | Self::CALLF
                 | Self::CALLFORMF
+                | Self::TRYCALLF
+                | Self::TRYCALLFORMF
                 | Self::CALLEVENT
         )
     }
@@ -792,6 +807,16 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "CALLF" => FunctionCode::CALLF,
         "CALLFORMF" => FunctionCode::CALLFORMF,
         "RESTART" => FunctionCode::RESTART,
+        "QUIT_AND_RESTART" => FunctionCode::QUIT_AND_RESTART,
+        "FORCE_QUIT" => FunctionCode::FORCE_QUIT,
+        "FORCE_QUIT_AND_RESTART" => FunctionCode::FORCE_QUIT_AND_RESTART,
+        "FORCE_BEGIN" => FunctionCode::FORCE_BEGIN,
+        "TRYCALLF" => FunctionCode::TRYCALLF,
+        "TRYCALLFORMF" => FunctionCode::TRYCALLFORMF,
+        "VARI" => FunctionCode::VARI,
+        "VARS" => FunctionCode::VARS,
+        "UPDATECHECK" => FunctionCode::UPDATECHECK,
+        "CALLSHARP" => FunctionCode::CALLSHARP,
         "GOTO" => FunctionCode::GOTO,
         "TRYGOTO" => FunctionCode::TRYGOTO,
         "GOTOFORM" => FunctionCode::GOTOFORM,
@@ -1013,7 +1038,7 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::DELCHARA => m("DELCHARA", MS, A::IntAny),
         C::PUTFORM => m("PUTFORM", MS, A::FormStrNullable),
         C::QUIT => m("QUIT", F::NONE, A::Void),
-        C::OUTPUTLOG => m("OUTPUTLOG", MS, A::Void),
+        C::OUTPUTLOG => m("OUTPUTLOG", MS, A::SpOutputLog),
         C::BEGIN => m("BEGIN", F::NONE, A::StrRaw),
         C::SAVEGAME => m("SAVEGAME", F::NONE, A::Void),
         C::LOADGAME => m("LOADGAME", F::NONE, A::Void),
@@ -1122,6 +1147,18 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::CALLF => m("CALLF", MS.or(FC).or(EX).or(FSA), A::SpCallF),
         C::CALLFORMF => m("CALLFORMF", MS.or(FC).or(EX).or(FSA), A::SpCallFormF),
         C::RESTART => m("RESTART", MS.or(FC).or(FSA), A::Void),
+        C::QUIT_AND_RESTART => m("QUIT_AND_RESTART", EX, A::Void),
+        C::FORCE_QUIT => m("FORCE_QUIT", EX, A::Void),
+        C::FORCE_QUIT_AND_RESTART => m("FORCE_QUIT_AND_RESTART", EX, A::Void),
+        C::FORCE_BEGIN => m("FORCE_BEGIN", EX, A::StrRaw),
+        C::TRYCALLF => m("TRYCALLF", MS.or(FC).or(EX).or(FSA), A::SpCallF),
+        C::TRYCALLFORMF => m("TRYCALLFORMF", MS.or(FC).or(EX).or(FSA), A::SpCallFormF),
+        // VARI/VARS register a function-local DYNAMIC variable at load time (erb_loader); the
+        // statement itself does nothing at run time.
+        C::VARI => m("VARI", MS.or(EX), A::StrRaw),
+        C::VARS => m("VARS", MS.or(EX), A::StrRaw),
+        C::UPDATECHECK => m("UPDATECHECK", EX, A::Void),
+        C::CALLSHARP => m("CALLSHARP", EX, A::StrRaw),
         C::GOTO => m("GOTO", MS.or(FC).or(FSA), A::SpGoto),
         C::TRYGOTO => m("TRYGOTO", MS.or(FC).or(EX).or(FSA), A::SpGoto),
         C::GOTOFORM => m("GOTOFORM", MS.or(FC).or(EX).or(FSA), A::SpGotoForm),

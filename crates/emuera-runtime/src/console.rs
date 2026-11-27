@@ -252,6 +252,10 @@ impl ConsoleQuery for LlmConsoleQuery<'_> {
 
     forward_console_queries! {
         fn line_count(&self) -> i64;
+        fn display_line(&self, line_no: i64) -> String;
+        fn html_string_len(&self, html: &str, pixel: bool, config: &Config) -> i64;
+        fn html_string_lines(&self, html: &str, width: i64, config: &Config) -> i64;
+        fn html_substring(&self, html: &str, width: i64, config: &Config) -> (String, String);
         fn is_timeout(&self) -> i64;
         fn window_title(&self) -> Option<&str>;
         fn set_window_title(&mut self, title: &str);
@@ -744,6 +748,10 @@ impl ConsoleQuery for HeadlessConsole {
 
     fn line_count(&self) -> i64 {
         self.inner.logical_line_count() as i64
+    }
+
+    fn display_line(&self, line_no: i64) -> String {
+        self.inner.get_display_line(line_no)
     }
 
     fn is_timeout(&self) -> i64 {

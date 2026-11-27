@@ -16,6 +16,7 @@ pub mod style;
 pub use buffer::{PrintStringBuffer, buttons_to_display_lines};
 pub use button_parser::{ButtonPrimitive, split, split_button};
 pub use console::VirtualConsole;
+pub use html::{html_split_to_width, html_string_len};
 pub use measure::{MonospaceStringMeasure, StringMeasure};
 pub use parts::{
     ButtonValue, CbgLayerKind, CbgLayerView, CbgViewSnapshot, DisplayButton, DisplayLine,

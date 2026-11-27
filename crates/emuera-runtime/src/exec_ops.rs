@@ -268,15 +268,28 @@ pub(crate) fn exec_non_flow_instruction(
             env.vars.set_savedata_text(saved);
         }
         OUTPUTLOG => {
-            let name = text(env, arg)?;
-            let file_name = if name.is_empty() {
-                "emuera.log"
-            } else {
-                crate::save_load::check_dat_filename(&name)?;
-                &name
+            let (file, hide_info) = match arg {
+                InstructionArg::OutputLog { file, hide_info } => (file.clone(), hide_info.clone()),
+                _ => (None, None),
             };
-            let path = env.save_base_dir().join(file_name);
-            env.console.emit_output_log(&path, false, env.config)?;
+            let pos = position(env);
+            let (name, hide_info) = env.with_eval_ctx(pos, |ctx| -> Result<_, EmueraError> {
+                let name = file.as_ref().map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
+                let hide = hide_info.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0;
+                Ok((name, hide))
+            })?;
+            // EM+EE: the file name (and sub-folders) may be given; parent folders (`..`) are refused.
+            let rel = std::path::Path::new(&name);
+            if rel.is_absolute()
+                || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+            {
+                return Err(EmueraError::code(format!("OUTPUTLOG: 不正なファイル名です: {name}")));
+            }
+            let path = if name.is_empty() { env.save_base_dir().join("emuera.log") } else { env.save_base_dir().join(rel) };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            env.console.emit_output_log(&path, hide_info, env.config)?;
         }
         RANDOMIZE => {
             let seed = ints(env, arg)?.first().copied().unwrap_or(0);
@@ -355,7 +368,15 @@ pub(crate) fn exec_non_flow_instruction(
         | SAVECHARA | LOADCHARA | RESETDATA | RESETGLOBAL | CALLTRAIN | STOPCALLTRAIN | DOTRAIN
         | INPUT | INPUTS | TINPUT | TINPUTS | ONEINPUT | ONEINPUTS | TONEINPUT | TONEINPUTS
         | WAIT | FORCEWAIT | WAITANYKEY | TWAIT | AWAIT | INPUTMOUSEKEY | SKIPDISP | NOSKIP
-        | ENDNOSKIP => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
+        | ENDNOSKIP | QUIT_AND_RESTART | FORCE_QUIT | FORCE_QUIT_AND_RESTART | FORCE_BEGIN | TRYCALLF
+        | TRYCALLFORMF => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
+        // EM+EE: the variable was registered as a DYNAMIC private `#DIM` at load time.
+        VARI | VARS => {}
+        // No network access: report "not allowed by config" (4) or "could not reach the URL" (3).
+        UPDATECHECK => env.vars.set_result(if env.config.forbid_update_check { 4 } else { 3 }),
+        CALLSHARP => {
+            return Err(EmueraError::code("CALLSHARP(.NETプラグイン呼び出し)はemuera-rsでは使用できません"));
+        }
     }
     Ok(StepResult::Continue)
 }

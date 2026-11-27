@@ -733,6 +733,9 @@ impl DisplayButton {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayLine {
     pub line_no: i32,
+    /// Source HTML for the first physical line of an HTML_PRINT logical line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_html: Option<String>,
     /// First display line of a logical line (wrapped continuations are `false`).
     pub is_logical_line: bool,
     pub is_temporary: bool,
@@ -745,6 +748,7 @@ impl DisplayLine {
     pub fn new(buttons: Vec<DisplayButton>, is_logical_line: bool, is_temporary: bool) -> Self {
         Self {
             line_no: -1,
+            raw_html: None,
             is_logical_line,
             is_temporary,
             align: DisplayLineAlignment::Left,

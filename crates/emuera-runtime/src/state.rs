@@ -399,6 +399,8 @@ pub struct SavedProcessState {
 /// Whole interpreter position state (`ProcessState`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessState {
+    /// Set by EM+EE `QUIT_AND_RESTART` / `FORCE_QUIT_AND_RESTART`: the host should reload the game.
+    pub restart_requested: bool,
     frames: Vec<CallFrame>,
     current_line: Option<LineId>,
     pub line_count: u64,
@@ -436,6 +438,7 @@ impl Default for ProcessState {
 impl ProcessState {
     pub fn new() -> Self {
         Self {
+            restart_requested: false,
             frames: Vec::new(),
             current_line: None,
             line_count: 0,
@@ -580,6 +583,12 @@ impl ProcessState {
             _ => {}
         }
         self.begin_type = kind;
+        Ok(())
+    }
+
+    /// EM+EE `FORCE_BEGIN`: like `BEGIN` but without the "can BEGIN here" flow check.
+    pub fn force_begin_keyword(&mut self, keyword: &str) -> Result<(), EmueraError> {
+        self.begin_type = BeginType::from_keyword(keyword)?;
         Ok(())
     }
 

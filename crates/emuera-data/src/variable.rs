@@ -433,6 +433,14 @@ impl VariableData {
             .unwrap_or("")
     }
 
+    /// Writes `values` into `RESULTS:0..`, stopping at the array end (EM+EE ENUM* / REGEXPMATCH).
+    pub fn set_results_x(&mut self, values: &[String]) {
+        let arr = &mut self.data_string_array[VariableCode::RESULTS.slot_index()];
+        for (dst, src) in arr.iter_mut().zip(values) {
+            *dst = Some(src.clone());
+        }
+    }
+
     pub fn set_results(&mut self, s: impl Into<String>) {
         if let Some(slot) = self.data_string_array[VariableCode::RESULTS.slot_index()].first_mut() {
             *slot = Some(s.into());

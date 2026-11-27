@@ -529,6 +529,11 @@ pub(crate) fn html_escape(s: &str) -> String {
     out
 }
 
+/// Plain text a `HTML_PRINT` of `s` would show (tags removed, entities decoded).
+pub(crate) fn html_plain_text(s: &str) -> String {
+    html_to_plain_text(s)
+}
+
 fn html_to_plain_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.char_indices().peekable();

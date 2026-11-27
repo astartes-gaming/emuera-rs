@@ -313,6 +313,55 @@ pub fn html_to_display_lines(
     html_to_display_lines_with_sprites(html, measure, cfg, generation, None)
 }
 
+/// Measures the first rendered line in pixels or half-width character cells.
+pub fn html_string_len(
+    html: &str,
+    return_pixel: bool,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    sprites: Option<&dyn SpriteLookup>,
+) -> Result<i64, EmueraError> {
+    let lines = html_to_display_lines_with_sprites(html, measure, cfg, 0, sprites)?;
+    let px = lines
+        .first()
+        .into_iter()
+        .flat_map(|line| &line.buttons)
+        .map(|button| i64::from(button.point_x) + i64::from(button.width))
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    if return_pixel {
+        Ok(px)
+    } else {
+        let half_px = i64::from((cfg.font_size / 2).max(1));
+        Ok((px + half_px - 1) / half_px)
+    }
+}
+
+/// Splits rendered HTML at a width expressed in half-width character cells.
+pub fn html_split_to_width(
+    html: &str,
+    width_half_chars: i64,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    sprites: Option<&dyn SpriteLookup>,
+) -> Result<Vec<String>, EmueraError> {
+    if html.is_empty() {
+        return Ok(Vec::new());
+    }
+    if width_half_chars <= 0 {
+        return Err(EmueraError::code("HTML width must be positive"));
+    }
+    let mut sub_cfg = cfg.clone();
+    let width = width_half_chars.min(i64::from(i32::MAX / 64)) as i32;
+    sub_cfg.drawable_width = width.saturating_mul((cfg.font_size / 2).max(1));
+    let lines = html_to_display_lines_with_sprites(html, measure, &sub_cfg, 0, sprites)?;
+    Ok(lines
+        .iter()
+        .map(|line| display_lines_to_html(std::slice::from_ref(line), false, &sub_cfg))
+        .collect())
+}
+
 /// Like [`html_to_display_lines`], resolving `<img src=...>` through `sprites` so that
 /// known sprites get their real geometry (`ImagePart::with_sprite_size`).
 pub fn html_to_display_lines_with_sprites(
@@ -1113,6 +1162,23 @@ mod tests {
             window_x: 400,
             ..ConsoleConfig::default()
         }
+    }
+
+    #[test]
+    fn html_measurement_and_split_use_rendered_lines() {
+        let measure = MonospaceStringMeasure::default();
+        let config = cfg();
+        let input = "AB<b>CD</b>EFG";
+        assert_eq!(html_string_len(input, true, &measure, &config, None).unwrap(), 70);
+        assert_eq!(html_string_len(input, false, &measure, &config, None).unwrap(), 7);
+        assert_eq!(html_string_len("A<br>BC", true, &measure, &config, None).unwrap(), 10);
+        assert_eq!(html_string_len("", false, &measure, &config, None).unwrap(), 0);
+        assert_eq!(
+            html_split_to_width(input, 3, &measure, &config, None).unwrap(),
+            ["AB<b>C</b>", "<b>D</b>EF", "G"]
+        );
+        assert!(html_split_to_width("", 0, &measure, &config, None).unwrap().is_empty());
+        assert!(html_split_to_width(input, 0, &measure, &config, None).is_err());
     }
 
     fn parse(html: &str) -> Result<Vec<DisplayLine>, EmueraError> {

@@ -405,6 +405,11 @@ impl Process {
         self.pending.as_ref()
     }
 
+    /// True after `QUIT_AND_RESTART` / `FORCE_QUIT_AND_RESTART`: the host should reboot the game.
+    pub fn restart_requested(&self) -> bool {
+        self.state.restart_requested
+    }
+
     pub fn state(&self) -> &ProcessState {
         &self.state
     }
@@ -1169,6 +1174,37 @@ fn cbg_view(cbg: &CbgState, contents: &ContentStore) -> CbgViewSnapshot {
 }
 
 impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
+    fn function_kind(&self, name: &str, ignore_case: bool) -> i64 {
+        let upper = name.to_uppercase();
+        let label = self.program.labels.iter().find(|l| {
+            l.name == name || (ignore_case && l.name.to_uppercase() == upper)
+        });
+        match label.map(|l| l.method_return_type) {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(ValueType::Int)) => 2,
+            Some(Some(ValueType::Str)) => 3,
+        }
+    }
+
+    fn function_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.program.labels.iter().map(|l| l.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn exe_dir(&self) -> Option<&Path> {
+        Some(self.game_dir)
+    }
+
+    fn doing_function(&self) -> String {
+        self.state
+            .current_frame()
+            .map(|fr| self.program.get_label(fr.current_label).name.clone())
+            .unwrap_or_default()
+    }
+
     fn call_graphics(
         &mut self,
         call: GraphicsCall,
@@ -1918,7 +1954,8 @@ fn exec_instruction(
             exec_goto(env, line_id, node, arg, pos)
         }
         C::CALLEVENT => exec_call_event(env, line_id, node, arg),
-        C::CALLF | C::CALLFORMF => exec_callf(env, arg, pos),
+        C::CALLF | C::CALLFORMF => exec_callf(env, arg, pos, false),
+        C::TRYCALLF | C::TRYCALLFORMF => exec_callf(env, arg, pos, true),
 
         // ---------------- data lists ----------------
         C::PRINTDATA
@@ -2009,7 +2046,7 @@ fn exec_instruction(
         }
 
         // ---------------- system / save / load ----------------
-        C::BEGIN => {
+        C::BEGIN | C::FORCE_BEGIN => {
             let keyword = match arg {
                 InstructionArg::RawStr(s) => {
                     let trimmed = s.trim();
@@ -2021,12 +2058,17 @@ fn exec_instruction(
                 }
                 _ => String::new(),
             };
-            env.state.set_begin_keyword(&keyword)?;
+            if code == C::FORCE_BEGIN {
+                env.state.force_begin_keyword(&keyword)?;
+            } else {
+                env.state.set_begin_keyword(&keyword)?;
+            }
             do_return(env, 0);
             env.console.emit_reset_style();
             Ok(StepResult::Continue)
         }
-        C::QUIT => {
+        C::QUIT | C::FORCE_QUIT | C::QUIT_AND_RESTART | C::FORCE_QUIT_AND_RESTART => {
+            env.state.restart_requested = matches!(code, C::QUIT_AND_RESTART | C::FORCE_QUIT_AND_RESTART);
             shift(env)?;
             Ok(StepResult::Quit)
         }
@@ -3311,6 +3353,7 @@ fn exec_callf(
     env: &mut ExecEnv<'_>,
     arg: &InstructionArg,
     pos: &ScriptPosition,
+    try_call: bool,
 ) -> Result<StepResult, EmueraError> {
     let InstructionArg::Call { name, args, .. } = arg else {
         return Err(missing_link(FunctionCode::CALLF));
@@ -3336,6 +3379,9 @@ fn exec_callf(
             args: args.clone(),
             return_type: id.return_type(),
         }
+    } else if try_call {
+        // EM+EE TRYCALLF / TRYCALLFORMF: a missing function is silently skipped.
+        return shift(env);
     } else {
         return Err(EmueraError::code(format!("式中関数\"@{fname}\"が見つかりません")));
     };
