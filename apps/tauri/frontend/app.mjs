@@ -6,11 +6,13 @@ import {
   createLineRenderer, renderCbg, rgbCss, buttonInputText, cbgButtonTooltip,
 } from "./renderer.mjs";
 import { InputHistory, createMacroController, resolveMacroKey } from "./macros.mjs";
-import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog } from "./dialogs.mjs";
+import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog, showLlmDialog, showRemoteConfirmDialog } from "./dialogs.mjs";
 import {
   MAX_DIAGNOSTICS, LEVEL_LABEL, diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition,
-  waitChip, resolveAppShortcut, stepZoom, clampZoom, findMatches, relativeTime,
+  waitChip, resolveAppShortcut, stepZoom, clampZoom, findMatches, relativeTime, isLoopbackUrl, isUnsafeForAiAuto, nextRequestId, callWithRemoteConfirm,
 } from "./ui.mjs";
+
+export { callWithRemoteConfirm };
 
 export function detectInvoke(g = globalThis) {
   const f = g.__TAURI_INTERNALS__?.invoke ?? g.__TAURI__?.core?.invoke;
@@ -45,12 +47,17 @@ export function firstCodePoint(s) {
   return cp ?? "";
 }
 
-export function createSessionController({ invoke, timers = defaultTimers(), onChange = () => {}, onNotify = () => {} }) {
+export function createSessionController({
+  invoke, timers = defaultTimers(), onChange = () => {}, onNotify = () => {}, onBeforeInput = () => {}, confirmRemote,
+}) {
   if (typeof invoke !== "function") throw new Error("invoke is required");
   const s = {
     snapshot: null,
     console: createConsoleState(),
     pending: null,
+    pending_async: null,
+    epoch: null,
+    asyncStreamText: "",
     assetBaseUrl: "http://emuera.localhost",
     assetVersion: 0,
     mesSkip: false,
@@ -63,6 +70,7 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     diagnostics: [], // [{ level, message, position, source }] — warnings + errors, newest last
     recent: [], // launcher entries from get_recent_games
   };
+  let asyncWork = null;
   let continueTimer = null;
   let timeoutTimer = null;
   let countdownTimer = null;
@@ -138,6 +146,49 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     if (o?.asset_base_url) s.assetBaseUrl = o.asset_base_url;
   }
 
+  function setPendingAsync(update) {
+    const pending = update.pending_async ?? null;
+    const epoch = update.epoch ?? s.epoch;
+    const changed = pending?.request_id !== s.pending_async?.request_id || epoch !== s.epoch;
+    s.epoch = epoch;
+    s.pending_async = pending;
+    if (!changed) return;
+    const previous = asyncWork;
+    if (previous) {
+      previous.abort.abort();
+      previous.cancelled = invoke("cancel_llm_request", { request_id: "async-" + previous.id }).catch(() => {});
+    }
+    asyncWork = null;
+    s.asyncStreamText = "";
+    if (!pending) return;
+
+    const work = { id: pending.request_id, epoch, abort: new AbortController() };
+    asyncWork = work;
+    work.done = Promise.resolve().then(async () => {
+      // A newer epoch can retain the same request. Let the previous resolver release its registration.
+      if (previous?.id === work.id) await Promise.all([previous.done, previous.cancelled]);
+      if (work.abort.signal.aborted) return;
+      const result = await callWithRemoteConfirm(
+        (args) => invoke("resolve_async_llm", args),
+        (allow_remote, confirm_token) => ({ request_id: work.id, allow_remote, ...(confirm_token && { confirm_token }) }),
+        { confirmRemote, signal: work.abort.signal },
+      );
+      if (asyncWork !== work || work.abort.signal.aborted) return;
+      if (result === null) {
+        await ctrl.cancelAsync("declined");
+      } else if (result.epoch === work.epoch && result.data) {
+        ctrl.applyBatch(result.data);
+      } else if (!result.needs_confirmation) {
+        await ctrl.init();
+      }
+    }).catch(async (error) => {
+      if (asyncWork === work && !work.abort.signal.aborted) {
+        fail(error);
+        await ctrl.init().catch(() => {});
+      }
+    });
+  }
+
   function resetForSnapshot() {
     clearContinue();
     clearInputTimers();
@@ -147,7 +198,10 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     return exclusive(async () => {
       s.busy = true;
       clearContinue();
-      try { return ctrl.applyBatch(await invoke(cmd, args)); }
+      try {
+        if (cmd.startsWith("submit_")) onBeforeInput();
+        return ctrl.applyBatch(await invoke(cmd, args));
+      }
       finally { s.busy = false; emit(); }
     });
   }
@@ -170,13 +224,46 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
   const ctrl = {
     state: s,
     get tickMs() { return Math.max(0, Math.round(timers.now() - t0)); },
-    get canInput() { return !!s.pending && !s.busy; },
+    get canInput() { return !!s.pending && !s.pending_async && !s.busy; },
+
+    async cancelAsync(reason = "user_cancel") {
+      const pending = s.pending_async;
+      if (!pending || asyncWork?.cancelling) return null;
+      const work = asyncWork;
+      if (work) {
+        work.cancelling = true;
+        work.abort.abort();
+      }
+      try {
+        const batch = await invoke("cancel_async_llm", { request_id: pending.request_id, reason });
+        if (asyncWork === work) return ctrl.applyBatch(batch);
+      } catch (error) {
+        if (asyncWork === work) {
+          if (work) work.cancelling = false;
+          // The server may have committed a result just before this cancellation arrived.
+          await ctrl.init();
+          if (asyncWork === work) fail(error);
+        }
+      }
+      return null;
+    },
+
+    onAsyncChunk({ request_id, delta_content, epoch } = {}) {
+      if (epoch !== s.epoch || request_id !== s.pending_async?.request_id
+          || !s.pending_async?.stream || asyncWork?.abort.signal.aborted || !delta_content) return false;
+      s.asyncStreamText += delta_content;
+      emit("async_chunk");
+      return true;
+    },
 
     applySnapshot(snap) {
+      if (snap.epoch != null && s.epoch != null && snap.epoch < s.epoch) return snap;
       resetForSnapshot();
       s.snapshot = snap;
       s.console = stateFromSnapshot(snap);
       s.pending = snap.pending_input ?? null;
+      s.aiInputSensitive = snap.ai_input_sensitive;
+      setPendingAsync(snap);
       s.quit = !!snap.quit;
       s.error = snap.error ?? null;
       s.cbgHit = -1;
@@ -188,19 +275,21 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
       if (snap.error) s.diagnostics.push(errorDiagnostic(snap.error));
       if (s.diagnostics.length) onNotify({ kind: "diagnostics", added: s.diagnostics.length });
       armTimeout();
-      if (snap.running && !s.pending) scheduleContinue(0);
+      if (snap.running && !s.pending && !s.pending_async) scheduleContinue(0);
       emit();
       return snap;
     },
 
     /** Apply a StepBatch and schedule continuation. */
     applyBatch(batch) {
-      if (!batch) return batch;
+      if (!batch || (batch.epoch != null && s.epoch != null && batch.epoch < s.epoch)) return batch;
       applyAssets(batch);
       if (batch.events?.length) s.console = applyFrontendEvents(s.console, batch.events, maxLog());
       if (batch.anime_timer_ms != null) s.console.animeTimerMs = batch.anime_timer_ms;
       if (s.console.animeTimerMs !== animeMs) setAnime(s.console.animeTimerMs);
       s.pending = batch.pending_input ?? null;
+      s.aiInputSensitive = batch.ai_input_sensitive;
+      setPendingAsync(batch);
       if (batch.rejected) onNotify({ kind: "rejected" });
       const added = diagnosticsFrom(batch.warnings, "runtime");
       // A rejected input's message (e.g. "数値を入力してください") is feedback, not a diagnostic.
@@ -215,7 +304,7 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
           armTimeout();
         }
         if (batch.await_ms != null && batch.await_ms >= 0) scheduleContinue(batch.await_ms);
-        else if (batch.step_limit_reached && !s.pending) scheduleContinue(0);
+        else if (batch.step_limit_reached && !s.pending && !s.pending_async) scheduleContinue(0);
       }
       emit();
       return batch;
@@ -247,7 +336,7 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
 
     // ---- stepping (serialised)
     async submitText(text, { mesSkip = false, byMouse = false } = {}) {
-      if (!s.pending) return null;
+      if (!s.pending || s.pending_async) return null;
       s.history.push(text);
       const args = { text };
       if (mesSkip || s.mesSkip) args.mes_skip = true;
@@ -423,7 +512,61 @@ export function detectListen(g = globalThis) {
   return typeof f === "function" ? f.bind(g.__TAURI__.event) : null;
 }
 
+function canSendAutoSubtitle(config) {
+  if (config?.remote_policy === "allow_remote") return true;
+  const translateUrl = config?.profiles?.translate?.base_url;
+  return isLoopbackUrl(translateUrl ?? config?.base_url);
+}
+
+export function canAutoSubtitle(state, config) {
+  return !!(state.snapshot?.loaded && state.pending && !state.busy && !state.quit
+    && !isUnsafeForAiAuto(state.pending, state.aiInputSensitive) && config?.enabled
+    && canSendAutoSubtitle(config));
+}
+
 const ZOOM_STORAGE_KEY = "emuera.zoom";
+
+function choiceFilterBlock(state) {
+  if (!state.snapshot?.loaded) return "ゲームを開くと選択肢を絞り込めます。";
+  if (state.busy) return "ゲームの処理が終わるまでお待ちください。";
+  if (isUnsafeForAiAuto(state.pending, state.aiInputSensitive)) return "時間制限付き入力・待機中、またはマウス／キー入力待ちでは絞り込めません。";
+  return "";
+}
+
+function appendAiText(doc, parent, tag, text) {
+  const node = doc.createElement(tag);
+  node.textContent = text;
+  parent.appendChild(node);
+  return node;
+}
+
+function renderChoiceMatches(doc, output, data, input, focusInput) {
+  appendAiText(doc, output, "p", data.summary);
+  const list = appendAiText(doc, output, "ul", "");
+  for (const match of data.matches ?? []) {
+    const row = appendAiText(doc, list, "li", "");
+    appendAiText(doc, row, "strong", `${match.label} (${match.value})`);
+    appendAiText(doc, row, "p", match.reason);
+    const button = appendAiText(doc, row, "button", "入力欄にセット");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      input.value = String(match.value);
+      focusInput();
+    });
+  }
+}
+
+function renderSemanticHits(doc, output, data, result, selectHit) {
+  if (result.fallback_used === "keyword_ngram" || data.mode === "keyword_ngram") {
+    appendAiText(doc, output, "p", "キーワード検索（代替処理）");
+  }
+  if (!data.hits?.length) appendAiText(doc, output, "p", "0 件");
+  for (const hit of data.hits ?? []) {
+    const button = appendAiText(doc, output, "button", hit.preview);
+    button.type = "button";
+    button.addEventListener("click", () => selectHit(hit.line_index));
+  }
+}
 
 export function bootDom({ window: win = globalThis.window, invoke = detectInvoke(win), listen = detectListen(win), confirmFn } = {}) {
   const doc = win.document;
@@ -446,6 +589,15 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   const countdownEl = $("countdown");
   const tooltipEl = $("tooltip");
   const chipEl = $("wait-chip");
+  const chipLabel = doc.createElement("span");
+  const asyncCancelButton = doc.createElement("button");
+  asyncCancelButton.type = "button";
+  chipEl.replaceChildren(chipLabel);
+  const asyncStream = doc.createElement("div");
+  asyncStream.className = "line";
+  asyncStream.style.whiteSpace = "pre-wrap";
+  asyncStream.hidden = true;
+  viewport.append(asyncStream);
   const launcher = $("launcher");
   const diagPanel = $("diag-panel");
   const diagBadge = $("diag-badge");
@@ -470,6 +622,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   let zoomTimer = null;
   let searchHits = [];
   let searchIdx = -1;
+  let semanticSearch = false;
 
   const macros = createMacroController(invoke);
   const toast = (msg, ms = 6000) => {
@@ -480,13 +633,354 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
 
   const ctrl = createSessionController({
     invoke,
-    onChange: (c, what) => render(what),
+    confirmRemote: ({ endpoint, preview }, signal) => showRemoteConfirmDialog({ doc, endpoint, preview, signal }),
+    onChange: (c, what) => {
+      render(what);
+      if (what === "state") syncAiState();
+    },
+    onBeforeInput: () => {
+      cancelAi("subtitle");
+      for (const [channel, request] of aiRequests) {
+        if (request.confirming) cancelAi(channel);
+      }
+      selectionChip.classList.add("hidden");
+    },
     onNotify: (n) => {
       if (n.kind === "error") toast(`エラー: ${n.message}`, 10000);
       else if (n.kind === "quit") toast("ゲームが終了しました", 0);
       else if (n.kind === "diagnostics") { renderDiagnostics(); diagBadge.classList.add("pulse"); win.setTimeout(() => diagBadge.classList.remove("pulse"), 1200); }
     },
   });
+
+  asyncCancelButton.addEventListener("click", () => ctrl.cancelAsync());
+
+  // ---------- AI assist
+  const drawer = $("ai-drawer");
+  const selectionChip = $("ai-selection-chip");
+  const tabButtons = [...drawer.querySelectorAll("[data-ai-tab]")];
+  const aiRequests = new Map();
+  const diagnosticControls = new WeakMap();
+  let selectedText = "";
+  let chipText = "";
+  let activeTab = "term";
+  let aiConfig = null;
+  let subtitleToggleVersion = 0;
+  let liveSubtitle = false;
+  let lastTranslatedLine = 0;
+  let lastSubtitleAttempt = null;
+  let aiSnapshot = null;
+  let bookmarkRead = 0;
+
+  function aiStatus(message) {
+    $("ai-status").textContent = message;
+    $("ai-cancel").disabled = aiRequests.size === 0;
+  }
+
+  function invokeAi(command, args, { signal, id = nextRequestId(command), automatic, request } = {}) {
+    const cancel = () => invoke("cancel_llm_request", { request_id: id }).catch(() => {});
+    signal?.addEventListener("abort", cancel, { once: true });
+    return callWithRemoteConfirm(
+      (payload) => invoke(command, payload),
+      (allow_remote, confirm_token) => ({ ...args, request_id: id, allow_remote, ...(confirm_token && { confirm_token }) }),
+      {
+        signal,
+        confirmRemote: automatic ? undefined : async ({ endpoint, preview }) => {
+          if (request) request.confirming = true;
+          try { return await showRemoteConfirmDialog({ doc, endpoint, preview, signal }); }
+          finally { if (request) request.confirming = false; }
+        },
+      },
+    ).finally(() => signal?.removeEventListener("abort", cancel));
+  }
+
+  function cancelAi(channel) {
+    const request = aiRequests.get(channel);
+    if (!request) return;
+    aiRequests.delete(channel);
+    request.abort.abort();
+    if (request.output) request.output.textContent = "中断しました";
+    aiStatus(aiRequests.size ? "実行中" : "中断しました");
+  }
+
+  async function runAi(channel, command, feature, args, { output, automatic, onData } = {}) {
+    cancelAi(channel);
+    const request = { id: nextRequestId(feature ?? command), feature, output, abort: new AbortController() };
+    aiRequests.set(channel, request);
+    if (output) output.textContent = "";
+    aiStatus("実行中");
+    let statusMessage = "完了";
+    try {
+      const result = await invokeAi(command, args, { signal: request.abort.signal, id: request.id, automatic, request });
+      if (request.abort.signal.aborted) return;
+      if (!result || result.cancelled || (request.epoch != null && result.epoch !== request.epoch)) {
+        statusMessage = "中断しました";
+        if (output) output.textContent = statusMessage;
+        return;
+      }
+      if (result.blocked_remote) throw new Error("ローカル限定設定により外部送信をブロックしました");
+      if (result.needs_confirmation) throw new Error("字幕の外部送信には設定画面での許可が必要です");
+      if (!result.ok) throw new Error(result.error ?? "AI リクエストに失敗しました");
+      onData?.(result.data, result);
+      if (result.fallback_used) statusMessage = "完了（代替処理）";
+    } catch (e) {
+      if (request.abort.signal.aborted) return;
+      statusMessage = "エラー";
+      const message = String(e?.message ?? e);
+      if (output) output.textContent = message;
+      toast(message);
+    } finally {
+      if (aiRequests.get(channel) === request) {
+        aiRequests.delete(channel);
+        aiStatus(aiRequests.size ? "実行中" : statusMessage);
+      }
+    }
+  }
+
+  function onAiStream({ request_id, feature, delta_content, epoch, done }) {
+    const request = [...aiRequests.values()].find((item) => item.id === request_id);
+    const streamFeature = feature === "translate_text" ? "translate" : feature;
+    if (!request?.output || streamFeature !== request.feature || request.done) return;
+    if (request.epoch != null && request.epoch !== epoch) return;
+    request.epoch = epoch;
+    if (delta_content) request.output.textContent += delta_content;
+    request.done = done;
+  }
+
+  function openAiTab(tab = activeTab) {
+    activeTab = tab;
+    drawer.classList.remove("hidden");
+    for (const button of tabButtons) {
+      const key = button.dataset.aiTab;
+      button.setAttribute("aria-pressed", String(tab === key));
+      $("ai-" + key).hidden = tab !== key;
+    }
+    if (tab === "story") refreshBookmarks();
+  }
+
+  function renderBookmarks(bookmarks) {
+    const summary = bookmarks?.rolling_summary ?? "";
+    $("ai-story-summary").textContent = summary || "あらすじはまだありません。";
+    $("ai-story-slots").replaceChildren(...Object.entries(bookmarks?.slots ?? {}).map(([key, slot]) => {
+      const item = doc.createElement("li");
+      item.className = "ai-result";
+      item.textContent = (slot.slot_key ?? key) + " " + (slot.summary ?? "");
+      return item;
+    }));
+    const banner = $("ai-launcher-bookmark");
+    banner.classList.toggle("hidden", !summary);
+    banner.textContent = summary ? (bookmarks.game_title || "あらすじ") + "\n" + summary : "";
+  }
+
+  async function refreshBookmarks() {
+    const read = ++bookmarkRead;
+    try {
+      const bookmarks = await invoke("get_story_bookmarks", {});
+      if (read === bookmarkRead) renderBookmarks(bookmarks);
+    } catch { /* Bookmark lookup must not block the launcher. */ }
+  }
+
+  function maybeTranslate() {
+    if (!liveSubtitle || !canAutoSubtitle(ctrl.state, aiConfig) || aiRequests.has("subtitle")) return;
+    const consoleState = ctrl.state.console;
+    const plainText = ctrl.plainLog();
+    const count = plainText ? plainText.split("\n").length : 0;
+    if (count < lastTranslatedLine) lastTranslatedLine = 0;
+    if (count <= lastTranslatedLine || lastSubtitleAttempt === consoleState.version) return;
+    const version = consoleState.version;
+    const output = $("ai-subtitle-result");
+    lastSubtitleAttempt = version;
+    runAi("subtitle", "translate_text", "translate", {
+      since_line: lastTranslatedLine, target_lang: "ja",
+    }, {
+      output, automatic: true,
+      onData: (data) => {
+        lastTranslatedLine = data.total_lines ?? count;
+        output.textContent = data.translated_text ?? "";
+      },
+    });
+  }
+
+  function syncChoiceFilter() {
+    const reason = choiceFilterBlock(ctrl.state);
+    $("ai-choice-filter").disabled = !!reason;
+    $("ai-choice-status").textContent = reason;
+  }
+
+  $("ai-choice-filter").addEventListener("click", () => {
+    syncChoiceFilter();
+    if (choiceFilterBlock(ctrl.state)) return;
+    const goal = $("ai-choice-goal").value.trim();
+    if (!goal) return;
+    const output = $("ai-choice-results");
+    return runAi("choices", "filter_choices", undefined, { goal }, {
+      output,
+      onData: (data) => renderChoiceMatches(doc, output, data, input, focusInput),
+    });
+  });
+
+  function syncAiState() {
+    const state = ctrl.state;
+    syncChoiceFilter();
+    if (choiceFilterBlock(state)) {
+      cancelAi("choices");
+      $("ai-choice-results").replaceChildren();
+    }
+    if (aiSnapshot !== state.snapshot) {
+      aiSnapshot = state.snapshot;
+      for (const channel of aiRequests.keys()) cancelAi(channel);
+      resetSemanticSearch();
+      $("ai-choice-results").replaceChildren();
+      lastTranslatedLine = 0;
+      lastSubtitleAttempt = null;
+      selectedText = "";
+      chipText = "";
+      $("ai-explain").disabled = $("ai-translate").disabled = true;
+      $("ai-story-update").disabled = !state.snapshot?.loaded;
+      $("ai-term-source").textContent = "ゲーム画面で文字を選択してください。";
+      $("ai-term-result").textContent = $("ai-subtitle-result").textContent = "";
+      selectionChip.classList.add("hidden");
+      renderBookmarks(null);
+      refreshBookmarks();
+    }
+    if (!canAutoSubtitle(state, aiConfig)) {
+      cancelAi("subtitle");
+    }
+    if (!state.pending || state.busy || isUnsafeForAiAuto(state.pending, state.aiInputSensitive)) {
+      selectionChip.classList.add("hidden");
+    }
+    maybeTranslate();
+  }
+
+  async function toggleSubtitle() {
+    liveSubtitle = !liveSubtitle;
+    const version = ++subtitleToggleVersion;
+    const button = $("ai-subtitle-toggle");
+    button.textContent = "リアルタイム字幕 " + (liveSubtitle ? "ON" : "OFF");
+    button.setAttribute("aria-pressed", String(liveSubtitle));
+    if (!liveSubtitle) { cancelAi("subtitle"); return; }
+    openAiTab("subtitle");
+    lastSubtitleAttempt = null;
+    aiConfig = null;
+    const config = await invoke("get_llm_config", {});
+    if (version !== subtitleToggleVersion) return;
+    aiConfig = config;
+    if (!aiConfig.enabled) toast("LLM 接続設定で AI を有効にしてください");
+    else if (!canSendAutoSubtitle(aiConfig)) toast("字幕の外部送信には設定画面での許可が必要です");
+    maybeTranslate();
+  }
+
+  function updateSelectionChip() {
+    selectionChip.classList.add("hidden");
+    if (ctrl.state.busy || isUnsafeForAiAuto(ctrl.state.pending, ctrl.state.aiInputSensitive)) return;
+    const selection = win.getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    if (!viewport.contains(range.commonAncestorContainer)) return;
+    const text = selection.toString().trim();
+    if (!text || text.length > 400) return;
+    chipText = text;
+    const rect = range.getBoundingClientRect();
+    selectionChip.classList.remove("hidden");
+    selectionChip.style.left = Math.max(4, Math.min(rect.left, win.innerWidth - selectionChip.offsetWidth - 4)) + "px";
+    selectionChip.style.top = Math.max(4, rect.top - selectionChip.offsetHeight - 5) + "px";
+  }
+
+  function explainSelection(translate = false) {
+    if (!selectedText) return;
+    const output = $("ai-term-result");
+    if (translate) {
+      runAi("term", "translate_text", "translate", { text_override: selectedText, target_lang: "ja" }, {
+        output, onData: (data) => { output.textContent = data.translated_text ?? ""; },
+      });
+    } else {
+      runAi("term", "explain_term", "explain_term", { selected_text: selectedText }, {
+        output, onData: (data) => { output.textContent = data.text ?? ""; },
+      });
+    }
+  }
+
+  viewportBox.addEventListener("mouseup", updateSelectionChip);
+  viewportBox.addEventListener("keyup", (e) => { if (e.key !== "Escape") updateSelectionChip(); });
+  const keepInputFocus = (e) => {
+    if (e.target.closest("button, summary") && doc.activeElement === input) e.preventDefault();
+  };
+  drawer.addEventListener("mousedown", keepInputFocus);
+  selectionChip.addEventListener("mousedown", (e) => e.preventDefault());
+  selectionChip.addEventListener("click", () => {
+    selectionChip.classList.add("hidden");
+    if (!chipText || isUnsafeForAiAuto(ctrl.state.pending, ctrl.state.aiInputSensitive)) return;
+    selectedText = chipText;
+    $("ai-term-source").textContent = selectedText;
+    $("ai-explain").disabled = $("ai-translate").disabled = false;
+    openAiTab("term");
+    explainSelection();
+  });
+  for (const button of tabButtons) button.addEventListener("click", () => openAiTab(button.dataset.aiTab));
+  $("ai-close").addEventListener("click", () => drawer.classList.add("hidden"));
+  $("ai-cancel").addEventListener("click", () => { for (const channel of aiRequests.keys()) cancelAi(channel); });
+  $("ai-explain").addEventListener("click", () => explainSelection());
+  $("ai-translate").addEventListener("click", () => explainSelection(true));
+  $("ai-subtitle-toggle").addEventListener("click", () => guarded(toggleSubtitle));
+  $("ai-story-update").addEventListener("click", () => runAi("story", "update_story_bookmark", null, {}, {
+    onData: (data) => { ++bookmarkRead; renderBookmarks(data); },
+  }));
+
+  function diagnosticAiControls(d) {
+    if (diagnosticControls.has(d)) return diagnosticControls.get(d);
+    const make = (tag, text) => {
+      const element = doc.createElement(tag);
+      element.textContent = text;
+      if (tag === "button") element.type = "button";
+      return element;
+    };
+    const controls = make("div", "");
+    const explain = make("button", "AI 解説");
+    const cancel = make("button", "中断");
+    const copy = make("button", "パッチをコピー");
+    const card = make("details", "");
+    const result = make("div", "");
+    const feedback = make("p", "");
+    feedback.setAttribute("role", "status");
+    cancel.disabled = copy.disabled = card.hidden = true;
+    card.className = "ai-diag-result";
+    card.append(make("summary", "AI 解析 (推定)"), result, feedback, copy);
+    controls.append(explain, cancel, card);
+    controls.addEventListener("mousedown", keepInputFocus);
+    let patch = "";
+    explain.addEventListener("click", async () => {
+      explain.disabled = copy.disabled = true;
+      cancel.disabled = card.hidden = false;
+      card.open = true;
+      result.replaceChildren();
+      await runAi(d, "explain_diagnostic", "explain_diagnostic", {
+        level: d.level, message: d.message, position: d.position ?? null,
+      }, {
+        output: feedback,
+        onData: (data) => {
+          feedback.textContent = "";
+          patch = data.patch_snippet ?? "";
+          const snippet = make("pre", patch);
+          snippet.className = "ai-result";
+          result.append(
+            make("p", "概要 " + (data.summary ?? "")),
+            make("p", "原因 " + (data.root_cause ?? "")),
+            snippet,
+            make("p", "注意点 " + (Array.isArray(data.cautions) ? data.cautions.join(" / ") : (data.cautions ?? ""))),
+          );
+          copy.disabled = !patch;
+        },
+      });
+      explain.disabled = false;
+      cancel.disabled = true;
+    });
+    cancel.addEventListener("click", () => cancelAi(d));
+    copy.addEventListener("click", () => guarded(async () => {
+      await win.navigator.clipboard.writeText(patch);
+      toast("パッチをコピーしました", 3000);
+    }));
+    diagnosticControls.set(d, controls);
+    return controls;
+  }
 
   // ---------- coordinates & scrolling (game pixels = CSS px inside the zoomed stage)
   const isBacklog = () => viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 2;
@@ -554,9 +1048,15 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   function render(what) {
     const st = ctrl.state;
     const snap = st.snapshot;
-    if (what === "recent") { renderLauncher(); return; }
+    if (what === "recent") { renderLauncher(); if (st.recent.length) refreshBookmarks(); return; }
     if (what === "diagnostics") { renderDiagnostics(); return; }
     if (!snap) return;
+    if (what === "async_chunk") {
+      const wasBottom = !isBacklog();
+      renderAsyncStream();
+      if (wasBottom) snapBottom();
+      return;
+    }
     const c = st.console;
     doc.body.dataset.loaded = snap.loaded ? "1" : "0";
     syncMenu(snap);
@@ -604,12 +1104,13 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       if (grew && !wasBottom) jumpBtn.classList.add("has-new");
       if (!searchBar.classList.contains("hidden")) runSearch({ keepIndex: true, scroll: false });
     }
+    renderAsyncStream();
     if (wasBottom) snapBottom();
     else updateBacklogUi();
     renderCountdown();
     renderChip();
     const p = st.pending;
-    input.disabled = false;
+    input.disabled = !!st.pending_async;
     input.placeholder = p ? placeholderFor(p) : (st.quit ? "終了" : "実行中…");
     doc.body.dataset.wait = p?.input_type ?? "none";
     if (!p) { lastLength = 0; }
@@ -622,10 +1123,22 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
 
   function renderChip() {
     const st = ctrl.state;
-    const chip = waitChip({ loaded: !!st.snapshot?.loaded, pending: st.pending, busy: st.busy, quit: st.quit, error: st.error });
-    chipEl.textContent = chip.text;
+    const chip = waitChip({ loaded: !!st.snapshot?.loaded, pending: st.pending, pendingAsync: st.pending_async,
+      busy: st.busy, quit: st.quit, error: st.error });
+    chipLabel.textContent = chip.text;
+    if (chip.cancelText && asyncCancelButton.parentNode !== chipEl) {
+      asyncCancelButton.textContent = chip.cancelText;
+      chipEl.append(asyncCancelButton);
+    } else if (!chip.cancelText) {
+      asyncCancelButton.remove();
+    }
     chipEl.dataset.kind = chip.kind;
     chipEl.classList.toggle("hidden", !chip.text);
+  }
+
+  function renderAsyncStream() {
+    asyncStream.textContent = ctrl.state.asyncStreamText;
+    asyncStream.hidden = !ctrl.state.asyncStreamText;
   }
 
   function renderCountdown() {
@@ -707,7 +1220,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       const where = formatPosition(d.position);
       if (where) { const pos = doc.createElement("code"); pos.className = "diag-pos"; pos.textContent = where; body.appendChild(pos); }
       const msg = doc.createElement("div"); msg.className = "diag-msg"; msg.textContent = d.message;
-      body.appendChild(msg);
+      const label = doc.createElement("strong");
+      label.textContent = "元警告 (確定情報)";
+      body.prepend(label);
+      body.append(msg, diagnosticAiControls(d));
       li.append(lvl, body);
       return li;
     }));
@@ -734,6 +1250,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     searchHits = [];
   }
   function runSearch({ keepIndex = false, scroll = true } = {}) {
+    if (semanticSearch) return;
     const prevCurrent = searchHits[searchIdx];
     clearSearchMarks();
     const q = searchInput.value;
@@ -766,14 +1283,63 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   }
   function closeSearch() {
     searchBar.classList.add("hidden");
+    resetSemanticSearch();
     clearSearchMarks();
     searchIdx = -1;
     focusInput();
   }
-  searchInput.addEventListener("input", () => runSearch());
+  function resetSemanticSearch() {
+    cancelAi("search");
+    const results = $("search-ai-results");
+    results.replaceChildren();
+    results.hidden = true;
+    if (semanticSearch) clearSearchMarks();
+  }
+
+  function setSearchMode(ai) {
+    resetSemanticSearch();
+    semanticSearch = ai;
+    clearSearchMarks();
+    $("search-mode-exact").setAttribute("aria-pressed", String(!ai));
+    $("search-mode-ai").setAttribute("aria-pressed", String(ai));
+    $("search-run-ai").hidden = !ai;
+    $("search-prev").hidden = $("search-next").hidden = ai;
+    $("search-count").textContent = "";
+    searchBar.classList.remove("no-hit");
+    if (!ai) runSearch();
+    searchInput.focus();
+  }
+
+  function runSemanticSearch() {
+    resetSemanticSearch();
+    const query = searchInput.value.trim();
+    if (!semanticSearch || !query || !ctrl.state.snapshot?.loaded) return;
+    const output = $("search-ai-results");
+    output.hidden = false;
+    const rows = Array.from(lines.children);
+    return runAi("search", "semantic_search_log", undefined, { query, max_results: 20 }, {
+      output,
+      onData: (data, result) => renderSemanticHits(doc, output, data, result, (index) => {
+        const row = rows[index];
+        if (!row || row.parentNode !== lines) return;
+        clearSearchMarks();
+        row.classList.add("search-hit", "search-current");
+        row.scrollIntoView({ block: "center" });
+        updateBacklogUi();
+      }),
+    });
+  }
+
+  $("search-mode-exact").addEventListener("click", () => setSearchMode(false));
+  $("search-mode-ai").addEventListener("click", () => setSearchMode(true));
+  $("search-run-ai").addEventListener("click", runSemanticSearch);
+  searchBar.addEventListener("keydown", (e) => {
+    if (semanticSearch && e.key === "Escape" && !e.isComposing) { e.stopPropagation(); closeSearch(); }
+  });
+  searchInput.addEventListener("input", () => semanticSearch ? resetSemanticSearch() : runSearch());
   searchInput.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === "Enter") { e.preventDefault(); moveHit(e.shiftKey ? 1 : -1); }
+    if (e.key === "Enter") { e.preventDefault(); if (semanticSearch) runSemanticSearch(); else moveHit(e.shiftKey ? 1 : -1); }
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSearch(); }
   });
   $("search-prev").addEventListener("click", () => moveHit(-1));
@@ -848,8 +1414,20 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     savelog: () => guarded(async () => { const r = await ctrl.outputLog(); toast(`ログを保存しました: ${r?.saved_path ?? ""}`); }),
     cliplog: () => guarded(() => showClipboardDialog({ doc, invoke, onError: (e) => toast(String(e)) })),
     config: () => guarded(() => showConfigDialog({ doc, invoke, onSaved: (snap) => ctrl.applySnapshot(snap), onError: (e) => toast(String(e)) })),
-    macro: () => showMacroDialog({ doc, macros, onError: (e) => toast(String(e)) }),
-    debug: () => ctrl.state.snapshot?.debug_mode && showDebugDialog({ doc, invoke, onError: (e) => toast(String(e)) }),
+    macro: () => showMacroDialog({ doc, macros, invokeAi, onError: (e) => toast(String(e)) }),
+    llm: () => guarded(() => showLlmDialog({ doc, invoke, onSaved: (config) => {
+      ++subtitleToggleVersion;
+      aiConfig = config;
+      lastSubtitleAttempt = null;
+      syncAiState();
+      toast("LLM 接続設定を保存しました", 3000);
+    }, onError: (e) => toast(String(e), 10000) })),
+    "ai-drawer": () => {
+      if (drawer.classList.contains("hidden")) openAiTab();
+      else drawer.classList.add("hidden");
+    },
+    "ai-subtitle": () => guarded(toggleSubtitle),
+    debug: () => ctrl.state.snapshot?.debug_mode && showDebugDialog({ doc, invoke, invokeAi, onError: (e) => toast(String(e)) }),
     search: () => openSearch(),
     latest: () => snapBottom(),
     warnings: () => toggleDiagnostics(),
@@ -865,6 +1443,8 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   jumpBtn.addEventListener("click", () => { snapBottom(); focusInput(); });
 
   if (listen) {
+    listen("llm-async-chunk", (e) => ctrl.onAsyncChunk(e.payload)).catch(() => {});
+    listen("llm-stream", (e) => onAiStream(e.payload)).catch(() => {});
     listen("menu-action", (e) => runAction(e.payload)).catch(() => {});
     const overlay = $("drop-overlay");
     listen("tauri://drag-enter", () => overlay.classList.remove("hidden")).catch(() => {});
@@ -977,13 +1557,27 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     render("state");
   });
   doc.addEventListener("keydown", (e) => {
+    if (doc.querySelector(".modal-overlay")) return;
+    if (e.key === "Escape") {
+      if (drawer.contains(doc.activeElement)) {
+        drawer.classList.add("hidden");
+        e.preventDefault();
+        return;
+      }
+      if (!selectionChip.classList.contains("hidden")) {
+        selectionChip.classList.add("hidden");
+        e.preventDefault();
+        return;
+      }
+    }
+    if (drawer.contains(e.target) || e.target === selectionChip || (semanticSearch && searchBar.contains(e.target))) return;
     // Leave typing in any text field (game input, log search, config) alone.
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(doc.activeElement?.tagName ?? "")) return;
-    if (doc.querySelector(".modal-overlay")) return;
     if (ctrl.onPrimitiveKey(e)) { e.preventDefault(); return; }
     if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && ctrl.state.snapshot?.loaded) input.focus();
   });
 
+  syncChoiceFilter();
   ctrl.init().then(() => macros.refresh().catch(() => {})).then(() => focusInput());
   return { ctrl, macros, actions, runAction };
 }

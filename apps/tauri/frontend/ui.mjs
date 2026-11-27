@@ -55,9 +55,10 @@ const WAIT_LABELS = {
 };
 
 /** Input-bar status chip: what the game is waiting for right now. */
-export function waitChip({ loaded, pending, busy, quit, error } = {}) {
+export function waitChip({ loaded, pending, pendingAsync, busy, quit, error } = {}) {
   if (!loaded) return { kind: "idle", text: "" };
   if (quit) return { kind: "quit", text: "終了" };
+  if (pendingAsync) return { kind: "run", text: "AI 生成中…", cancelText: "中断" };
   if (busy || !pending) return error ? { kind: "error", text: "停止中" } : { kind: "run", text: "実行中" };
   const [kind, base] = WAIT_LABELS[pending.input_type] ?? ["str", "入力待ち"];
   let text = base;
@@ -126,4 +127,43 @@ export function relativeTime(sec, nowSec) {
   if (d < 86400 * 30) return `${Math.floor(d / 86400)}日前`;
   const dt = new Date(sec * 1000);
   return `${dt.getFullYear()}/${String(dt.getMonth() + 1).padStart(2, "0")}/${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+export const LLM_PROFILE_KEYS = ["fast_ui", "translate", "deep_debug", "structured_json", "embedding", "story"];
+export const LLM_PROFILE_LABELS = {
+  fast_ui: "軽量 UI", translate: "リアルタイム翻訳", deep_debug: "詳細デバッグ",
+  structured_json: "構造化 JSON", embedding: "意味検索 Embedding", story: "あらすじ要約",
+};
+
+export function isLoopbackUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol) || !/^https?:\/\/[^/]/i.test(url.trim())) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || /^127(?:\.\d{1,3}){3}$/.test(host) || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function isUnsafeForAiAuto(pending, inputSensitive) {
+  if (inputSensitive != null) return inputSensitive;
+  return !!pending && (/^(?:PrimitiveMouseKey|EnterKey|AnyKey|Void|TINPUTS?|INPUTMOUSEKEY|TWAIT)$/i.test(pending.input_type)
+    || (pending.timelimit != null && pending.timelimit !== -1));
+}
+
+export async function callWithRemoteConfirm(invokeCmd, argsBuilder, { confirmRemote, signal } = {}) {
+  if (signal?.aborted) return null;
+  let result = await invokeCmd(argsBuilder(false));
+  while (!signal?.aborted && !result.blocked_remote && !result.cancelled && result.needs_confirmation && confirmRemote) {
+    const approved = await confirmRemote(result.needs_confirmation, signal);
+    if (!approved || signal?.aborted) return null;
+    result = await invokeCmd(argsBuilder(true, result.needs_confirmation.confirm_token));
+  }
+  return signal?.aborted ? null : result;
+}
+
+let requestSequence = 0;
+export function nextRequestId(prefix = "llm") {
+  return prefix + "-" + Date.now() + "-" + ++requestSequence;
 }

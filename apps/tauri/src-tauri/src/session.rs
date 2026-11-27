@@ -1,10 +1,11 @@
 use std::{cell::Cell, ffi::OsString, fs, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 use emuera_console::{CbgViewSnapshot, DisplayLine, FrontendEvent, TooltipSettings};
-use emuera_core::{Config, RgbColor, Warning, decode_era_bytes, encode_era_str};
+use emuera_core::{Config, RgbColor, ScriptPosition, Warning, decode_era_bytes, encode_era_str};
 use emuera_core::key_macro::{KeyMacroStore, MAX_FKEY, MAX_GROUP};
-use emuera_runtime::{HeadlessConsole, InputRequest, InputResponse, InputType, Process, RunOutcome, RuntimeGame};
-use serde::Serialize;
+use emuera_runtime::{DefinedNameType, IdentifierDictionary, HeadlessConsole, InputRequest, InputResponse, InputType, Process, RunOutcome, RuntimeGame};
+use serde::{Deserialize, Serialize};
+use emuera_data::{CsvNameTable, VariableCode};
 
 pub const ASSET_BASE_URL: &str = if cfg!(windows) { "http://emuera.localhost" } else { "emuera://localhost" };
 pub type SessionResult<T> = Result<T, String>;
@@ -57,7 +58,7 @@ impl WindowGeometry {
     }
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct StartupArgs {
     pub game_dir: Option<PathBuf>,
     pub save_dir: Option<PathBuf>,
@@ -87,6 +88,9 @@ impl StartupArgs {
 
 #[derive(Serialize)]
 pub struct SessionSnapshot {
+    pub epoch: u64,
+    pub pending_async: Option<PendingAsyncLlm>,
+    pub ai_input_sensitive: bool,
     pub loaded: bool,
     pub game_dir: Option<PathBuf>,
     pub save_dir: Option<PathBuf>,
@@ -128,6 +132,9 @@ pub struct SessionSnapshot {
 
 #[derive(Serialize)]
 pub struct StepBatch {
+    pub epoch: u64,
+    pub pending_async: Option<PendingAsyncLlm>,
+    pub ai_input_sensitive: bool,
     pub events: Vec<FrontendEvent>,
     pub pending_input: Option<InputRequest>,
     pub await_ms: Option<i64>,
@@ -200,7 +207,16 @@ pub struct HostState {
     pub cbg_hit: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingAsyncLlm {
+    pub request_id: u64,
+    pub kind: String,
+    pub prompt_preview: String,
+    pub stream: bool,
+}
+
 pub struct AppSession {
+    llm_enabled: bool,
     process: Option<Process>,
     macros: KeyMacroStore,
     game_dir: Option<PathBuf>,
@@ -212,6 +228,7 @@ pub struct AppSession {
     warnings_sent: Cell<usize>,
     anime_timer_ms: i32,
     load_seq: u64,
+    session_epoch: u64,
     mouse_pos: (i32, i32),
     client_width: Option<i32>,
     client_height: Option<i32>,
@@ -227,9 +244,9 @@ pub struct AppSession {
 impl Default for AppSession {
     fn default() -> Self {
         Self {
-            process: None, macros: KeyMacroStore::new(), game_dir: None, save_dir: None,
+            llm_enabled: false, process: None, macros: KeyMacroStore::new(), game_dir: None, save_dir: None,
             debug_mode: false, error: None, warnings: Vec::new(), warnings_sent: Cell::new(0), anime_timer_ms: 0,
-            load_seq: 0, mouse_pos: (0, 0), client_width: None, client_height: None, step_budget: 50_000,
+            load_seq: 0, session_epoch: 0, mouse_pos: (0, 0), client_width: None, client_height: None, step_budget: 50_000,
             outcome: None, await_until: None, quit: false, bg_color: None, tooltip: None, cbg: CbgViewSnapshot::default(),
         }
     }
@@ -242,12 +259,30 @@ impl AppSession {
         self.error = Some(msg.into());
     }
 
+    pub(crate) fn recover_from_panic(&mut self, message: &str) -> Self {
+        self.advance_epoch();
+        let mut recovered = Self {
+            session_epoch: self.session_epoch, llm_enabled: self.llm_enabled,
+            debug_mode: self.debug_mode, save_dir: self.save_dir.clone(), ..Self::default()
+        };
+        recovered.set_error(message);
+        recovered
+    }
+
     pub fn from_startup(args: StartupArgs) -> Self {
-        let mut session = Self { debug_mode: args.debug_mode, save_dir: args.save_dir.clone(), ..Self::default() };
-        if let Some(game_dir) = args.game_dir {
-            session.load_game(game_dir, args.save_dir, args.debug_mode);
-        }
+        Self::from_startup_with_llm(args, false)
+    }
+
+    pub(crate) fn from_startup_with_llm(args: StartupArgs, llm_enabled: bool) -> Self {
+        let mut session = Self { llm_enabled, debug_mode: args.debug_mode, save_dir: args.save_dir.clone(), ..Self::default() };
+        session.load_startup_game(args);
         session
+    }
+
+    pub(crate) fn load_startup_game(&mut self, args: StartupArgs) {
+        if let Some(game_dir) = args.game_dir {
+            self.load_game(game_dir, args.save_dir, args.debug_mode);
+        }
     }
 
     pub fn process_mut(&mut self) -> Option<&mut Process> { self.process.as_mut() }
@@ -269,6 +304,53 @@ impl AppSession {
     fn pending(&self) -> Option<InputRequest> {
         if self.quit { return None; }
         self.process.as_ref()?.pending_input().cloned()
+    }
+
+    pub fn set_llm_enabled(&mut self, enabled: bool) {
+        self.llm_enabled = enabled;
+        if let Some(process) = self.process.as_mut() {
+            process.set_llm_ready(enabled);
+        }
+    }
+
+    pub fn snapshot_async_llm(&self) -> Option<(u64, emuera_runtime::AsyncLlmRequest)> {
+        Some((self.session_epoch, self.process.as_ref()?.pending_async()?.clone()))
+    }
+
+    pub fn has_async_llm(&self, epoch: u64, request_id: u64) -> bool {
+        self.session_epoch == epoch && self.process.as_ref().and_then(Process::pending_async)
+            .is_some_and(|req| req.request_id == request_id)
+    }
+
+    pub fn push_async_llm_chunk(&mut self, epoch: u64, request_id: u64, chunk: &str) -> bool {
+        self.has_async_llm(epoch, request_id) && self.process.as_mut()
+            .is_some_and(|process| process.append_async_stream_chunk(request_id, chunk))
+    }
+
+    pub fn apply_async_llm(&mut self, epoch: u64, response: emuera_runtime::AsyncLlmResponse) -> Option<StepBatch> {
+        if !self.has_async_llm(epoch, response.request_id) || !self.process.as_mut()
+            .is_some_and(|process| process.submit_async_llm_result(response))
+        {
+            return None;
+        }
+        Some(self.continue_run())
+    }
+
+    fn pending_async_view(&self) -> Option<PendingAsyncLlm> {
+        use emuera_runtime::AsyncLlmKind;
+        let request = self.process.as_ref()?.pending_async()?;
+        let (kind, prompt) = match &request.kind {
+            AsyncLlmKind::Chat { prompt, .. } => ("chat", prompt),
+            AsyncLlmKind::Stream { prompt, .. } => ("stream", prompt),
+            AsyncLlmKind::Json { prompt, .. } => ("json", prompt),
+            AsyncLlmKind::MemorySearch { query, .. } => ("memory_search", query),
+        };
+        Some(PendingAsyncLlm {
+            request_id: request.request_id,
+            kind: kind.into(),
+            prompt_preview: prompt.chars().take(160).collect(),
+            stream: kind == "stream",
+        })
     }
 
     fn storage_root(&self) -> SessionResult<&Path> {
@@ -295,6 +377,8 @@ impl AppSession {
         let console = self.process.as_ref().map(Process::console);
         self.warnings_sent.set(self.warnings.len());
         SessionSnapshot {
+            epoch: self.session_epoch, pending_async: self.pending_async_view(),
+            ai_input_sensitive: self.choice_filter_input_sensitive(),
             loaded: console.is_some(), game_dir: self.game_dir.clone(), save_dir: self.save_dir.clone(),
             debug_mode: self.debug_mode, title: self.window_title(),
             bg_color: self.bg_color.unwrap_or(c.back_color), fore_color: c.fore_color, focus_color: c.focus_color,
@@ -313,6 +397,7 @@ impl AppSession {
     }
 
     pub fn load_game(&mut self, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: bool) -> SessionSnapshot {
+        self.advance_epoch();
         if let Some(mut previous) = self.process.take() { previous.unload_all_contents(); }
         let macro_path = save_dir.as_ref().unwrap_or(&game_dir).join("macro.txt");
         self.game_dir = Some(game_dir.clone());
@@ -348,6 +433,7 @@ impl AppSession {
                     );
                 }
                 let mut process = Process::new(game, Box::new(console));
+                process.set_llm_ready(self.llm_enabled);
                 match process.begin_title() {
                     Ok(()) => {
                         self.process = Some(process);
@@ -381,6 +467,8 @@ impl AppSession {
         let warnings = self.warnings[sent..].to_vec();
         self.warnings_sent.set(self.warnings.len());
         StepBatch {
+            epoch: self.session_epoch, pending_async: self.pending_async_view(),
+            ai_input_sensitive: self.choice_filter_input_sensitive(),
             warnings,
             events, pending_input: self.pending(), rejected, quit: self.quit, error,
             await_ms: self.await_until.map(|until| {
@@ -401,8 +489,11 @@ impl AppSession {
         if self.await_until.is_some_and(|until| until > Instant::now()) {
             return self.batch(false, self.error.clone());
         }
-        self.await_until = None;
+        let previous_await = self.await_until.take();
+        let previous_outcome = self.outcome.clone();
+        let previous_error = self.error.clone();
         if !self.quit && let Some(process) = self.process.as_mut() {
+            let steps = process.total_steps();
             match process.run(self.step_budget) {
                 Ok(outcome) => {
                     self.quit = outcome == RunOutcome::Quit;
@@ -418,6 +509,11 @@ impl AppSession {
                 }
             }
             self.warnings.extend(process.game_mut().diag.drain());
+            if steps != process.total_steps() || previous_await != self.await_until
+                || previous_outcome != self.outcome || previous_error != self.error
+            {
+                self.advance_epoch();
+            }
         }
         self.batch(false, self.error.clone())
     }
@@ -429,6 +525,7 @@ impl AppSession {
             return self.batch(true, Some(error.to_string()));
         }
         process.console_mut().set_messkip(mes_skip);
+        self.advance_epoch();
         self.continue_run()
     }
 
@@ -440,6 +537,7 @@ impl AppSession {
             process.console_mut().print(text);
             process.console_mut().new_line();
         }
+        self.advance_epoch();
         let cmd = &text[1..];
         let trimmed = cmd.trim();
         if trimmed.eq_ignore_ascii_case("REBOOT") {
@@ -583,6 +681,7 @@ impl AppSession {
     pub fn goto_title(&mut self) -> SessionSnapshot {
         if let Some(process) = self.process.as_mut() {
             process.goto_title();
+            self.advance_epoch();
             self.await_until = None;
             self.quit = false;
             self.continue_run();
@@ -635,6 +734,7 @@ impl AppSession {
             process.apply_config_live(previous);
             return Err(error.to_string());
         }
+        self.advance_epoch();
         self.bg_color = None;
         self.take_events();
         Ok(if reboot { self.reboot_game() } else { self.get_session_state() })
@@ -689,6 +789,7 @@ impl AppSession {
     }
 
     fn execute_debug(&mut self, command: &str, debug_console: bool) -> SessionResult<Option<String>> {
+        self.advance_epoch();
         let process = self.process.as_mut().ok_or("No game loaded")?;
         process.run_debug_command(command, debug_console).map_err(|e| e.to_string())
     }
@@ -890,4 +991,334 @@ fn log_filename(now: SystemTime) -> String {
     let minute = seconds / 60 % 60;
     let second = seconds % 60;
     format!("{year:04}{month:02}{date:02}-{hour:02}{minute:02}{second:02}.log")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticContextSnapshot {
+    pub game_dir: Option<PathBuf>,
+    pub title: String,
+    pub resolved_file: Option<String>,
+    pub excerpt_start_line: usize,
+    pub source_excerpt: String,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharaBriefSnapshot {
+    pub name: String,
+    pub callname: String,
+    pub attributes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisibleButtonSnapshot {
+    pub label: String,
+    pub value: String,
+    pub is_integer: bool,
+    pub tooltip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerContextSnapshot {
+    pub loaded: bool,
+    pub game_dir: Option<PathBuf>,
+    pub title: String,
+    pub plain_tail: String,
+    pub total_lines: usize,
+    pub characters: Vec<CharaBriefSnapshot>,
+    pub buttons: Vec<VisibleButtonSnapshot>,
+    pub pending_input: Option<InputRequest>,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnDeltaSnapshot {
+    pub loaded: bool,
+    pub game_dir: Option<PathBuf>,
+    pub title: String,
+    pub new_lines_text: String,
+    pub since_line: usize,
+    pub total_lines: usize,
+    pub glossary_names: Vec<String>,
+    pub pending_input: Option<InputRequest>,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugMetadataSnapshot {
+    pub loaded: bool,
+    pub debug_mode: bool,
+    pub title: String,
+    pub trace: String,
+    pub var_defs: Vec<String>,
+    pub chara_count: usize,
+    pub has_target: bool,
+    pub has_master: bool,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DryRunExprResult {
+    pub expr: String,
+    pub safe: bool,
+    pub ok: bool,
+    pub value_or_error: String,
+}
+
+fn logical_lines(log: &str) -> Vec<&str> {
+    if log.is_empty() { Vec::new() } else { log.split('\n').collect() }
+}
+
+fn active_character(index: i64, count: usize) -> Option<usize> {
+    usize::try_from(index).ok().filter(|&index| index < count)
+}
+
+pub fn validate_readonly_debug_expr(expr: &str) -> Result<(), String> {
+    let expr = expr.trim();
+    let unsafe_expr = || "Expected a read-only debug expression".to_owned();
+    if expr.is_empty() || expr.len() > 256 || expr.contains(['\r', '\n', ';', '@', '#', '{', '}', '$']) {
+        return Err(unsafe_expr());
+    }
+    let mut chars = expr.chars().peekable();
+    let mut quoted = false;
+    let mut last = None;
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '\\' => { chars.next(); }
+                '"' => { quoted = false; last = Some('"'); }
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek().copied()) {
+            ('"', _) => quoted = true,
+            ('+' | '-', Some(next)) if c == next => return Err(unsafe_expr()),
+            ('=' | '!' | '<' | '>', Some('=')) => {
+                if matches!((last, c), (Some('<'), '<') | (Some('>'), '>')) {
+                    return Err(unsafe_expr());
+                }
+                chars.next();
+            }
+            ('=' | '\\', _) => return Err(unsafe_expr()),
+            ('(', _) if last.is_some_and(|prev: char| prev.is_alphanumeric() || prev == '_') => {
+                return Err(unsafe_expr());
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            last = Some(c);
+        }
+    }
+    if quoted || expr.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word.eq_ignore_ascii_case("RAND")) {
+        return Err(unsafe_expr());
+    }
+    Ok(())
+}
+
+pub fn validate_readonly_debug_expr_with_idents(expr: &str, idents: &IdentifierDictionary) -> Result<(), String> {
+    use emuera_core::{LexEndWith, LexAnalyzeFlag, LexOptions, LexicalAnalyzer, StringStream, Word, lexer::NoMacros};
+    validate_readonly_debug_expr(expr)?;
+    let words = LexicalAnalyzer::analyse(
+        &mut StringStream::new(expr.trim()), LexEndWith::EoL, LexAnalyzeFlag::NONE,
+        &LexOptions::default(), &NoMacros, None,
+    ).map_err(|e| e.to_string())?;
+    for entry in words.collection {
+        if let Word::Identifier(name) = entry.word
+            && matches!(idents.get_defined_name_type(&name), Some(DefinedNameType::UserMacro | DefinedNameType::UserMethod))
+        {
+            return Err("Expected a read-only debug expression without macros or user methods".into());
+        }
+    }
+    Ok(())
+}
+
+impl AppSession {
+    pub fn session_epoch(&self) -> u64 { self.session_epoch }
+
+    fn advance_epoch(&mut self) {
+        self.session_epoch = self.session_epoch.saturating_add(1);
+    }
+
+    pub fn snapshot_diagnostic_context(&self, position: Option<&ScriptPosition>, radius: usize) -> DiagnosticContextSnapshot {
+        let mut snapshot = DiagnosticContextSnapshot {
+            game_dir: self.game_dir.clone(), title: self.window_title(), epoch: self.session_epoch,
+            resolved_file: None, excerpt_start_line: 0, source_excerpt: String::new(),
+        };
+        let Some((dir, pos)) = self.game_dir.as_ref().zip(position) else { return snapshot };
+        let Ok(root) = dir.canonicalize() else { return snapshot };
+        let rel = Path::new(&pos.filename);
+        if rel.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            return snapshot;
+        }
+        for subdir in ["", "erb", "csv"] {
+            let Ok(path) = root.join(subdir).join(rel).canonicalize() else { continue };
+            let Ok(relative) = path.strip_prefix(&root) else { continue };
+            if !path.is_file() || !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+                ["erb", "erh", "csv", "txt"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let decoded = decode_era_bytes(&bytes, self.config().use_language);
+            let line = pos.line_no.max(1) as usize;
+            let start = line.saturating_sub(radius).max(1);
+            let end = line.saturating_add(radius);
+            snapshot.resolved_file = Some(relative.to_string_lossy().into_owned());
+            snapshot.excerpt_start_line = start;
+            snapshot.source_excerpt = decoded.lines().enumerate().skip(start - 1).take(end - start + 1)
+                .map(|(index, text)| format!("{}: {text}", index + 1)).collect::<Vec<_>>().join("\n");
+            break;
+        }
+        snapshot
+    }
+
+    pub fn choice_filter_input_sensitive(&self) -> bool {
+        use emuera_runtime::PendingScriptInput;
+        self.process.as_ref().is_some_and(|process| {
+            matches!(process.state().pending_input_kind, Some(
+                PendingScriptInput::TInputInt { .. } | PendingScriptInput::TInputStr { .. } | PendingScriptInput::MouseKey
+            )) || process.pending_input().is_some_and(|pending| {
+                pending.timelimit != -1 || matches!(pending.input_type,
+                    InputType::PrimitiveMouseKey | InputType::EnterKey | InputType::AnyKey | InputType::Void)
+            })
+        })
+    }
+
+    pub fn snapshot_player_context(&self, tail_lines: usize, max_chars: usize) -> PlayerContextSnapshot {
+        let log = self.get_plain_log();
+        let lines = logical_lines(&log);
+        let mut plain_tail = lines[lines.len().saturating_sub(tail_lines)..].join("\n");
+        if let Some((offset, c)) = plain_tail.char_indices().rev().nth(max_chars) {
+            plain_tail.drain(..offset + c.len_utf8());
+        }
+        let mut characters = Vec::new();
+        let mut buttons = Vec::new();
+        if let Some(process) = &self.process {
+            let game = process.game();
+            let vars = &game.var_data;
+            let mut indices = Vec::new();
+            for index in [vars.master(), vars.target(), vars.assi()].into_iter()
+                .filter_map(|i| active_character(i, vars.characters.len()))
+                .chain(0..vars.characters.len().min(4))
+            {
+                if !indices.contains(&index) { indices.push(index); }
+            }
+            for index in indices.into_iter().take(4) {
+                let chara = &vars.characters[index];
+                let mut attributes = Vec::new();
+                for (code, table) in [
+                    (VariableCode::TALENT, CsvNameTable::Talent), (VariableCode::ABL, CsvNameTable::Abl),
+                    (VariableCode::MARK, CsvNameTable::Mark), (VariableCode::BASE, CsvNameTable::Base),
+                ] {
+                    for (value, name) in chara.data_integer_array[code.slot_index()].iter().zip(game.constant.csv_name_list(table)) {
+                        if *value != 0 && let Some(name) = name {
+                            attributes.push(name.clone());
+                        }
+                    }
+                }
+                characters.push(CharaBriefSnapshot {
+                    name: chara.name().into(), callname: chara.callname().into(), attributes,
+                });
+            }
+            let display = process.console().display_lines();
+            let last_gen = process.console().last_button_generation();
+            buttons = display[display.len().saturating_sub(tail_lines)..].iter()
+                .flat_map(|line| &line.buttons).filter(|button| button.is_button && button.generation == last_gen)
+                .map(|button| VisibleButtonSnapshot {
+                    label: button.to_plain_text(),
+                    value: if button.is_integer { button.input_int.to_string() } else { button.input_str.clone().unwrap_or_default() },
+                    is_integer: button.is_integer, tooltip: button.title.clone(),
+                }).collect();
+        }
+        PlayerContextSnapshot {
+            loaded: self.process.is_some(), game_dir: self.game_dir.clone(), title: self.window_title(),
+            plain_tail, total_lines: lines.len(), characters, buttons, pending_input: self.pending(), epoch: self.session_epoch,
+        }
+    }
+
+    pub fn snapshot_turn_delta(&self, since_line: usize) -> TurnDeltaSnapshot {
+        let log = self.get_plain_log();
+        let lines = logical_lines(&log);
+        let since_line = since_line.min(lines.len());
+        let glossary_names = self.process.as_ref().map(|process| process.game().var_data.characters.iter().take(16)
+            .flat_map(|ch| [ch.name(), ch.callname()]).filter(|name| !name.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        TurnDeltaSnapshot {
+            loaded: self.process.is_some(), game_dir: self.game_dir.clone(), title: self.window_title(),
+            new_lines_text: lines[since_line..].join("\n"), since_line, total_lines: lines.len(),
+            glossary_names, pending_input: self.pending(), epoch: self.session_epoch,
+        }
+    }
+
+    pub fn snapshot_debug_metadata(&self, query: &str, max_defs: usize) -> DebugMetadataSnapshot {
+        let mut snapshot = DebugMetadataSnapshot {
+            loaded: self.process.is_some(), debug_mode: self.debug_mode, title: self.window_title(),
+            trace: String::new(), var_defs: Vec::new(), chara_count: 0, has_target: false, has_master: false,
+            epoch: self.session_epoch,
+        };
+        let Some(process) = &self.process else { return snapshot };
+        let game = process.game();
+        let vars = &game.var_data;
+        snapshot.trace = process.debug_trace_text();
+        snapshot.chara_count = vars.characters.len();
+        snapshot.has_target = active_character(vars.target(), snapshot.chara_count).is_some();
+        snapshot.has_master = active_character(vars.master(), snapshot.chara_count).is_some();
+        let mut defs = Vec::new();
+        for table in [CsvNameTable::Abl, CsvNameTable::Talent, CsvNameTable::Cflag, CsvNameTable::Exp,
+            CsvNameTable::Mark, CsvNameTable::Base, CsvNameTable::Flag, CsvNameTable::Tflag,
+            CsvNameTable::Tcvar, CsvNameTable::Item]
+        {
+            defs.extend(game.constant.csv_name_list(table).iter().enumerate().filter_map(|(index, name)|
+                name.as_ref().map(|name| format!("{table:?}:{index} {name}"))));
+        }
+        defs.extend(vars.user_def_defs.iter().chain(&vars.user_def_chara_defs).map(|def| def.name.clone()));
+        let mut ranked: Vec<_> = defs.into_iter().map(|def| (emuera_llm::keyword_ngram_score(query, &def), def)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        snapshot.var_defs = ranked.into_iter().take(max_defs).map(|(_, def)| def).collect();
+        snapshot
+    }
+
+    pub fn dry_run_debug_expressions(&mut self, exprs: &[String]) -> Vec<DryRunExprResult> {
+        exprs.iter().map(|expr| {
+            let validation = self.process.as_ref().map_or_else(
+                || validate_readonly_debug_expr(expr),
+                |process| validate_readonly_debug_expr_with_idents(expr, &process.game().idents),
+            );
+            let safe = validation.is_ok();
+            let value = validation.and_then(|()| self.process.as_mut().ok_or_else(|| "No game loaded".to_owned())?
+                .eval_debug_expr(expr.trim()).map_err(|e| e.to_string()));
+            DryRunExprResult { expr: expr.clone(), safe, ok: value.is_ok(), value_or_error: value.unwrap_or_else(|e| e) }
+        }).collect()
+    }
+}
+
+pub struct SearchChunkSnapshot {
+    pub line_index: usize,
+    pub preview: String,
+    pub text: String,
+}
+
+pub struct SearchLogSnapshot {
+    pub loaded: bool,
+    pub game_dir: Option<PathBuf>,
+    pub title: String,
+    pub chunks: Vec<SearchChunkSnapshot>,
+    pub epoch: u64,
+}
+
+impl AppSession {
+    pub fn snapshot_search_chunks(&self, max_chunks: usize) -> SearchLogSnapshot {
+        let mut chunks = Vec::new();
+        if let Some(process) = &self.process {
+            chunks.extend(process.console().display_lines().chunks(4).enumerate().rev()
+                .filter_map(|(index, lines)| {
+                    let text = lines.iter().map(|line| line.to_plain_text()).collect::<Vec<_>>().join("\n");
+                    let preview = text.trim().chars().take(240).collect();
+                    (!text.trim().is_empty()).then_some(SearchChunkSnapshot { line_index: index * 4, preview, text })
+                }).take(max_chunks));
+        }
+        SearchLogSnapshot { loaded: self.process.is_some(), game_dir: self.game_dir.clone(),
+            title: self.window_title(), chunks, epoch: self.session_epoch }
+    }
 }

@@ -1,4 +1,6 @@
-mod commands;
+pub mod ai;
+pub mod commands;
+pub mod sidecar;
 pub mod recent;
 pub mod session;
 
@@ -49,10 +51,14 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, MenuItem<Wry>)> {
         .item(&item("zoom-in", "拡大(&I)", "Ctrl++")?)
         .item(&item("zoom-out", "縮小(&U)", "Ctrl+-")?)
         .item(&item("zoom-reset", "等倍に戻す(&Z)", "")?)
+        .separator()
+        .item(&item("ai-drawer", "AI アシストパネル(&A)", "")?)
+        .item(&item("ai-subtitle", "AI ライブ字幕(&L)", "")?)
         .build()?;
     let settings = SubmenuBuilder::new(app, "設定(&S)")
         .item(&item("config", "コンフィグ(&C)…", "Ctrl+,")?)
         .item(&item("macro", "キーボードマクロ(&M)…", "")?)
+        .item(&item("llm", "LLM 接続設定(&L)…", "")?)
         .item(&groups.build()?)
         .build()?;
     let debug_item = MenuItemBuilder::with_id("debug", "デバッグウィンドウ(&D)…").enabled(false).build(app)?;
@@ -64,11 +70,15 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, MenuItem<Wry>)> {
 pub fn run() {
     let args = StartupArgs::parse(std::env::args_os());
     tauri::Builder::default()
-        .manage(SessionHost::new(args))
         .manage(UiState::default())
+        .manage(ai::AiHub::default())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
+            let enabled = llm_config_file(&handle).ok()
+                .and_then(|path| emuera_llm::load_config(&path).ok())
+                .is_some_and(|config| config.enabled);
+            app.manage(SessionHost::new_with_llm(args, enabled));
             if let Some(window) = app.get_webview_window("main") {
                 let (menu, debug_item) = build_menu(&handle)?;
                 window.set_menu(menu)?;
@@ -136,6 +146,24 @@ pub fn run() {
             resolve_game_dir,
             get_ui_env,
             sync_menu,
+            get_llm_config,
+            save_llm_config,
+            resolve_async_llm,
+            cancel_async_llm,
+            list_llm_models,
+            test_llm_connection,
+            cancel_llm_request,
+            get_llm_traces,
+            explain_diagnostic,
+            suggest_debug_watches,
+            analyze_debug_trace,
+            filter_choices,
+            draft_key_macro,
+            semantic_search_log,
+            explain_term,
+            translate_text,
+            get_story_bookmarks,
+            update_story_bookmark,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Emuera");
