@@ -955,6 +955,26 @@ pub struct AssetResponse {
 
 pub fn handle_emuera_asset_request(session: &mut AppSession, path: &str, now_ms: u64) -> AssetResponse {
     let path = path.split('?').next().unwrap_or_default();
+    // EM+EE sound files: `/sound/<name>` from the game's `sound/` folder (no sub-folders or `..`).
+    if let Some(name) = path.strip_prefix("/sound/") {
+        let file = decode_sprite_name(name).and_then(|name| {
+            let dir = session.game_dir.as_ref()?.join("sound");
+            let path = dir.join(&name);
+            (!name.contains(['\\', '/']) && name != ".." && path.is_file()).then_some(path)
+        });
+        let content_type = match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+            Some("mp3") => "audio/mpeg",
+            Some("ogg") => "audio/ogg",
+            Some("wav") => "audio/wav",
+            Some("m4a") | Some("aac") => "audio/aac",
+            Some("flac") => "audio/flac",
+            _ => "application/octet-stream",
+        };
+        return match file.and_then(|p| fs::read(p).ok()) {
+            Some(body) => AssetResponse { status: 200, content_type, cache_control: "max-age=3600", body },
+            None => AssetResponse { status: 404, content_type: "text/plain", cache_control: "no-store", body: b"Not Found".to_vec() },
+        };
+    }
     let png = session.process_mut().and_then(|process| {
         if let Some(name) = path.strip_prefix("/sprite/") {
             let name = decode_sprite_name(name)?;

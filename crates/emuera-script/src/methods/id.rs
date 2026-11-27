@@ -231,6 +231,20 @@ define_builtin_methods! {
     (IsActive, "ISACTIVE", Int, false, false),
     (SaveText, "SAVETEXT", Int, false, false),
     (LoadText, "LOADTEXT", Str, false, false),
+    // EM+EE Phase 5 (methods/runtime_bridge.rs)
+    (GDrawText, "GDRAWTEXT", Int, false, false),
+    (GDrawLine, "GDRAWLINE", Int, false, false),
+    (GDashStyle, "GDASHSTYLE", Int, false, false),
+    (GDrawGWithRotate, "GDRAWGWITHROTATE", Int, false, false),
+    (GGetFont, "GGETFONT", Str, false, false),
+    (GGetFontSize, "GGETFONTSIZE", Int, false, false),
+    (GGetFontStyle, "GGETFONTSTYLE", Int, false, false),
+    (GGetTextSize, "GGETTEXTSIZE", Int, false, false),
+    (GGetPen, "GGETPEN", Int, false, false),
+    (GGetPenWidth, "GGETPENWIDTH", Int, false, false),
+    (GGetBrush, "GGETBRUSH", Int, false, false),
+    (SpriteDisposeAll, "SPRITEDISPOSEALL", Int, false, false),
+    (ExistSound, "EXISTSOUND", Int, false, false),
     // EM+EE Phase 2 (methods/reflect.rs)
     (ExistFunction, "EXISTFUNCTION", Int, false, false),
     (ExistMeth, "EXISTMETH", Int, false, false),
@@ -370,6 +384,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 254);
+        assert_eq!(BUILTIN_METHODS.len(), 267);
     }
 }

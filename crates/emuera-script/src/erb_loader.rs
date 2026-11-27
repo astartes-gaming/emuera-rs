@@ -2423,7 +2423,7 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
         InstructionArg::OptInt(Some(e))
         | InstructionArg::OptStr(Some(e))
         | InstructionArg::ReturnF(Some(e)) => collect_expr_user_calls(e, out),
-        InstructionArg::OutputLog { file, hide_info } => {
+        InstructionArg::StrOptInt { text: file, int: hide_info } => {
             file.iter().chain(hide_info.iter()).for_each(|e| collect_expr_user_calls(e, out));
         }
         InstructionArg::OptInt(None)

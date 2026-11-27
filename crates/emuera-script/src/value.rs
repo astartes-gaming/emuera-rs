@@ -114,6 +114,8 @@ pub trait ConsoleQuery {
     fn line_count(&self) -> i64 {
         0
     }
+    /// EM+EE PLAYSOUND / PLAYBGM / STOPSOUND / STOPBGM / SET*VOLUME.
+    fn emit_sound(&mut self, _cmd: emuera_core::SoundCommand) {}
     /// EM+EE `GETDISPLAYLINE`: plain text of display line `line_no` (empty when out of range).
     fn display_line(&self, _line_no: i64) -> String {
         String::new()
@@ -386,7 +388,20 @@ pub enum GraphicsCall {
     GSetColor { id: i64, argb: i64, x: i64, y: i64 },
     GGetColor { id: i64, x: i64, y: i64 },
     GSetBrush { id: i64, argb: i64 },
-    GSetFont { id: i64, name: String, size: i64 },
+    GSetFont { id: i64, name: String, size: i64, style: i64 },
+    // EM+EE Phase 5
+    GDrawText { id: i64, text: String, x: i64, y: i64 },
+    GDrawLine { id: i64, x0: i64, y0: i64, x1: i64, y1: i64 },
+    GDashStyle { id: i64, style: i64, cap: i64 },
+    GDrawGWithRotate { id: i64, src_id: i64, angle: i64, x: Option<i64>, y: Option<i64> },
+    GGetFontSize { id: i64 },
+    GGetFontStyle { id: i64 },
+    GGetPen { id: i64 },
+    GGetPenWidth { id: i64 },
+    GGetBrush { id: i64 },
+    /// Width (or height when `height`) of `text` drawn with the given font (GGETTEXTSIZE).
+    GTextSize { text: String, font: String, size: i64, style: i64, height: bool },
+    SpriteDisposeAll { include_csv: bool },
     GSetPen { id: i64, argb: i64, width: i64 },
     GDrawSprite {
         id: i64,
@@ -454,6 +469,10 @@ pub enum GraphicsCall {
 
 /// Bridge trait for Phase 3/4 `#FUNCTION`/`#FUNCTIONS` calls and function-scoped private `#DIM` vars.
 pub trait UserMethodInvoker {
+    /// EM+EE GGETFONT: font name set by GSETFONT ("" when none).
+    fn graphics_font_name(&self, _id: i64) -> String {
+        String::new()
+    }
     /// EM+EE `EXISTFUNCTION`: 0 = none / built-in, 1 = normal function, 2 = `#FUNCTION`, 3 = `#FUNCTIONS`.
     fn function_kind(&self, _name: &str, _ignore_case: bool) -> i64 {
         0

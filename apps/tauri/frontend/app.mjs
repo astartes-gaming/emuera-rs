@@ -7,6 +7,7 @@ import {
   renderBgImages, renderHtmlIsland,
 } from "./renderer.mjs";
 import { InputHistory, createMacroController, resolveMacroKey } from "./macros.mjs";
+import { createSoundPlayer } from "./sound.mjs";
 import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog, showLlmDialog, showRemoteConfirmDialog } from "./dialogs.mjs";
 import {
   MAX_DIAGNOSTICS, LEVEL_LABEL, diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition,
@@ -286,6 +287,10 @@ export function createSessionController({
       if (!batch || (batch.epoch != null && s.epoch != null && batch.epoch < s.epoch)) return batch;
       applyAssets(batch);
       if (batch.events?.length) s.console = applyFrontendEvents(s.console, batch.events, maxLog());
+      // EM+EE PLAYSOUND / PLAYBGM...: side effects, handled by the DOM layer's sound player.
+      for (const ev of batch.events ?? []) {
+        if (ev && typeof ev === "object" && "Sound" in ev) onNotify({ kind: "sound", cmd: ev.Sound });
+      }
       if (batch.anime_timer_ms != null) s.console.animeTimerMs = batch.anime_timer_ms;
       if (s.console.animeTimerMs !== animeMs) setAnime(s.console.animeTimerMs);
       s.pending = batch.pending_input ?? null;
@@ -626,6 +631,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   let semanticSearch = false;
 
   const macros = createMacroController(invoke);
+  const sound = createSoundPlayer({
+    getAssetBaseUrl: () => ctrl.state.assetBaseUrl,
+    onLog: (msg) => console.warn(`[sound] ${msg}`),
+  });
   const toast = (msg, ms = 6000) => {
     status.textContent = msg;
     win.clearTimeout(statusTimer);
@@ -648,7 +657,8 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     },
     onNotify: (n) => {
       if (n.kind === "error") toast(`エラー: ${n.message}`, 10000);
-      else if (n.kind === "quit") toast("ゲームが終了しました", 0);
+      else if (n.kind === "quit") { sound.stopAll(); toast("ゲームが終了しました", 0); }
+      else if (n.kind === "sound") sound.handle(n.cmd);
       else if (n.kind === "diagnostics") { renderDiagnostics(); diagBadge.classList.add("pulse"); win.setTimeout(() => diagBadge.classList.remove("pulse"), 1200); }
     },
   });

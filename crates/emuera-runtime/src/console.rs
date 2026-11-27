@@ -296,6 +296,7 @@ impl ConsoleQuery for LlmConsoleQuery<'_> {
         fn emit_add_bg_image(&mut self, sprite_name: &str, depth: i64, opacity: f32);
         fn emit_remove_bg_image(&mut self, sprite_name: &str);
         fn emit_clear_bg_image(&mut self);
+        fn emit_sound(&mut self, cmd: emuera_core::SoundCommand);
         fn line_count(&self) -> i64;
         fn display_line(&self, line_no: i64) -> String;
         fn html_string_len(&self, html: &str, pixel: bool, config: &Config) -> i64;
@@ -795,6 +796,10 @@ impl HeadlessConsole {
 }
 
 impl ConsoleQuery for HeadlessConsole {
+    fn emit_sound(&mut self, cmd: emuera_core::SoundCommand) {
+        self.frontend_events.push(FrontendEvent::Sound(cmd));
+    }
+
     fn mouse_b(&self) -> String {
         self.hovered_button.clone()
     }

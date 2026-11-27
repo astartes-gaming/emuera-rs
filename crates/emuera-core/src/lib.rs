@@ -1,3 +1,4 @@
+pub mod sound;
 pub mod color;
 pub mod config;
 pub mod encoding;
@@ -32,3 +33,5 @@ pub use stream::{
     EraStreamReader, StringStream, compare_erb_paths_hash_priority, discover_files,
     discover_files_prioritized, split_era_lines,
 };
+
+pub use sound::SoundCommand;

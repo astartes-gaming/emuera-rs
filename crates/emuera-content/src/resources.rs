@@ -229,6 +229,8 @@ pub struct ContentStore {
     graphics: HashMap<i32, GraphicsImage>,
     graphics_epoch: u64,
     asset_revision: u64,
+    /// Fonts for GDRAWTEXT / GGETTEXTSIZE (game `font/` folder, then system fonts).
+    pub fonts: crate::FontStore,
 }
 
 impl ContentStore {
@@ -257,6 +259,18 @@ impl ContentStore {
     pub fn insert_sprite(&mut self, name: &str, sprite: Sprite) {
         self.asset_revision = self.asset_revision.wrapping_add(1);
         self.sprites.insert(name.to_uppercase(), sprite);
+    }
+
+    /// EM+EE `SPRITEDISPOSEALL`: disposes sprites made by ERB (SpriteG / animations), and with
+    /// `include_csv` also the resource-CSV sprites. Returns how many were removed.
+    pub fn sprite_dispose_all(&mut self, include_csv: bool) -> usize {
+        let before = self.sprites.len();
+        self.sprites.retain(|_, s| !include_csv && matches!(s, Sprite::SpriteF(_)));
+        let removed = before - self.sprites.len();
+        if removed > 0 {
+            self.asset_revision = self.asset_revision.wrapping_add(1);
+        }
+        removed
     }
 
     pub fn sprite_dispose(&mut self, name: &str) -> bool {
@@ -367,6 +381,7 @@ impl ContentStore {
     }
 
     pub fn load_contents(&mut self, game_dir: impl AsRef<Path>, _config: &Config, diag: &mut DiagnosticSink) -> Result<(), EmueraError> {
+        self.fonts = crate::FontStore::new(Some(game_dir.as_ref().join("font")));
         let root = game_dir.as_ref().join("resources");
         if !root.try_exists()? {
             return Ok(());

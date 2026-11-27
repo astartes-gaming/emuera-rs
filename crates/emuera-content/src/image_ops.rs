@@ -14,6 +14,10 @@ pub struct GraphicsImage {
     pub brush: Option<u32>,
     pub pen: Option<(u32, i32)>,
     pub font: Option<(String, i32)>,
+    /// EM+EE GSETFONT 4th argument (FONTSTYLE bits).
+    pub font_style: i32,
+    /// EM+EE GDASHSTYLE (dash style, dash cap).
+    pub dash: (i32, i32),
     pub(crate) canvas: RgbaImage,
     created: bool,
 }
@@ -30,6 +34,8 @@ impl GraphicsImage {
             brush: None,
             pen: None,
             font: None,
+            font_style: 0,
+            dash: (0, 0),
             canvas: RgbaImage::new(0, 0),
             created: false,
         }
@@ -37,6 +43,11 @@ impl GraphicsImage {
 
     pub fn is_created(&self) -> bool {
         self.created
+    }
+
+    /// Mutable pixels of a created image (EM+EE drawing primitives).
+    pub fn bitmap_mut(&mut self) -> Option<&mut RgbaImage> {
+        self.created.then_some(&mut self.canvas)
     }
 
     pub fn bitmap(&self) -> Option<&RgbaImage> {

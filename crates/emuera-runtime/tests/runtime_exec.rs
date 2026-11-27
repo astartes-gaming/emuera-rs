@@ -1874,3 +1874,67 @@ QUIT
     quit(&mut process);
     assert_eq!(flags(&process, 1), [1]);
 }
+
+#[test]
+fn em_ee_phase5_graphics_text_lines_rotation_and_sound_commands() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF GCREATE(1, 200, 50) == 0
+    THROW GCREATE
+GSETFONT 1, "MS Gothic", 20, 1
+SIF GGETFONT(1) != "MS Gothic" || GGETFONTSIZE(1) != 20 || GGETFONTSTYLE(1) != 1
+    THROW font getters
+GSETBRUSH 1, 0xFFFF0000
+SIF GDRAWTEXT(1, "あいう", 0, 0) == 0
+    THROW GDRAWTEXT
+GGETTEXTSIZE "あいう", "MS Gothic", 20
+SIF RESULT <= 0 || RESULT:1 <= 0
+    THROW GGETTEXTSIZE
+GSETPEN 1, 0xFF00FF00, 3
+SIF GGETPEN(1) != 0xFF00FF00 || GGETPENWIDTH(1) != 3 || GGETBRUSH(1) != 0xFFFF0000
+    THROW pen / brush getters
+GDASHSTYLE 1, 1, 0
+SIF GDRAWLINE(1, 0, 40, 199, 40) == 0 || GGETCOLOR(1, 1, 40) != 0xFF00FF00
+    THROW GDRAWLINE
+GCREATE 2, 10, 4
+GCLEAR 2, 0xFF0000FF
+SIF GDRAWGWITHROTATE(1, 2, 90, 100, 25) == 0 || GGETCOLOR(1, 100, 25) != 0xFF0000FF
+    THROW GDRAWGWITHROTATE
+SIF SPRITEDISPOSEALL(1) != 0 || EXISTSOUND("none.mp3") != 0
+    THROW SPRITEDISPOSEALL / EXISTSOUND
+PLAYSOUND "se.mp3", 2
+PLAYBGM "bgm.ogg"
+SETSOUNDVOLUME 150
+SETBGMVOLUME 40
+STOPSOUND
+STOPBGM
+BITMAP_CACHE_ENABLE 1
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    let text_pixels = process.contents().graphics(1).and_then(|g| g.bitmap()).map(|b| {
+        b.enumerate_pixels().filter(|(_, y, p)| *y < 30 && p.0 == [255, 0, 0, 255]).count()
+    });
+    assert!(text_pixels.unwrap_or(0) > 20, "GDRAWTEXT painted red glyph pixels: {text_pixels:?}");
+    use emuera_core::SoundCommand as S;
+    let sounds: Vec<S> = process
+        .console_mut()
+        .take_frontend_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            emuera_console::FrontendEvent::Sound(cmd) => Some(cmd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sounds, [
+        S::PlaySound { file: "se.mp3".into(), count: 2 },
+        S::PlayBgm { file: "bgm.ogg".into() },
+        S::SoundVolume(100),
+        S::BgmVolume(40),
+        S::StopSound,
+        S::StopBgm,
+    ]);
+}

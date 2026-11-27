@@ -19,7 +19,7 @@ pub use console::VirtualConsole;
 pub use html::{html_split_to_width, html_string_len};
 pub use measure::{MonospaceStringMeasure, StringMeasure};
 pub use parts::{
-    BackgroundImageLayer, DivPart,
+    BackgroundImageLayer, DivPart, SoundCommand,
     ButtonValue, CbgLayerKind, CbgLayerView, CbgViewSnapshot, DisplayButton, DisplayLine,
     DisplayPart, FrontendEvent, ImagePart, ShapeKind, ShapePart, SpriteLookup, StyledStringPart,
     color_to_html_string,

@@ -1570,17 +1570,17 @@ pub fn build_instruction_arg(
             )?;
             let mut args = if wc.eol() { Vec::new() } else { parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)? };
             if args.len() > 2 {
-                return Err(EmueraError::code("OUTPUTLOGの引数が多すぎます"));
+                return Err(EmueraError::code(format!("{}の引数が多すぎます", code.canonical_name())));
             }
             let hide_info = if args.len() == 2 { args.pop().flatten() } else { None };
             let file = args.pop().flatten();
             if file.as_ref().is_some_and(|e| e.value_type() != ValueType::Str) {
-                return Err(EmueraError::code("OUTPUTLOGの1番目の引数は文字列でなければなりません"));
+                return Err(EmueraError::code(format!("{}の1番目の引数は文字列でなければなりません", code.canonical_name())));
             }
             if hide_info.as_ref().is_some_and(|e| e.value_type() != ValueType::Int) {
-                return Err(EmueraError::code("OUTPUTLOGの2番目の引数は整数でなければなりません"));
+                return Err(EmueraError::code(format!("{}の2番目の引数は整数でなければなりません", code.canonical_name())));
             }
-            Ok(InstructionArg::OutputLog { file, hide_info })
+            Ok(InstructionArg::StrOptInt { text: file, int: hide_info })
         }
         ArgKind::SpMethod => {
             let mut st = StringStream::new(raw_arg);

@@ -868,7 +868,8 @@ fn graphics_method_arity_and_type_checks() {
         "GSETCOLOR(1, 2)",
         "GSETBRUSH(1, 2, 3)",
         "GSETFONT(1, \"f\")",
-        "GSETFONT(1, \"f\", 2, 3)",
+        // EM+EE: GSETFONT takes an optional 4th argument (font style), so 4 args are valid.
+        "GSETFONT(1, \"f\", 2, 3, 4)",
         "GSETPEN(1, 2)",
         "GDRAWSPRITE(1, \"s\", 1)",
         "GDRAWSPRITE(1, \"s\", 1, 2, 3)",

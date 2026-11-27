@@ -926,6 +926,71 @@ impl RuntimeMethodInvoker<'_> {
         let save_base = self.save_dir.unwrap_or(self.game_dir);
         let contents = &mut *self.contents;
         match call {
+            // ---------------- EM+EE Phase 5 drawing / queries
+            GDrawText { id, text, x, y } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let (x, y) = (coordinate(x)?, coordinate(y)?);
+                let image = contents.graphics(id).expect("created graphics");
+                let (name, size) = image.font.clone()
+                    .unwrap_or_else(|| (env.config.font_name.clone(), env.config.font_size));
+                let style = image.font_style;
+                let color = image.brush.unwrap_or(0xff00_0000 | env.config.fore_color.to_packed_i64() as u32);
+                let Some(font) = contents.fonts.resolve(&name) else { return Ok(0) };
+                if let Some(bitmap) = contents.graphics_mut(id).bitmap_mut() {
+                    emuera_content::draw_text(bitmap, &font, &text, x, y, size as f32, style, color);
+                }
+                Ok(1)
+            }
+            GDrawLine { id, x0, y0, x1, y1 } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let (x0, y0, x1, y1) = (coordinate(x0)?, coordinate(y0)?, coordinate(x1)?, coordinate(y1)?);
+                let image = contents.graphics_mut(id);
+                let (color, width) = image.pen.unwrap_or((0xff00_0000 | env.config.fore_color.to_packed_i64() as u32, 1));
+                let (dash, cap) = image.dash;
+                if let Some(bitmap) = image.bitmap_mut() {
+                    emuera_content::draw_line(bitmap, x0, y0, x1, y1, color, width, dash, cap);
+                }
+                Ok(1)
+            }
+            GDashStyle { id, style, cap } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                contents.graphics_mut(id).dash = (i32::try_from(style).unwrap_or(0), i32::try_from(cap).unwrap_or(0));
+                Ok(1)
+            }
+            GDrawGWithRotate { id, src_id, angle, x, y } => {
+                let (id, src_id) = (graphics_id(id)?, graphics_id(src_id)?);
+                let Some((w, h)) = graphics_size(contents, id) else { return Ok(0) };
+                let Some(src) = contents.graphics(src_id).and_then(|g| g.bitmap()).cloned() else { return Ok(0) };
+                let cx = x.map_or(f64::from(w) / 2.0, |v| v as f64);
+                let cy = y.map_or(f64::from(h) / 2.0, |v| v as f64);
+                if let Some(bitmap) = contents.graphics_mut(id).bitmap_mut() {
+                    emuera_content::draw_rotated(bitmap, &src, angle as f64, cx, cy);
+                }
+                Ok(1)
+            }
+            GGetFontSize { id } | GGetFontStyle { id } | GGetPen { id } | GGetPenWidth { id } | GGetBrush { id } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let image = contents.graphics(id).expect("created graphics");
+                let fore = 0xff00_0000 | env.config.fore_color.to_packed_i64() as u32;
+                let back = 0xff00_0000 | env.config.back_color.to_packed_i64() as u32;
+                Ok(match call {
+                    GGetFontSize { .. } => image.font.as_ref().map_or(0, |f| i64::from(f.1)),
+                    GGetFontStyle { .. } => i64::from(image.font_style),
+                    GGetPen { .. } => i64::from(image.pen.map_or(fore, |p| p.0)),
+                    GGetPenWidth { .. } => i64::from(image.pen.map_or(1, |p| p.1)),
+                    _ => i64::from(image.brush.unwrap_or(back)),
+                })
+            }
+            GTextSize { text, font, size, style, height } => {
+                let Some(font) = contents.fonts.resolve(&font) else { return Ok(0) };
+                let (w, h) = emuera_content::measure_text(&font, &text, size.clamp(1, 4096) as f32, (style & 0xF) as i32);
+                Ok(i64::from(if height { h } else { w }))
+            }
+            SpriteDisposeAll { include_csv } => Ok(contents.sprite_dispose_all(include_csv) as i64),
             GCreated { id } | GWidth { id } | GHeight { id } => {
                 let Some((w, h)) = graphics_size(contents, graphics_id(id)?) else { return Ok(0) };
                 Ok(match call { GWidth { .. } => i64::from(w), GHeight { .. } => i64::from(h), _ => 1 })
@@ -976,10 +1041,11 @@ impl RuntimeMethodInvoker<'_> {
                         image.g_set_color(color, x, y);
                     }
                     GSetBrush { argb: color, .. } => image.brush = Some(argb(color)?),
-                    GSetFont { name, size, .. } => {
+                    GSetFont { name, size, style, .. } => {
                         let Ok(size) = i32::try_from(size) else { return Ok(0) };
                         if size <= 0 { return Ok(0) }
                         image.font = Some((name, size));
+                        image.font_style = i32::try_from(style).unwrap_or(0) & 0xF;
                     }
                     GSetPen { argb: color, width, .. } => image.pen = Some((argb(color)?, coordinate(width)?)),
                     _ => unreachable!(),
@@ -1184,6 +1250,14 @@ fn cbg_view(cbg: &CbgState, contents: &ContentStore) -> CbgViewSnapshot {
 }
 
 impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
+    fn graphics_font_name(&self, id: i64) -> String {
+        i32::try_from(id)
+            .ok()
+            .and_then(|id| self.contents.graphics(id))
+            .and_then(|g| g.font.as_ref().map(|f| f.0.clone()))
+            .unwrap_or_default()
+    }
+
     fn function_kind(&self, name: &str, ignore_case: bool) -> i64 {
         let upper = name.to_uppercase();
         let label = self.program.labels.iter().find(|l| {

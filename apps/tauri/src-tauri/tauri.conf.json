@@ -15,7 +15,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' http://emuera.localhost emuera://localhost; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' http://emuera.localhost emuera://localhost; connect-src 'self' ipc: http://ipc.localhost; media-src 'self' http://emuera.localhost emuera://localhost"
     },
     "withGlobalTauri": true
   },

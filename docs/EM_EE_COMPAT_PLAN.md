@@ -159,3 +159,21 @@ Phase 3（拡張データ構造・`VarExt*.csv`・EM バイナリ拡張/`ZipSave
 ### 6.3 未対応・近似
 - `<div>` の幅・位置はバックエンドが算出した px をそのまま使用（EM+EE 実機との 1px 単位の一致は未検証）。
 - `TOOLTIP_IMG` / `TOOLTIP_FORMAT` は設定値の保持のみで、フロントエンドのツールチップ表示はフォント指定まで。
+
+---
+
+## 7. Phase 5 実施結果
+
+### 7.1 グラフィックス（`crates/emuera-content/src/text_draw.rs` ほか）
+- `GDRAWTEXT`（GSETBRUSH 色・GSETFONT のフォント/サイズ/スタイル、改行対応）, `GGETTEXTSIZE`（幅を RESULT、高さを RESULT:1）, `GDRAWLINE`（GSETPEN 色・太さ）, `GDASHSTYLE`（実線/ダッシュ/ドット/ダッシュ+ドット×2、端点 直角/丸/三角）, `GDRAWGWITHROTATE`（双線形補間、中心省略時は描画先の中心）。
+- `GSETFONT` 第4引数（フォントスタイル）, `GGETFONT` / `GGETFONTSIZE` / `GGETFONTSTYLE` / `GGETPEN` / `GGETPENWIDTH` / `GGETBRUSH`, `SPRITEDISPOSEALL`（引数非0で resources CSV 由来も破棄）。
+- フォント: ゲームの `font/`（ttf/otf/ttc）→ システムフォント（`%WINDIR%\Fonts`）の順にファミリー名・フルネームで解決（`ab_glyph` + `ttf-parser`）。
+- `BITMAP_CACHE_ENABLE`: WinForms 描画の内部最適化のため受理のみ。
+
+### 7.2 サウンド
+- `PLAYSOUND file[, count]` / `STOPSOUND` / `PLAYBGM` / `STOPBGM` / `SETSOUNDVOLUME` / `SETBGMVOLUME`（0〜100 にクランプ）→ `FrontendEvent::Sound(SoundCommand)`。`EXISTSOUND` は `sound/` 配下の存在確認。
+- Tauri: `emuera://.../sound/<name>` で `sound/` のファイルを配信（サブフォルダ・`..` は拒否）、CSP に `media-src` を追加。`frontend/sound.mjs`: SE 10 チャンネル（満杯時は最古を停止）・再生回数・ループ BGM・音量、MIDI はログのみでスキップ。
+
+### 7.3 未対応・近似
+- `GDRAWTEXT` の縁取り（GSETPEN による輪郭）は未対応。斜体は簡易シアー。
+- ゲーム再起動時に再生中の BGM は止めていない（終了時のみ停止）。

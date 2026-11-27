@@ -911,8 +911,11 @@ pub struct BackgroundImageLayer {
     pub opacity: f32,
 }
 
+pub use emuera_core::SoundCommand;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrontendEvent {
+    Sound(SoundCommand),
     SetTextBox(String),
     UpdateBgImages(Vec<BackgroundImageLayer>),
     UpdateHtmlIsland(Vec<DisplayLine>),

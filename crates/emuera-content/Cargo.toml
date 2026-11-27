@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 emuera-core = { path = "../emuera-core" }
+ab_glyph = "0.2"
+ttf-parser = "0.25"
 image.workspace = true
 serde.workspace = true
 thiserror.workspace = true

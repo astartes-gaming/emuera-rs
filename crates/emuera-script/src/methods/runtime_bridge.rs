@@ -130,8 +130,40 @@ pub fn check_args(
             check_fixed_types(name, args, &[ValueType::Int, ValueType::Int, ValueType::Int])
         }
         BuiltinMethodId::GSetFont => {
-            check_fixed_types(name, args, &[ValueType::Int, ValueType::Str, ValueType::Int])
+            check_arg_counts(name, args, &[3, 4])?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            (2..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
         }
+        BuiltinMethodId::GDrawText => {
+            check_arg_counts(name, args, &[2, 4])?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            (2..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::GDrawLine => check_fixed_types(name, args, &[ValueType::Int; 5]),
+        BuiltinMethodId::GDashStyle => check_fixed_types(name, args, &[ValueType::Int; 3]),
+        BuiltinMethodId::GDrawGWithRotate => {
+            check_arg_counts(name, args, &[3, 5])?;
+            (0..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::GGetFont
+        | BuiltinMethodId::GGetFontSize
+        | BuiltinMethodId::GGetFontStyle
+        | BuiltinMethodId::GGetPen
+        | BuiltinMethodId::GGetPenWidth
+        | BuiltinMethodId::GGetBrush => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::GGetTextSize => {
+            check_arg_counts(name, args, &[3, 4])?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            (2..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::SpriteDisposeAll => {
+            check_arg_counts(name, args, &[0, 1])?;
+            (0..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::ExistSound => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::GDrawSprite => {
             check_arg_counts(name, args, &[2, 4, 6, 7])?;
             require_arg(name, args, 0, ValueType::Int)?;
@@ -392,7 +424,33 @@ fn build_graphics_call(
         M::GSetColor => G::GSetColor { id: i!(0), argb: i!(1), x: i!(2), y: i!(3) },
         M::GGetColor => G::GGetColor { id: i!(0), x: i!(1), y: i!(2) },
         M::GSetBrush => G::GSetBrush { id: i!(0), argb: i!(1) },
-        M::GSetFont => G::GSetFont { id: i!(0), name: s!(1), size: i!(2) },
+        M::GSetFont => G::GSetFont {
+            id: i!(0),
+            name: s!(1),
+            size: i!(2),
+            style: if args.len() > 3 { i!(3) } else { 0 },
+        },
+        M::GDrawText => G::GDrawText {
+            id: i!(0),
+            text: s!(1),
+            x: if args.len() > 2 { i!(2) } else { 0 },
+            y: if args.len() > 3 { i!(3) } else { 0 },
+        },
+        M::GDrawLine => G::GDrawLine { id: i!(0), x0: i!(1), y0: i!(2), x1: i!(3), y1: i!(4) },
+        M::GDashStyle => G::GDashStyle { id: i!(0), style: i!(1), cap: i!(2) },
+        M::GDrawGWithRotate => G::GDrawGWithRotate {
+            id: i!(0),
+            src_id: i!(1),
+            angle: i!(2),
+            x: if args.len() > 3 { Some(i!(3)) } else { None },
+            y: if args.len() > 4 { Some(i!(4)) } else { None },
+        },
+        M::GGetFontSize => G::GGetFontSize { id: i!(0) },
+        M::GGetFontStyle => G::GGetFontStyle { id: i!(0) },
+        M::GGetPen => G::GGetPen { id: i!(0) },
+        M::GGetPenWidth => G::GGetPenWidth { id: i!(0) },
+        M::GGetBrush => G::GGetBrush { id: i!(0) },
+        M::SpriteDisposeAll => G::SpriteDisposeAll { include_csv: args.first().is_some_and(Option::is_some) && i!(0) != 0 },
         M::GSetPen => G::GSetPen { id: i!(0), argb: i!(1), width: i!(2) },
         M::GDrawSprite => {
             let gid = i!(0);
@@ -677,6 +735,32 @@ pub fn eval(
             Ok(Value::Int(1))
         }
 
+        BuiltinMethodId::GGetFont => {
+            let gid = arg_int(args, 0, ctx)?;
+            Ok(Value::Str(ctx.user_methods.as_deref().map(|u| u.graphics_font_name(gid)).unwrap_or_default()))
+        }
+        BuiltinMethodId::GGetTextSize => {
+            // Width is the return value (RESULT); the height goes to RESULT:1.
+            let text = arg_str(args, 0, ctx)?;
+            let font = arg_str(args, 1, ctx)?;
+            let size = arg_int(args, 2, ctx)?;
+            let style = if args.len() > 3 { arg_int(args, 3, ctx)? } else { 0 };
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
+                return Err(not_impl_bridge(id, &env.position));
+            };
+            let mk = |height| GraphicsCall::GTextSize { text: text.clone(), font: font.clone(), size, style, height };
+            let width = invoker.call_graphics(mk(false), &mut env)?;
+            let height = invoker.call_graphics(mk(true), &mut env)?;
+            ctx.vars.set_result_x(&[width, height]);
+            Ok(Value::Int(width))
+        }
+        BuiltinMethodId::ExistSound => {
+            let file = arg_str(args, 0, ctx)?;
+            let exists = crate::methods::reflect::game_relative_path(ctx, &format!("sound/{file}"))
+                .is_some_and(|p| p.is_file());
+            Ok(Value::Int(i64::from(exists)))
+        }
         _ => {
             let call = build_graphics_call(id, args, ctx)?;
             let (invoker, mut env) = ctx.split_user();

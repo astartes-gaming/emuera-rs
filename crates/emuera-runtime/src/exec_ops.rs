@@ -361,7 +361,7 @@ pub(crate) fn exec_non_flow_instruction(
         }
         OUTPUTLOG => {
             let (file, hide_info) = match arg {
-                InstructionArg::OutputLog { file, hide_info } => (file.clone(), hide_info.clone()),
+                InstructionArg::StrOptInt { text: file, int: hide_info } => (file.clone(), hide_info.clone()),
                 _ => (None, None),
             };
             let pos = position(env);
@@ -465,6 +465,36 @@ pub(crate) fn exec_non_flow_instruction(
         | TRYCALLFORMF => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
         // EM+EE: the variable was registered as a DYNAMIC private `#DIM` at load time.
         VARI | VARS => {}
+        PLAYSOUND => {
+            let (file, count) = match arg {
+                InstructionArg::StrOptInt { text, int } => (text.clone(), int.clone()),
+                _ => (None, None),
+            };
+            let pos = position(env);
+            let (file, count) = env.with_eval_ctx(pos, |ctx| -> Result<_, EmueraError> {
+                let file = file.as_ref().map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
+                let count = count.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(1);
+                Ok((file, count))
+            })?;
+            env.console.emit_sound(emuera_core::SoundCommand::PlaySound { file, count });
+        }
+        PLAYBGM => {
+            let file = text(env, arg)?;
+            env.console.emit_sound(emuera_core::SoundCommand::PlayBgm { file });
+        }
+        STOPSOUND => env.console.emit_sound(emuera_core::SoundCommand::StopSound),
+        STOPBGM => env.console.emit_sound(emuera_core::SoundCommand::StopBgm),
+        SETSOUNDVOLUME | SETBGMVOLUME => {
+            let volume = ints(env, arg)?.first().copied().unwrap_or(100).clamp(0, 100);
+            env.console.emit_sound(if code == SETSOUNDVOLUME {
+                emuera_core::SoundCommand::SoundVolume(volume)
+            } else {
+                emuera_core::SoundCommand::BgmVolume(volume)
+            });
+        }
+        BITMAP_CACHE_ENABLE => {
+            ints(env, arg)?;
+        }
         // No network access: report "not allowed by config" (4) or "could not reach the URL" (3).
         UPDATECHECK => env.vars.set_result(if env.config.forbid_update_check { 4 } else { 3 }),
         CALLSHARP => {

@@ -86,8 +86,8 @@ pub enum InstructionArg {
     OptStr(Option<Expr>),
     StrForm(StrFormExpr),
     RawStr(String),
-    /// EM+EE `OUTPUTLOG [file][, hideInfo]`.
-    OutputLog { file: Option<Expr>, hide_info: Option<Expr> },
+    /// `[str][, int]` (EM+EE `OUTPUTLOG [file][, hideInfo]`, `PLAYSOUND file[, count]`).
+    StrOptInt { text: Option<Expr>, int: Option<Expr> },
     MethodExpr(Expr),
     Set {
         lhs: VariableRef,
