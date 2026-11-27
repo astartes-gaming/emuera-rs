@@ -12,3 +12,5 @@ emuera-script = { path = "../emuera-script" }
 emuera-runtime = { path = "../emuera-runtime" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+emuera-llm = { path = "../emuera-llm" }
+tokio.workspace = true

@@ -1,3 +1,5 @@
+mod ai_playtest;
+
 use emuera_core::{
     Config, DiagnosticSink, EmueraError, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937,
     Warning, WarningLevel,
@@ -166,6 +168,7 @@ fn main() -> ExitCode {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_usage();
         print_run_usage();
+        ai_playtest::usage();
         return ExitCode::SUCCESS;
     }
 
@@ -174,6 +177,7 @@ fn main() -> ExitCode {
         "eval" => run_eval_cmd(&args[1..]),
         "check" => run_check_cmd(&args[1..]),
         "run" => run_cmd(&args[1..]),
+        "ai-playtest" | "replay" => ai_playtest::command(&args[1..], args[0] == "replay"),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -813,6 +817,7 @@ fn run_game(options: &mut RunOptions, report: &mut RunReport) -> Result<(), Box<
     let console = CapturedConsole {
         inner: HeadlessConsole::new(),
         output: Rc::clone(&output),
+        button_generation: None,
     };
     let mut process = Process::new(game, Box::new(console));
     let result = drive_process(&mut process, options, report);
@@ -837,6 +842,12 @@ fn drive_process(
         match process.run(remaining_steps)? {
             RunOutcome::Quit => report.outcome = "Quit",
             RunOutcome::StepLimitReached { .. } => report.outcome = "StepLimitReached",
+            RunOutcome::AwaitAsync(req) => {
+                process.submit_async_llm_result(emuera_runtime::AsyncLlmResponse::offline(
+                    req.request_id, "CLI legacy run mode does not support async LLM",
+                ));
+                continue;
+            }
             RunOutcome::Await { .. } if options.auto_wait => continue,
             RunOutcome::Await { ms } => {
                 report.outcome = "Await";
@@ -891,6 +902,7 @@ fn next_response(
 struct CapturedConsole {
     inner: HeadlessConsole,
     output: Rc<Cell<Option<HeadlessConsole>>>,
+    button_generation: Option<Rc<Cell<i64>>>,
 }
 
 impl Drop for CapturedConsole {
@@ -978,6 +990,16 @@ impl ConsoleQuery for CapturedConsole {
 }
 
 impl RuntimeConsole for CapturedConsole {
+    fn on_wait_input(&mut self, request: &InputRequest) {
+        self.inner.on_wait_input(request);
+        if let Some(generation) = &self.button_generation {
+            generation.set(self.inner.virtual_console().last_button_generation());
+        }
+    }
+
+    fn display_lines(&self) -> &[emuera_runtime::DisplayLine] { self.inner.display_lines() }
+    fn plain_log_text(&self) -> String { self.inner.plain_log_text() }
+
     forward_console! {
         print_html_with_sprites(self: &mut Self, html: &str, no_newline: bool, sprites: Option<&dyn emuera_runtime::SpriteLookup>) -> Result<(), EmueraError>;
         print_img_with_sprites(self: &mut Self, name: &str, sprites: Option<&dyn emuera_runtime::SpriteLookup>);
@@ -1017,7 +1039,6 @@ impl RuntimeConsole for CapturedConsole {
         output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
         last_line_is_temporary(self: &Self) -> bool;
         configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);
-        on_wait_input(self: &mut Self, req: &InputRequest);
         print_button_c(self: &mut Self, text: &str, value: ButtonValue, right_align: bool, config: &Config);
     }
 }
