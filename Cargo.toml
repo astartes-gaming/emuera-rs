@@ -8,6 +8,7 @@ members = [
     "crates/emuera-runtime",
     "crates/emuera-cli",
     "crates/emuera-console",
+    "crates/emuera-llm",
     "apps/tauri/src-tauri",
 ]
 
@@ -22,6 +23,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "webp"] }
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "charset", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "net", "macros", "time", "io-util", "sync"] }
