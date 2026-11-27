@@ -275,6 +275,12 @@ pub enum FunctionCode {
     PRINTCPERLINE,
     SAVENOS,
     ENCODETOUNI,
+    LLM_CHAT,
+    LLM_STREAM,
+    LLM_JSON,
+    LLM_CANCEL,
+    LLM_MEM_ADD,
+    LLM_MEM_SEARCH,
 }
 
 /// Flag bitmask mirroring `FunctionIdentifier.cs` traits.
@@ -366,6 +372,7 @@ pub enum ArgKind {
     SpPower,
     SpSet,
     SpMethod,
+    SpLlm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +384,19 @@ pub struct InstructionMeta {
 }
 
 impl FunctionCode {
+    pub(crate) const LLM_OPT_IN_CODES: [Self; 6] = [
+        Self::LLM_CHAT,
+        Self::LLM_STREAM,
+        Self::LLM_JSON,
+        Self::LLM_CANCEL,
+        Self::LLM_MEM_ADD,
+        Self::LLM_MEM_SEARCH,
+    ];
+
+    pub fn is_llm_opt_in(self) -> bool {
+        Self::LLM_OPT_IN_CODES.contains(&self)
+    }
+
     pub fn lookup(name_upper: &str) -> Option<Self> {
         lookup_instruction(name_upper)
     }
@@ -813,6 +833,12 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "PRINTCPERLINE" => FunctionCode::PRINTCPERLINE,
         "SAVENOS" => FunctionCode::SAVENOS,
         "ENCODETOUNI" => FunctionCode::ENCODETOUNI,
+        "LLM_CHAT" => FunctionCode::LLM_CHAT,
+        "LLM_STREAM" => FunctionCode::LLM_STREAM,
+        "LLM_JSON" => FunctionCode::LLM_JSON,
+        "LLM_CANCEL" => FunctionCode::LLM_CANCEL,
+        "LLM_MEM_ADD" => FunctionCode::LLM_MEM_ADD,
+        "LLM_MEM_SEARCH" => FunctionCode::LLM_MEM_SEARCH,
         _ => return None,
     })
 }
@@ -1138,5 +1164,11 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::PRINTCPERLINE => m("PRINTCPERLINE", MS.or(EX), A::SpGetInt),
         C::SAVENOS => m("SAVENOS", MS.or(EX), A::SpGetInt),
         C::ENCODETOUNI => m("ENCODETOUNI", MS.or(EX), A::StrExpression),
+        C::LLM_CHAT => m("LLM_CHAT", EX, A::SpLlm),
+        C::LLM_STREAM => m("LLM_STREAM", EX, A::SpLlm),
+        C::LLM_JSON => m("LLM_JSON", EX, A::SpLlm),
+        C::LLM_CANCEL => m("LLM_CANCEL", EX, A::Void),
+        C::LLM_MEM_ADD => m("LLM_MEM_ADD", EX, A::SpLlm),
+        C::LLM_MEM_SEARCH => m("LLM_MEM_SEARCH", EX, A::SpLlm),
     }
 }

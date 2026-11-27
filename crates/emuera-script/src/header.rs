@@ -4,7 +4,7 @@ use crate::value::{EvalContext, HeadlessConsoleQuery};
 use emuera_core::{
     Config, DiagnosticSink, EmueraError, EraStreamReader, LexAnalyzeFlag, LexEndWith, LexOptions,
     LexicalAnalyzer, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937, StringStream,
-    WarningLevel, Word, WordCollection, discover_files, DefineMacro,
+    StrEndWith, WarningLevel, Word, WordCollection, discover_files, DefineMacro,
 };
 use emuera_data::{ConstantData, VariableData};
 use std::collections::VecDeque;
@@ -90,6 +90,10 @@ impl HeaderFileLoader {
         result.macros_added = idents.macro_count().saturating_sub(macros_before);
         result.vars_added =
             (idents.user_global_var_count() + idents.user_chara_var_count()).saturating_sub(vars_before);
+        vars.llm_chara_exposure = (no_error && idents.llm_enabled()).then(|| emuera_data::variable::LlmCharaExposure {
+            ignore_case: config.ignore_case,
+            allowed_vars: idents.llm_exposed_vars().to_vec(),
+        });
         result.had_error = !no_error;
         Ok(result)
     }
@@ -181,9 +185,17 @@ fn load_single_header(
         } else {
             sharp_id
         };
-        LexicalAnalyzer::skip_white_space(&mut st, &lex_opts);
+        if !matches!(sharp_upper.as_str(), "LLM_ENABLE" | "LLM_EXPOSE") {
+            LexicalAnalyzer::skip_white_space(&mut st, &lex_opts);
+        }
 
         match sharp_upper.as_str() {
+            "LLM_ENABLE" | "LLM_EXPOSE" => {
+                if let Err(e) = analyze_llm_directive(&sharp_upper, &st, idents) {
+                    diag.warn(e.to_string(), Some(pos), WarningLevel::Error);
+                    no_error = false;
+                }
+            }
             "DEFINE" => {
                 if let Err(e) = analyze_sharp_define(&mut st, &pos, config, idents, diag) {
                     diag.warn(
@@ -240,6 +252,95 @@ fn load_single_header(
     }
 
     no_error
+}
+
+fn analyze_llm_directive(
+    directive: &str,
+    st: &StringStream,
+    idents: &mut IdentifierDictionary,
+) -> Result<(), EmueraError> {
+    let input = st.substring_from_current();
+    let input = input.trim_start();
+    if directive == "LLM_ENABLE" {
+        if !input.is_empty() && !input.starts_with(';') {
+            return Err(EmueraError::code("#LLM_ENABLEに引数は指定できません"));
+        }
+        if let Some(name) = idents.llm_opt_in_name_conflict() {
+            return Err(EmueraError::code(format!(
+                "#LLM_ENABLEで予約される名前{name}は既に使われています"
+            )));
+        }
+        idents.enable_llm();
+        return Ok(());
+    }
+
+    if !idents.llm_enabled() {
+        return Err(EmueraError::code("#LLM_EXPOSEの前に#LLM_ENABLEが必要です"));
+    }
+    for (table, name) in parse_llm_exposures(input)? {
+        idents.add_llm_exposed_var(table, name);
+    }
+    Ok(())
+}
+
+fn parse_llm_exposures(mut input: &str) -> Result<Vec<(String, String)>, EmueraError> {
+    let malformed = || EmueraError::code("#LLM_EXPOSEの引数はTABLE:NAME形式で指定してください");
+    let mut entries = Vec::new();
+    loop {
+        let colon = input.find([':', ',', ';']).ok_or_else(malformed)?;
+        if input.as_bytes()[colon] != b':' {
+            return Err(malformed());
+        }
+        let table = input[..colon].trim().to_ascii_uppercase();
+        if !matches!(
+            table.as_str(),
+            "ABL" | "EXP" | "TALENT" | "PALAM" | "TRAIN" | "MARK" | "ITEM" | "BASE"
+                | "SOURCE" | "EX" | "STR" | "EQUIP" | "TEQUIP" | "FLAG" | "TFLAG"
+                | "CFLAG" | "TCVAR" | "CSTR" | "STAIN" | "CDFLAG1" | "CDFLAG2"
+                | "STRNAME" | "TSTR" | "SAVESTR" | "GLOBAL" | "GLOBALS" | "NAME"
+                | "CALLNAME"
+        ) {
+            return Err(EmueraError::code(format!(
+                "#LLM_EXPOSEで指定できないテーブルです: {table}"
+            )));
+        }
+
+        input = input[colon + 1..].trim_start();
+        let name = if let Some(quoted) = input.strip_prefix('"') {
+            let mut name_stream = StringStream::new(quoted);
+            let name = LexicalAnalyzer::read_string(&mut name_stream, StrEndWith::DoubleQuotation)?;
+            if name_stream.current() != '"' {
+                return Err(malformed());
+            }
+            let end = quoted
+                .char_indices()
+                .nth(name_stream.position())
+                .ok_or_else(malformed)?
+                .0;
+            input = quoted[end + 1..].trim_start();
+            name
+        } else {
+            let end = input.find([',', ';']).unwrap_or(input.len());
+            let name = input[..end].trim();
+            if name.contains([':', '"']) {
+                return Err(malformed());
+            }
+            input = &input[end..];
+            name.to_owned()
+        };
+        if name.trim().is_empty() {
+            return Err(malformed());
+        }
+        entries.push((table, name));
+
+        if let Some(rest) = input.strip_prefix(',') {
+            input = rest;
+        } else if input.is_empty() || input.starts_with(';') {
+            return Ok(entries);
+        } else {
+            return Err(malformed());
+        }
+    }
 }
 
 fn analyze_sharp_define(

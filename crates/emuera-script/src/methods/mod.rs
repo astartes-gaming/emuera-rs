@@ -19,6 +19,7 @@ pub fn check_builtin_args(
     args: &[Option<Expr>],
     idents: &IdentifierDictionary,
 ) -> Result<(), EmueraError> {
+    ensure_builtin_enabled(id, idents)?;
     match id {
         BuiltinMethodId::GetChara
         | BuiltinMethodId::GetSpChara
@@ -127,6 +128,7 @@ pub fn eval_builtin(
     args: &[Option<Expr>],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EmueraError> {
+    ensure_builtin_enabled(id, ctx.idents)?;
     match id {
         BuiltinMethodId::GetChara
         | BuiltinMethodId::GetSpChara
@@ -228,6 +230,19 @@ pub fn eval_builtin(
 
         _ => runtime_bridge::eval(id, args, ctx),
     }
+}
+
+fn ensure_builtin_enabled(
+    id: BuiltinMethodId,
+    idents: &IdentifierDictionary,
+) -> Result<(), EmueraError> {
+    if id.is_llm_opt_in() && !idents.llm_enabled() {
+        return Err(EmueraError::code(format!(
+            "{}を使うには#LLM_ENABLEが必要です",
+            id.canonical_name()
+        )));
+    }
+    Ok(())
 }
 
 pub fn unique_restructure_builtin(

@@ -185,6 +185,152 @@ impl std::ops::DerefMut for ExecConsole<'_> {
     }
 }
 
+/// LLM query data shared by the console adapter and the method invoker during evaluation.
+pub(crate) struct LlmQueries {
+    ready: bool,
+    last_error: String,
+    last_json: std::collections::BTreeMap<String, crate::LlmJsonValue>,
+}
+
+impl LlmQueries {
+    pub fn new(llm: &crate::llm::LlmRuntimeState) -> Self {
+        Self {
+            ready: llm.ready,
+            last_error: llm.last_error.clone(),
+            last_json: llm.last_json.clone(),
+        }
+    }
+}
+
+pub(crate) struct LlmConsoleQuery<'a> {
+    pub inner: &'a mut dyn ConsoleQuery,
+    pub llm: &'a std::cell::RefCell<LlmQueries>,
+}
+
+macro_rules! forward_console_queries {
+    (@method $name:ident ($($receiver:tt)*) ($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
+        fn $name($($receiver)* $(, $arg: $ty)*) $(-> $ret)? {
+            forward_console_queries!(@self $($receiver)*).inner.$name($($arg),*)
+        }
+    };
+    (@self & $this:ident) => { $this };
+    (@self & mut $this:ident) => { $this };
+    ($(fn $name:ident(& $($receiver:ident)+ $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(forward_console_queries!(@method $name (& $($receiver)+) ($($arg: $ty),*) $(-> $ret)?);)*
+    };
+}
+
+impl ConsoleQuery for LlmConsoleQuery<'_> {
+    fn llm_ready(&self) -> i64 {
+        i64::from(self.llm.borrow().ready)
+    }
+
+    fn llm_last_error(&self) -> String {
+        self.llm.borrow().last_error.clone()
+    }
+
+    fn llm_json_int(&self, field: &str, default: i64) -> i64 {
+        match self.llm.borrow().last_json.get(field) {
+            Some(crate::LlmJsonValue::Int(value)) => *value,
+            _ => default,
+        }
+    }
+
+    fn llm_json_str(&self, field: &str, default: &str) -> String {
+        match self.llm.borrow().last_json.get(field) {
+            Some(crate::LlmJsonValue::Str(value)) => value.clone(),
+            _ => default.to_owned(),
+        }
+    }
+
+    fn llm_json_bool(&self, field: &str, default: i64) -> i64 {
+        match self.llm.borrow().last_json.get(field) {
+            Some(crate::LlmJsonValue::Bool(value)) => i64::from(*value),
+            _ => i64::from(default != 0),
+        }
+    }
+
+    forward_console_queries! {
+        fn line_count(&self) -> i64;
+        fn is_timeout(&self) -> i64;
+        fn window_title(&self) -> Option<&str>;
+        fn set_window_title(&mut self, title: &str);
+        fn draw_line_str(&self) -> Option<&str>;
+        fn get_st_bar(&self, pattern: &str, config: &Config) -> String;
+        fn color(&self, config: &Config) -> i64;
+        fn def_color(&self, config: &Config) -> i64;
+        fn bg_color(&self, config: &Config) -> i64;
+        fn def_bg_color(&self, config: &Config) -> i64;
+        fn focus_color(&self, config: &Config) -> i64;
+        fn font(&self, config: &Config) -> String;
+        fn chk_font(&self, name: &str) -> i64;
+        fn font_style(&self) -> i64;
+        fn current_align(&self) -> &'static str;
+        fn current_redraw(&self) -> i64;
+        fn line_is_empty(&self) -> bool;
+        fn is_skip(&self) -> bool;
+        fn messkip(&self) -> bool;
+        fn mouse_skip(&self) -> bool;
+        fn client_width(&self, config: &Config) -> i64;
+        fn client_height(&self, config: &Config) -> i64;
+        fn mouse_x(&self) -> i64;
+        fn mouse_y(&self) -> i64;
+        fn is_active(&self) -> bool;
+        fn set_anime_timer(&mut self, ms: i32);
+        fn get_key(&self, vk: i64) -> i64;
+        fn get_key_triggered(&self, vk: i64) -> i64;
+        fn html_get_printed_str(&self, line_no: i64) -> Result<String, EmueraError>;
+        fn html_pop_printing_str(&mut self) -> Result<String, EmueraError>;
+        fn current_file(&self) -> &str;
+        fn current_function(&self) -> &str;
+        fn current_line(&self) -> i64;
+        fn emit_print(&mut self, text: &str);
+        fn emit_print_plain(&mut self, text: &str);
+        fn emit_print_single_line(&mut self, text: &str);
+        fn emit_print_html(&mut self, html: &str, no_newline: bool) -> Result<(), EmueraError>;
+        fn emit_print_img(&mut self, name: &str);
+        fn emit_print_html_with_lookup(&mut self, html: &str, no_newline: bool, lookup: Option<&emuera_script::SpriteSizeLookup<'_>>) -> Result<(), EmueraError>;
+        fn emit_print_img_with_lookup(&mut self, name: &str, lookup: Option<&emuera_script::SpriteSizeLookup<'_>>);
+        fn emit_print_shape(&mut self, kind: &str, params: &[i32]);
+        fn emit_print_temporary_line(&mut self, text: &str);
+        fn emit_new_line(&mut self);
+        fn emit_print_c(&mut self, text: &str, right_align: bool, config: &Config);
+        fn emit_draw_line(&mut self, config: &Config);
+        fn emit_draw_custom_line(&mut self, pattern: &str, config: &Config) -> Result<(), EmueraError>;
+        fn emit_set_draw_line_str(&mut self, s: Option<String>);
+        fn emit_print_button_c_int(&mut self, text: &str, value: i64, right_align: bool, config: &Config);
+        fn emit_print_button_c_str(&mut self, text: &str, value: &str, right_align: bool, config: &Config);
+        fn last_line_is_empty(&self) -> bool;
+        fn emit_print_button_int(&mut self, text: &str, value: i64);
+        fn emit_print_button_str(&mut self, text: &str, value: &str);
+        fn emit_clear_display(&mut self);
+        fn emit_clear_lines(&mut self, count: usize);
+        fn emit_clear_text_box(&mut self);
+        fn emit_debug_print(&mut self, text: &str);
+        fn emit_debug_new_line(&mut self);
+        fn emit_debug_clear(&mut self);
+        fn emit_set_color(&mut self, color: i64);
+        fn emit_reset_color(&mut self);
+        fn emit_set_bg_color(&mut self, color: i64);
+        fn emit_reset_bg_color(&mut self);
+        fn emit_set_focus_color(&mut self, color: i64);
+        fn emit_set_font(&mut self, name: Option<&str>);
+        fn emit_set_font_style(&mut self, style: i64);
+        fn emit_set_alignment(&mut self, align: TextAlignment);
+        fn emit_set_redraw(&mut self, redraw: bool);
+        fn emit_reset_style(&mut self);
+        fn emit_set_use_user_style(&mut self, v: bool);
+        fn emit_set_use_set_color_style(&mut self, v: bool);
+        fn emit_set_is_timeout(&mut self, timeout: bool);
+        fn emit_set_is_skip(&mut self, skip: bool);
+        fn emit_set_tooltip_color(&mut self, fg: i64, bg: i64);
+        fn emit_set_tooltip_delay(&mut self, ms: i32);
+        fn emit_set_tooltip_duration(&mut self, ms: i32);
+        fn emit_set_position(&mut self, position: Option<ScriptPosition>, function: &str);
+        fn emit_output_log(&self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
+    }
+}
+
 pub(crate) struct ContentSprites<'a>(pub &'a emuera_content::ContentStore);
 
 impl SpriteLookup for ContentSprites<'_> {
@@ -203,6 +349,7 @@ impl SpriteLookup for FnSpriteLookup<'_> {
 
 /// Output sink used by the process.
 pub trait RuntimeConsole: ConsoleQuery {
+    fn last_button_generation(&self) -> i64 { 0 }
     fn display_lines(&self) -> &[DisplayLine] { &[] }
     fn take_frontend_events(&mut self) -> Vec<FrontendEvent> { Vec::new() }
     fn debug_console_log(&self) -> String { String::new() }
@@ -261,6 +408,7 @@ pub trait RuntimeConsole: ConsoleQuery {
     /// Applies a fresh config snapshot (front ends with a layout engine override this).
     fn configure(&mut self, _config: &Config, _replace: &ReplaceConfig) {}
     /// Advances button generation state when entering a wait for input (`EmueraConsole.newGeneration`).
+    fn flush_pending_line(&mut self) {}
     fn on_wait_input(&mut self, _req: &InputRequest) {}
     /// `PRINTBUTTONC` / `PRINTBUTTONLC`: pads to `print_c_length` then prints the button.
     fn print_button_c(&mut self, text: &str, value: ButtonValue, right_align: bool, config: &Config) {
@@ -909,6 +1057,10 @@ impl ConsoleQuery for HeadlessConsole {
 }
 
 impl RuntimeConsole for HeadlessConsole {
+    fn last_button_generation(&self) -> i64 {
+        self.inner.last_button_generation()
+    }
+
     fn display_lines(&self) -> &[DisplayLine] {
         HeadlessConsole::display_lines(self)
     }
@@ -1204,12 +1356,16 @@ impl RuntimeConsole for HeadlessConsole {
         self.sync_style();
     }
 
-    fn on_wait_input(&mut self, req: &InputRequest) {
+    fn flush_pending_line(&mut self) {
         if !self.inner.line_is_empty() {
             self.inner.print_flush(false);
             self.record_new_line();
             self.sync_output();
         }
+    }
+
+    fn on_wait_input(&mut self, req: &InputRequest) {
+        self.flush_pending_line();
         let is_int = matches!(req.input_type, InputType::IntValue | InputType::IntButton);
         let is_str = req.input_type == InputType::StrValue;
         let line = self.position.as_ref().map(|p| (p.filename.clone(), p.line_no));

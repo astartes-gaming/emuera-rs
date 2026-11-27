@@ -3,9 +3,10 @@ use crate::eval::{eval_int, eval_str};
 use crate::value::{ColorMatrix, GraphicsCall};
 use crate::var_eval;
 use crate::methods::id::BuiltinMethodId;
-use crate::methods::{check_fixed_types, check_min_max, require_arg};
+use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
 use crate::value::{EvalContext, Value, ValueType};
 use emuera_core::{EmueraError, ScriptPosition, WarningLevel};
+use emuera_data::{ConstantData, UserDefCharaArray, UserDefinedVarStorage, VariableCode, VariableData};
 
 pub fn check_args(
     id: BuiltinMethodId,
@@ -13,6 +14,17 @@ pub fn check_args(
     args: &[Option<Expr>],
 ) -> Result<(), EmueraError> {
     match id {
+        BuiltinMethodId::LlmReady | BuiltinMethodId::LlmLastError => {
+            check_fixed_types(name, args, &[])
+        }
+        BuiltinMethodId::LlmCharaBrief => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::LlmEscapeHtml => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonStr | BuiltinMethodId::LlmJsonBool => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            optional_arg(name, args, 1, id.return_type())
+        }
+
         BuiltinMethodId::IsSkip
         | BuiltinMethodId::MouseSkip
         | BuiltinMethodId::MesSkip
@@ -447,12 +459,92 @@ fn build_graphics_call(
     })
 }
 
+pub fn format_chara_brief(constant: &ConstantData, vars: &VariableData, chara_id: i64) -> String {
+    let Some(exposure) = &vars.llm_chara_exposure else { return String::new() };
+    let Ok(index) = usize::try_from(chara_id) else { return String::new() };
+    let norm_var = |name: &str| crate::ident::normalize_key(name, exposure.ignore_case);
+    let Some(chara) = vars.characters.get(index) else { return String::new() };
+    let mut brief: String = if chara.callname().is_empty() { chara.name() } else { chara.callname() }
+        .chars().take(800).collect();
+    for (table, name) in &exposure.allowed_vars {
+        if brief.chars().count() == 800 {
+            break;
+        }
+        let Some(code) = VariableCode::from_name(table, true) else { continue };
+        let value = if matches!(code, VariableCode::NAME | VariableCode::CALLNAME) {
+            continue;
+        } else if let Some(i) = constant.try_keyword_to_int(code, name, -1)
+            .or_else(|| name.parse().ok()).and_then(|i| usize::try_from(i).ok())
+        {
+            let slot = code.slot_index();
+            match (code.is_chara(), code.is_str()) {
+                (true, false) => chara.data_integer_array.get(slot).and_then(|v| v.get(i)).map(i64::to_string),
+                (true, true) => chara.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| s.as_deref().unwrap_or("").to_owned()),
+                (false, false) => vars.data_integer_array.get(slot).and_then(|v| v.get(i)).map(i64::to_string),
+                (false, true) => vars.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| s.as_deref().unwrap_or("").to_owned()),
+            }
+        } else {
+            match (code, vars.user_def_storage.get(&norm_var(name))) {
+                (VariableCode::GLOBAL, Some(UserDefinedVarStorage::Int1D(v))) => v.first().map(i64::to_string),
+                (VariableCode::GLOBALS, Some(UserDefinedVarStorage::Str1D(v))) => v.first().map(|s| s.as_deref().unwrap_or("").to_owned()),
+                (VariableCode::CFLAG | VariableCode::CSTR, _) => vars.user_def_chara_defs.iter()
+                    .position(|def| norm_var(&def.name) == norm_var(name) && def.is_str == code.is_str())
+                    .and_then(|slot| chara.user_def_vars.get(slot))
+                    .and_then(|storage| match storage {
+                        UserDefCharaArray::Int1D(v) => v.first().map(i64::to_string),
+                        UserDefCharaArray::Str1D(v) => v.first().map(|s| s.as_deref().unwrap_or("").to_owned()),
+                        UserDefCharaArray::Int2D(v) => v.get(0, 0).map(i64::to_string),
+                        UserDefCharaArray::Str2D(v) => v.get(0, 0).map(|s| s.as_deref().unwrap_or("").to_owned()),
+                    }),
+                _ => None,
+            }
+        };
+        if let Some(value) = value {
+            let remaining = 800 - brief.chars().count();
+            brief.extend(" ".chars().chain(name.chars()).chain("=".chars()).chain(value.chars()).take(remaining));
+        }
+    }
+    brief
+}
+
 pub fn eval(
     id: BuiltinMethodId,
     args: &[Option<Expr>],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EmueraError> {
     match id {
+        BuiltinMethodId::LlmReady => Ok(Value::Int(ctx.console.llm_ready())),
+        BuiltinMethodId::LlmLastError => Ok(Value::Str(ctx.console.llm_last_error())),
+        BuiltinMethodId::LlmCharaBrief => {
+            let chara_id = arg_int(args, 0, ctx)?;
+            Ok(Value::Str(format_chara_brief(ctx.constant, ctx.vars, chara_id)))
+        }
+        BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonBool => {
+            let field = arg_str(args, 0, ctx)?;
+            let default = match args.get(1).and_then(Option::as_ref) {
+                Some(expr) => eval_int(expr, ctx)?,
+                None => 0,
+            };
+            let value = if id == BuiltinMethodId::LlmJsonInt {
+                ctx.console.llm_json_int(&field, default)
+            } else {
+                ctx.console.llm_json_bool(&field, default)
+            };
+            Ok(Value::Int(value))
+        }
+        BuiltinMethodId::LlmJsonStr => {
+            let field = arg_str(args, 0, ctx)?;
+            let default = match args.get(1).and_then(Option::as_ref) {
+                Some(expr) => eval_str(expr, ctx)?,
+                None => String::new(),
+            };
+            Ok(Value::Str(ctx.console.llm_json_str(&field, &default)))
+        }
+        BuiltinMethodId::LlmEscapeHtml => {
+            let text = arg_str(args, 0, ctx)?;
+            let escaped = super::string::html_escape(&text);
+            Ok(Value::Str(escaped.replace("&apos;", "&#39;")))
+        }
         BuiltinMethodId::ChkFont => {
             let font = eval_str(args[0].as_ref().unwrap(), ctx)?;
             Ok(Value::Int(ctx.console.chk_font(&font)))

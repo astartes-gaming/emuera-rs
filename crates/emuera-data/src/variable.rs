@@ -143,6 +143,12 @@ impl UserDefinedVarStorage {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LlmCharaExposure {
+    pub ignore_case: bool,
+    pub allowed_vars: Vec<(String, String)>,
+}
+
 /// Complete game variable state (`VariableData.cs`) without global static references.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariableData {
@@ -168,6 +174,9 @@ pub struct VariableData {
     pub last_load_version: i64,
     pub last_load_no: i64,
     pub last_load_text: String,
+    /// Exposure declared by the loaded script header.
+    #[serde(skip)]
+    pub llm_chara_exposure: Option<LlmCharaExposure>,
 }
 
 impl VariableData {
@@ -221,6 +230,7 @@ impl VariableData {
             last_load_version: -1,
             last_load_no: -1,
             last_load_text: String::new(),
+            llm_chara_exposure: None,
         };
         data.reset_to_default(constant, replace);
         data

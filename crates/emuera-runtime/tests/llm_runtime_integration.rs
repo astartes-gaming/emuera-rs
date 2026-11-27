@@ -1,0 +1,304 @@
+use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
+
+use emuera_runtime::{
+    AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, CompactJsonSchema,
+    HeadlessConsole, InputResponse, LlmJsonValue, LlmMemoryEntry, LlmMemoryStore, Process,
+    RunOutcome, RuntimeGame, build_chara_brief, save_load::save_file_path,
+};
+use serde_json::json;
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(script: &str, header: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).unwrap();
+        let root = loop {
+            let root = parent.join(format!(
+                "runtime-llm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&root) {
+                Ok(()) => break root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        };
+        fs::create_dir(root.join("csv")).unwrap();
+        fs::create_dir(root.join("erb")).unwrap();
+        let script = format!("@SYSTEM_TITLE\n{script}\n");
+        for (file, text) in [
+            ("csv/GAMEBASE.CSV", "コード,12345\nバージョン,1000\n"),
+            ("csv/CFLAG.CSV", "0,好感度\n1,非公開\n"),
+            ("csv/CSTR.CSV", "0,紹介\n"),
+            ("csv/FLAG.CSV", "0,進行度\n"),
+            ("csv/CHARA0.CSV", "番号,0\n名前,名前\n呼び名,愛称\n"),
+            ("erb/test.erh", header),
+            ("erb/test.erb", &script),
+        ] {
+            fs::write(root.join(file), format!("\u{feff}{text}")).unwrap();
+        }
+        Self(root)
+    }
+
+    fn process(&self) -> Process {
+        let game = RuntimeGame::load_from_dir(&self.0, None, false, false).unwrap();
+        let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+        process.begin_title().unwrap();
+        process
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn run(process: &mut Process) -> RunOutcome {
+    process.run(10_000).unwrap()
+}
+
+fn pending(process: &mut Process) -> AsyncLlmRequest {
+    let RunOutcome::AwaitAsync(request) = run(process) else {
+        panic!("expected an async request");
+    };
+    assert_eq!(process.pending_async(), Some(&request));
+    assert_eq!(run(process), RunOutcome::AwaitAsync(request.clone()));
+    request
+}
+
+#[test]
+fn chat_yields_once_and_resumes_with_each_status() {
+    let fixture = Fixture::new(r#"
+PRINTFORML ready={LLM_READY()}
+LLM_CHAT "質問", "指示", 40, "test"
+PRINTFORML {RESULT}:%RESULTS%:%LLM_LAST_ERROR()%
+LLM_CHAT "offline"
+PRINTFORML {RESULT}:%LLM_LAST_ERROR()%
+LLM_CHAT "cancel"
+PRINTFORML {RESULT}:%LLM_LAST_ERROR()%
+LLM_CHAT "remote"
+PRINTFORML {RESULT}:%LLM_LAST_ERROR()%
+LLM_CANCEL
+PRINTFORML cancel={RESULT}:%LLM_LAST_ERROR()%
+QUIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    process.set_llm_ready(true);
+    let request = pending(&mut process);
+    assert_eq!(request.kind, AsyncLlmKind::Chat {
+        prompt: "質問".into(), system: "指示".into(), max_tokens: Some(40), profile: "test".into(),
+    });
+    assert!(!process.submit_async_llm_result(AsyncLlmResponse::ok(request.request_id + 1, "stale")));
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::ok(request.request_id, "回答")));
+
+    for (status, error) in [
+        (AsyncLlmStatus::OfflineOrError, "offline"),
+        (AsyncLlmStatus::Cancelled, "cancelled"),
+        (AsyncLlmStatus::RemoteBlocked, "blocked"),
+    ] {
+        let request = pending(&mut process);
+        assert!(process.submit_async_llm_result(AsyncLlmResponse::err(request.request_id, status, error)));
+    }
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let log = process.console().plain_log_text();
+    for line in ["ready=1", "0:回答:", "1:offline", "3:cancelled", "5:blocked", "cancel=3:cancelled"] {
+        assert!(log.contains(line), "{log:?}");
+    }
+}
+
+#[test]
+fn stream_chunks_and_non_streamed_completion_print_once() {
+    let fixture = Fixture::new(r#"
+PRINTS "before"
+LLM_STREAM "stream"
+PRINTFORML status={RESULT}
+LLM_STREAM "whole"
+QUIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    let request = pending(&mut process);
+    assert!(!process.append_async_stream_chunk(request.request_id + 1, "stale"));
+    assert!(process.append_async_stream_chunk(request.request_id, "こん"));
+    assert!(process.append_async_stream_chunk(request.request_id, "にちは"));
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::ok(request.request_id, "こんにちは")));
+    let request = pending(&mut process);
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::ok(request.request_id, "回答")));
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let log = process.console().plain_log_text();
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["before", "こんにちは", "status=0", "回答"]);
+}
+
+#[test]
+fn json_validates_and_clamps_and_bad_dsl_does_not_yield() {
+    let fixture = Fixture::new(r#"
+LLM_JSON "json", " score:int(0..10); label:str(4); kind:enum(a,b); valid:bool; "
+PRINTFORML {RESULT}:{LLM_JSON_INT("score")}:%LLM_JSON_STR("label")%:%LLM_JSON_STR("kind")%:{LLM_JSON_BOOL("valid")}
+LLM_JSON "bad", "score:int(10..0)"
+PRINTFORML {RESULT}:{LLM_JSON_INT("score", 7)}
+QUIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    let request = pending(&mut process);
+    let AsyncLlmKind::Json { schema, .. } = request.kind else { panic!("expected JSON"); };
+    let json = json!({"score":99,"label":"あいうえお","kind":"b","valid":true});
+    let mut response = AsyncLlmResponse::ok(request.request_id, json.to_string());
+    response.json_fields = schema.validate_and_clamp(&json).unwrap();
+    assert_eq!(response.json_fields["score"], LlmJsonValue::Int(10));
+    assert_eq!(schema.to_json_schema()["additionalProperties"], false);
+    for invalid in [
+        json!({"score":1.5,"label":"abc","kind":"b","valid":true}),
+        json!({"score":1,"label":"abc","kind":"c","valid":true}),
+        json!({"score":1,"label":"abc","kind":"b","valid":1}),
+        json!({"score":1,"label":"abc","kind":"b"}),
+        json!({"score":1,"label":"abc","kind":"b","valid":true,"other":0}),
+    ] {
+        assert!(schema.validate_and_clamp(&invalid).is_err(), "{invalid}");
+    }
+    assert!(process.submit_async_llm_result(response));
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let log = process.console().plain_log_text();
+    assert!(log.contains("0:10:あいうえ:b:1"), "{log}");
+    assert!(log.contains("4:7"), "{log}");
+    assert_eq!(process.game().var_data.results(), "");
+
+    for dsl in ["", ";", "x:bool;x:int", "bad name:bool", "1bad:int", "x:enum(a,)", "x:str(0)"] {
+        assert!(CompactJsonSchema::parse(dsl).is_err(), "{dsl}");
+    }
+}
+
+#[test]
+fn character_brief_exposes_only_allowlisted_values_and_caps_unicode() {
+    let script = r#"
+ADDCHARA 0
+CFLAG:0:0 = 30
+CFLAG:0:1 = 123456
+FLAG:0 = 51
+MYVAR = 29
+CSTR:0:0 '= "LONG_TEXT"
+PRINTSL LLM_CHARA_BRIEF(UPDATE_BRIEF())
+QUIT
+@UPDATE_BRIEF
+#FUNCTION
+CFLAG:0:0 = 73
+RETURNF 0"#.replace("LONG_TEXT", &"あ".repeat(1000));
+    let fixture = Fixture::new(&script, "#LLM_ENABLE\n#DIM MYVAR\n#LLM_EXPOSE CFLAG:好感度, FLAG:進行度, GLOBAL:MYVAR, CSTR:紹介\n");
+    let mut process = fixture.process();
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let brief = build_chara_brief(process.game(), 0);
+    assert!(brief.starts_with("愛称 好感度=73 進行度=51 MYVAR=29 紹介="), "{brief}");
+    assert_eq!(brief.chars().count(), 800);
+    assert!(!brief.contains("123456") && !brief.contains("非公開"));
+    assert!(process.console().plain_log_text().contains(&brief));
+    assert_eq!(build_chara_brief(process.game(), -1), "");
+    assert_eq!(build_chara_brief(process.game(), 1), "");
+}
+
+#[test]
+fn memory_sidecar_round_trips_and_does_not_change_save_bytes() {
+    let fixture = Fixture::new(r#"
+SAVEDATA 0, "same"
+WAIT
+LLM_MEM_ADD "story:tree", "森の記憶", 10
+LLM_MEM_ADD "other:key", "他の記憶"
+RESULT = 0
+SAVEDATA 0, "same"
+LLM_MEM_SEARCH "森", 4, "story:"
+PRINTFORML hits={RESULT}:%RESULTS:0%
+LLM_MEM_ADD "temporary", "unsaved"
+LOADDATA 0
+@EVENTLOAD
+LLM_MEM_SEARCH "森"
+DELDATA 0
+QUIT"#, "#LLM_ENABLE\n");
+
+    let mut process = fixture.process();
+    assert!(matches!(run(&mut process), RunOutcome::WaitInput(_)));
+    let save = save_file_path(&fixture.0, &process.game().config, 0).unwrap();
+    let sidecar = LlmMemoryStore::sidecar_path(&save);
+    let baseline = fs::read(&save).unwrap();
+    assert!(!sidecar.exists());
+    process.submit_input(InputResponse::Enter).unwrap();
+
+    let request = pending(&mut process);
+    let AsyncLlmKind::MemorySearch { entries, top_k, .. } = request.kind else { panic!("expected search"); };
+    assert_eq!(top_k, 4);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "森の記憶");
+    assert!(fs::read(&save).unwrap() == baseline, "LLM memory changed the save bytes");
+    assert!(sidecar.is_file());
+
+    let mut response = AsyncLlmResponse::ok(request.request_id, "");
+    response.search_hits = vec!["森の記憶".into()];
+    assert!(process.submit_async_llm_result(response));
+    let request = pending(&mut process);
+    let AsyncLlmKind::MemorySearch { entries, .. } = request.kind else { panic!("expected loaded search"); };
+    assert_eq!(entries.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), ["story:tree", "other:key"]);
+    assert!(process.console().plain_log_text().contains("hits=1:森の記憶"));
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::offline(request.request_id, "offline")));
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    assert!(!save.exists() && !sidecar.exists());
+}
+
+#[test]
+fn bounded_memory_evicts_oldest_low_importance_and_replaces_sidecars() {
+    let fixture = Fixture::new("QUIT", "");
+    let save = fixture.0.join("save00.sav");
+    let sidecar = LlmMemoryStore::sidecar_path(&save);
+    let mut memory = LlmMemoryStore::default();
+    for turn in 0..=200 {
+        assert!(memory.add(LlmMemoryEntry {
+            key: turn.to_string(), text: "記憶".into(), importance: 0, created_turn: turn,
+        }));
+    }
+    assert_eq!(memory.entries().len(), 200);
+    assert_eq!(memory.entries()[0].key, "1");
+    memory.save_for_sav(&save, true).unwrap();
+    memory.add(LlmMemoryEntry {key: "1".into(), text: "更新".into(), importance: 1, created_turn: 201});
+    memory.save_for_sav(&save, true).unwrap();
+    assert_eq!(LlmMemoryStore::load_for_sav(&save).entries(), memory.entries());
+    LlmMemoryStore::default().save_for_sav(&save, false).unwrap();
+    assert!(sidecar.exists());
+    LlmMemoryStore::default().save_for_sav(&save, true).unwrap();
+    assert!(!sidecar.exists());
+}
+
+#[test]
+fn sidecar_failure_does_not_fail_savedata_and_deldata_respects_opt_in() {
+    let fixture = Fixture::new(r#"
+LLM_MEM_ADD "key", "記憶"
+SAVEDATA 0, "保存"
+PRINTSL LLM_LAST_ERROR()
+WAIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    let save = save_file_path(&fixture.0, &process.game().config, 0).unwrap();
+    let sidecar = LlmMemoryStore::sidecar_path(&save);
+    fs::create_dir(&sidecar).unwrap();
+    assert!(matches!(run(&mut process), RunOutcome::WaitInput(_)));
+    assert!(save.is_file() && sidecar.is_dir());
+    let log = process.console().plain_log_text();
+    assert!(!log.trim().is_empty());
+    assert!(!log.contains("SAVEDATA命令によるセーブ中に予期しないエラー"));
+
+    let legacy = Fixture::new("SAVEDATA 0, \"保存\"\nDELDATA 0\nQUIT", "");
+    let mut process = legacy.process();
+    let save = save_file_path(&legacy.0, &process.game().config, 0).unwrap();
+    let sidecar = LlmMemoryStore::sidecar_path(&save);
+    fs::write(&sidecar, "preserve").unwrap();
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    assert!(!save.exists());
+    assert_eq!(fs::read_to_string(sidecar).unwrap(), "preserve");
+}
+
+#[test]
+fn sidecar_reader_rejects_json_beyond_one_mib() {
+    let fixture = Fixture::new("QUIT", "");
+    let save = fixture.0.join("save00.sav");
+    let sidecar = LlmMemoryStore::sidecar_path(&save);
+    let mut memory = LlmMemoryStore::default();
+    memory.add(LlmMemoryEntry { key: "a".into(), text: "記憶".into(), importance: 0, created_turn: 1 });
+    memory.save_for_sav(&save, true).unwrap();
+    let valid = fs::read(&sidecar).unwrap();
+    let mut oversized = vec![b' '; 1 << 20];
+    oversized.extend(valid);
+    fs::write(sidecar, oversized).unwrap();
+    assert!(LlmMemoryStore::load_for_sav(&save).entries().is_empty());
+}

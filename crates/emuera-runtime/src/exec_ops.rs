@@ -2,6 +2,8 @@
 
 use crate::chara_ops::{self, Operand};
 use crate::console::InputType;
+use crate::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmStatus, CompactJsonSchema};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::process::{ExecEnv, StepResult};
 use crate::state::PendingScriptInput;
 use emuera_core::{EmueraError, OperatorCode, ScriptPosition, Sfmt19937};
@@ -62,6 +64,9 @@ pub(crate) fn exec_non_flow_instruction(
     use FunctionCode::*;
     let pos = position(env);
     match code {
+        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH => {
+            return exec_llm(env, code, arg);
+        }
         PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
         | PRINTFORM | PRINTFORML | PRINTFORMW | PRINTFORMS | PRINTFORMSL | PRINTFORMSW
         | PRINTK | PRINTKL | PRINTKW | PRINTVK | PRINTVKL | PRINTVKW | PRINTSK | PRINTSKL
@@ -505,6 +510,79 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
     Ok(())
 }
 
+fn exec_llm(
+    env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg,
+) -> Result<StepResult, EmueraError> {
+    use emuera_script::eval_str;
+    if env.in_method {
+        return Err(EmueraError::code("LLM instructions cannot run inside #FUNCTION"));
+    }
+    let pos = position(env);
+    let kind = match (code, arg) {
+        (FunctionCode::LLM_CANCEL, InstructionArg::Void) => {
+            env.llm.pending = None;
+            env.llm.last_error = "cancelled".into();
+            env.vars.set_result(AsyncLlmStatus::Cancelled as i64);
+            return Ok(StepResult::Continue);
+        }
+        (FunctionCode::LLM_MEM_ADD, InstructionArg::LlmMemAdd { key, text, importance }) => {
+            let (key, text, importance) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                eval_str(key, ctx)?,
+                eval_str(text, ctx)?,
+                importance.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0),
+            )))?;
+            let added = env.llm.memory.remember(key, text, importance);
+            env.vars.set_result(i64::from(added));
+            return Ok(StepResult::Continue);
+        }
+        (FunctionCode::LLM_MEM_SEARCH, InstructionArg::LlmMemSearch { query, top_k, scope }) => {
+            let (query, top_k, scope) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                eval_str(query, ctx)?,
+                top_k.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(5),
+                scope.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+            )))?;
+            let top_k = top_k.max(0).min(env.vars.str_1d(VariableCode::RESULTS).len() as i64) as usize;
+            let entries = env.llm.memory.entries().iter()
+                .filter(|entry| entry.key.starts_with(&scope)).cloned().collect();
+            AsyncLlmKind::MemorySearch { query, top_k, scope, entries }
+        }
+        (FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON,
+            InstructionArg::LlmRequest { prompt, schema, system, max_tokens, profile }) => {
+            let (prompt, schema_dsl, system, max_tokens, profile) = env.with_eval_ctx(pos, |ctx| {
+                Ok::<_, EmueraError>((
+                    eval_str(prompt, ctx)?,
+                    schema.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    system.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    max_tokens.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
+                    profile.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                ))
+            })?;
+            match code {
+                FunctionCode::LLM_CHAT => AsyncLlmKind::Chat { prompt, system, max_tokens, profile },
+                FunctionCode::LLM_STREAM => AsyncLlmKind::Stream { prompt, system, max_tokens, profile },
+                _ => {
+                    let schema = match CompactJsonSchema::parse(&schema_dsl) {
+                        Ok(schema) => schema,
+                        Err(error) => {
+                            env.llm.last_error = error;
+                            env.llm.last_json.clear();
+                            env.vars.set_result(AsyncLlmStatus::SchemaError as i64);
+                            env.vars.set_results("");
+                            return Ok(StepResult::Continue);
+                        }
+                    };
+                    AsyncLlmKind::Json { prompt, schema_dsl, schema, system, max_tokens, profile }
+                }
+            }
+        }
+        _ => return Err(EmueraError::code("Invalid LLM instruction arguments")),
+    };
+    // Distinct across process replacements so stale frontend requests cannot target a rebooted game.
+    static NEXT_ASYNC_ID: AtomicU64 = AtomicU64::new(1);
+    let request_id = NEXT_ASYNC_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(StepResult::AwaitAsync(AsyncLlmRequest { request_id, kind }))
+}
+
 fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Result<(), EmueraError> {
     use InstructionArg::*;
     let pos = position(env);
@@ -756,6 +834,7 @@ mod tests {
             save_dir: None,
             debug_mode: false,
             next_request_id: &mut request_id,
+            llm: &mut crate::llm::LlmRuntimeState::default(),
             in_method: false,
         };
         let arg = InstructionArg::RawStr("message".into());

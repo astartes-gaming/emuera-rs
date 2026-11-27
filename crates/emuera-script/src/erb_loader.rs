@@ -2623,5 +2623,38 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
             collect_expr_user_calls(base, out);
             collect_expr_user_calls(exp, out);
         }
+        InstructionArg::LlmRequest {
+            prompt,
+            schema,
+            system,
+            max_tokens,
+            profile,
+        } => {
+            collect_expr_user_calls(prompt, out);
+            for expr in [schema, system, max_tokens, profile].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::LlmMemAdd {
+            key,
+            text,
+            importance,
+        } => {
+            collect_expr_user_calls(key, out);
+            collect_expr_user_calls(text, out);
+            if let Some(expr) = importance {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::LlmMemSearch {
+            query,
+            top_k,
+            scope,
+        } => {
+            collect_expr_user_calls(query, out);
+            for expr in [top_k, scope].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@
 pub mod chara_ops;
 pub mod console;
 mod debug_cmd;
+pub mod llm;
 pub mod exec_ops;
 pub mod process;
 pub mod save_load;
@@ -17,12 +18,15 @@ pub use console::{
     ButtonValue, ConsoleAlign, ConsoleStyleState, HeadlessConsole, InputRequest, InputResponse,
     InputType, OutputEvent, RuntimeConsole,
 };
+pub use emuera_script::{DefinedNameType, IdentifierDictionary};
 pub use emuera_content::{CbgState, ContentStore};
 pub use emuera_console::{
     CbgLayerKind, CbgLayerView, CbgViewSnapshot, SpriteLookup,
     ConsoleConfig, DisplayButton, DisplayLine, DisplayLineAlignment, DisplayPart, FrontendEvent,
     StringMeasure, StringStyle, TooltipSettings, VirtualConsole,
 };
+pub use llm::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, CompactJsonSchema,
+    LlmJsonValue, LlmMemoryEntry, LlmMemoryStore, build_chara_brief};
 pub use process::{Process, RunOutcome, RuntimeGame};
 pub use save_load::{EraDataResult, EraDataState, EraSaveFileType};
 pub use state::{

@@ -728,7 +728,12 @@ fn save_current_to(proc: &mut Process, slot: i64) -> Result<(), EmueraError> {
     let base = proc.save_base_dir().to_path_buf();
     let text = proc.game.var_data.savedata_text().to_string();
     let g = &proc.game;
-    save_load::save_to(&base, slot, &text, &g.config, &g.constant, &g.var_data)
+    save_load::save_to(&base, slot, &text, &g.config, &g.constant, &g.var_data)?;
+    if g.idents.llm_enabled() {
+        let path = save_load::save_file_path(&base, &g.config, slot)?;
+        proc.llm_state.save_memory(&path);
+    }
+    Ok(())
 }
 
 fn end_auto_save_call_save_info(proc: &mut Process) -> Step {
@@ -1027,6 +1032,8 @@ fn load_game_wait_input(proc: &mut Process, result: i64, opening: bool) -> Step 
     );
     proc.state.temp_load_slot = -1;
     loaded?;
+    let path = save_load::save_file_path(&base, &g.config, result)?;
+    proc.llm_state.load_memory(&path, g.idents.llm_enabled());
     proc.state.reset_static_privates();
     delete_prev_state(proc);
     begin_data_loaded(proc)

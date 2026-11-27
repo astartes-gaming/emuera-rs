@@ -375,6 +375,11 @@ pub fn build_instruction_arg(
     debug_mode: bool,
 ) -> Result<InstructionArg, EmueraError> {
     let fn_name = code.canonical_name();
+    if code.is_llm_opt_in() && !ctx.idents.llm_enabled() {
+        return Err(EmueraError::code(format!(
+            "{fn_name}を使うには#LLM_ENABLEが必要です"
+        )));
+    }
     match code.arg_kind() {
         ArgKind::Void => {
             let wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
@@ -1378,6 +1383,45 @@ pub fn build_instruction_arg(
             let base = require_int_at(&args, 1, fn_name)?;
             let exp = require_int_at(&args, 2, fn_name)?;
             Ok(InstructionArg::Power { dst, base, exp })
+        }
+        ArgKind::SpLlm => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            match code {
+                FunctionCode::LLM_MEM_ADD => {
+                    check_len_range(&args, 2, 3, fn_name)?;
+                    Ok(InstructionArg::LlmMemAdd {
+                        key: require_str_at(&args, 0, fn_name)?,
+                        text: require_str_at(&args, 1, fn_name)?,
+                        importance: opt_int_at(&args, 2, fn_name)?,
+                    })
+                }
+                FunctionCode::LLM_MEM_SEARCH => {
+                    check_len_range(&args, 1, 3, fn_name)?;
+                    Ok(InstructionArg::LlmMemSearch {
+                        query: require_str_at(&args, 0, fn_name)?,
+                        top_k: opt_int_at(&args, 1, fn_name)?,
+                        scope: opt_str_at(&args, 2, fn_name)?,
+                    })
+                }
+                FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON => {
+                    let has_schema = code == FunctionCode::LLM_JSON;
+                    let required = if has_schema { 2 } else { 1 };
+                    check_len_range(&args, required, required + 3, fn_name)?;
+                    Ok(InstructionArg::LlmRequest {
+                        prompt: require_str_at(&args, 0, fn_name)?,
+                        schema: if has_schema {
+                            Some(require_str_at(&args, 1, fn_name)?)
+                        } else {
+                            None
+                        },
+                        system: opt_str_at(&args, required, fn_name)?,
+                        max_tokens: opt_int_at(&args, required + 1, fn_name)?,
+                        profile: opt_str_at(&args, required + 2, fn_name)?,
+                    })
+                }
+                _ => unreachable!("invalid LLM argument kind for {fn_name}"),
+            }
         }
         ArgKind::SpSet => build_set_arg(raw_arg, ctx, debug_mode),
         ArgKind::SpMethod => {

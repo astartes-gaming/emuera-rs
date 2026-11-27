@@ -71,6 +71,21 @@ macro_rules! define_builtin_methods {
 
 use ValueType::{Int, Str};
 
+impl BuiltinMethodId {
+    pub fn is_llm_opt_in(self) -> bool {
+        matches!(
+            self,
+            Self::LlmReady
+                | Self::LlmLastError
+                | Self::LlmCharaBrief
+                | Self::LlmJsonInt
+                | Self::LlmJsonStr
+                | Self::LlmJsonBool
+                | Self::LlmEscapeHtml
+        )
+    }
+}
+
 define_builtin_methods! {
     // Character data & CSV queries
     (GetChara, "GETCHARA", Int, false, false),
@@ -247,6 +262,15 @@ define_builtin_methods! {
     (SpriteAnimeCreate, "SPRITEANIMECREATE", Int, false, false),
     (SpriteAnimeAddFrame, "SPRITEANIMEADDFRAME", Int, false, false),
     (SetAnimeTimer, "SETANIMETIMER", Int, false, false),
+
+    // Opt-in LLM queries
+    (LlmReady, "LLM_READY", Int, false, false),
+    (LlmLastError, "LLM_LAST_ERROR", Str, false, false),
+    (LlmCharaBrief, "LLM_CHARA_BRIEF", Str, false, false),
+    (LlmJsonInt, "LLM_JSON_INT", Int, false, false),
+    (LlmJsonStr, "LLM_JSON_STR", Str, false, false),
+    (LlmJsonBool, "LLM_JSON_BOOL", Int, false, false),
+    (LlmEscapeHtml, "LLM_ESCAPE_HTML", Str, false, false),
 }
 
 #[cfg(test)]
@@ -258,6 +282,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 160);
+        assert_eq!(BUILTIN_METHODS.len(), 167);
     }
 }

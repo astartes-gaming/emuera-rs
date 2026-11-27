@@ -9,6 +9,8 @@
 use emuera_content::{CbgState, ContentStore};
 use emuera_console::CbgViewSnapshot;
 use crate::console::{ExecConsole, InputRequest, InputResponse, InputType, RuntimeConsole};
+use crate::llm::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, LlmMemoryStore, LlmRuntimeState};
+use crate::console::{LlmConsoleQuery, LlmQueries};
 use crate::save_load::{self, EraDataState};
 use crate::state::{
     BeginType, CallFrame, LoopRuntimeState, PendingScriptInput, PrivateSlot, ProcessState,
@@ -29,6 +31,7 @@ use emuera_script::{
     convert_call_args,
     eval_case_match, eval_expr, eval_int, eval_str, eval_str_form, parse_expression_str,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -133,6 +136,7 @@ pub enum RunOutcome {
     WaitInput(InputRequest),
     /// `WAIT`-style delay in milliseconds (`REDRAW`/`AWAIT`).
     Await { ms: i64 },
+    AwaitAsync(AsyncLlmRequest),
     Quit,
     StepLimitReached { steps: u64 },
 }
@@ -143,6 +147,7 @@ pub enum StepResult {
     Continue,
     WaitInput(InputRequest),
     Await { ms: i64 },
+    AwaitAsync(AsyncLlmRequest),
     Quit,
 }
 
@@ -166,6 +171,7 @@ pub struct Process {
     pub(crate) total_steps: u64,
     pub(crate) quit: bool,
     pub(crate) arg_cache: ArgCache,
+    pub(crate) llm_state: LlmRuntimeState,
 }
 
 impl Process {
@@ -184,6 +190,7 @@ impl Process {
             total_steps: 0,
             quit: false,
             arg_cache: ArgCache::new(),
+            llm_state: LlmRuntimeState::default(),
         }
     }
 
@@ -196,6 +203,8 @@ impl Process {
     pub fn now_ms(&self) -> u64 { self.anime_start.elapsed().as_millis() as u64 }
 
     pub fn goto_title(&mut self) {
+        self.llm_state.clear_transient();
+        self.llm_state.memory = LlmMemoryStore::default();
         self.game.contents.unload_graphic_list();
         // M3 parity: GotoTitle clears display & unloads graphics objects, keeping CBG CSV sprites.
         self.console.emit_cbg_changed(cbg_view(&self.cbg, &self.game.contents));
@@ -225,10 +234,81 @@ impl Process {
         Ok(())
     }
 
+    pub fn set_llm_ready(&mut self, ready: bool) {
+        self.llm_state.ready = ready;
+    }
+
+    pub fn pending_async(&self) -> Option<&AsyncLlmRequest> {
+        self.llm_state.pending.as_ref()
+    }
+
+    pub fn append_async_stream_chunk(&mut self, request_id: u64, chunk: &str) -> bool {
+        if !self.pending_async().is_some_and(|req| {
+            req.request_id == request_id && matches!(req.kind, AsyncLlmKind::Stream { .. })
+        }) {
+            return false;
+        }
+        if !chunk.is_empty() {
+            self.console.emit_print(chunk);
+            self.llm_state.stream_printed = true;
+        }
+        true
+    }
+
+    pub fn submit_async_llm_result(&mut self, response: AsyncLlmResponse) -> bool {
+        let state = &mut self.llm_state;
+        if state.pending.as_ref().is_none_or(|req| req.request_id != response.request_id) {
+            return false;
+        }
+        let req = state.pending.take().expect("matching async request");
+        let ok = response.status == AsyncLlmStatus::Ok;
+        let status = response.status as i64;
+        state.last_error = if ok { String::new() } else {
+            response.error.unwrap_or_else(|| format!("{:?}", response.status))
+        };
+        let vars = &mut self.game.var_data;
+        match req.kind {
+            AsyncLlmKind::MemorySearch { top_k, .. } => {
+                let results = vars.str_1d_mut(VariableCode::RESULTS);
+                results.fill(None);
+                let count = if ok {
+                    let count = top_k.min(results.len()).min(response.search_hits.len());
+                    for (slot, hit) in results.iter_mut().zip(response.search_hits).take(count) {
+                        *slot = Some(hit);
+                    }
+                    count as i64
+                } else {
+                    -status
+                };
+                vars.set_result(count);
+            }
+            kind => {
+                if matches!(kind, AsyncLlmKind::Json { .. }) {
+                    state.last_json = if ok { response.json_fields } else { Default::default() };
+                }
+                if matches!(kind, AsyncLlmKind::Stream { .. }) {
+                    if ok && !state.stream_printed && !response.stream_printed {
+                        self.console.emit_print(&response.text);
+                    }
+                    if ok || state.stream_printed || response.stream_printed {
+                        self.console.emit_new_line();
+                    }
+                }
+                vars.set_result(status);
+                vars.set_results(response.text);
+            }
+        }
+        state.stream_printed = false;
+        true
+    }
+
     /// Runs until input is needed, the process quits or `step_limit` steps were executed.
     pub fn run(&mut self, step_limit: u64) -> Result<RunOutcome, EmueraError> {
         if self.quit {
             return Ok(RunOutcome::Quit);
+        }
+        if let Some(req) = self.pending_async() {
+            return Ok(RunOutcome::AwaitAsync(req.clone()));
         }
         if let Some(req) = &self.pending {
             return Ok(RunOutcome::WaitInput(req.clone()));
@@ -245,6 +325,11 @@ impl Process {
                     return Ok(RunOutcome::WaitInput(req));
                 }
                 StepResult::Await { ms } => return Ok(RunOutcome::Await { ms }),
+                StepResult::AwaitAsync(req) => {
+                    self.console.flush_pending_line();
+                    self.llm_state.pending = Some(req.clone());
+                    return Ok(RunOutcome::AwaitAsync(req));
+                }
                 StepResult::Quit => {
                     self.quit = true;
                     return Ok(RunOutcome::Quit);
@@ -388,6 +473,7 @@ impl Process {
             save_dir: save_dir.as_deref(),
             debug_mode: *debug_mode,
             next_request_id: &mut self.next_request_id,
+            llm: &mut self.llm_state,
             in_method: false,
         };
         (env, &mut self.arg_cache)
@@ -523,6 +609,7 @@ pub(crate) struct ExecEnv<'a> {
     pub save_dir: Option<&'a Path>,
     pub debug_mode: bool,
     pub next_request_id: &'a mut u64,
+    pub llm: &'a mut LlmRuntimeState,
     pub in_method: bool,
 }
 
@@ -569,6 +656,15 @@ impl ExecEnv<'_> {
             });
         let private_var_defs = def_label.map(|id| &self.program.get_label(id).private_vars);
         let save_base = self.save_dir.unwrap_or(self.game_dir);
+        let llm_queries = self.idents.llm_enabled().then(|| {
+            RefCell::new(LlmQueries::new(self.llm))
+        });
+        let mut llm_console = llm_queries.as_ref().map(|llm| LlmConsoleQuery { inner: &mut *self.console, llm });
+        let console = if let Some(query) = &mut llm_console {
+            query as &mut dyn emuera_script::ConsoleQuery
+        } else {
+            &mut *self.console
+        };
         let mut invoker = RuntimeMethodInvoker {
             program: self.program,
             contents: self.contents,
@@ -580,6 +676,8 @@ impl ExecEnv<'_> {
             save_dir: self.save_dir,
             debug_mode: self.debug_mode,
             next_request_id: &mut *self.next_request_id,
+            llm: self.llm,
+            llm_queries: llm_queries.as_ref(),
         };
         let mut ctx = EvalContext {
             config: self.config,
@@ -589,7 +687,7 @@ impl ExecEnv<'_> {
             rng: &mut *self.rng,
             idents: self.idents,
             diag: &mut *self.diag,
-            console: &mut *self.console,
+            console,
             user_methods: Some(&mut invoker),
             current_function_key,
             private_var_defs,
@@ -704,6 +802,8 @@ pub(crate) struct RuntimeMethodInvoker<'a> {
     pub save_dir: Option<&'a Path>,
     pub debug_mode: bool,
     pub next_request_id: &'a mut u64,
+    pub llm: &'a mut LlmRuntimeState,
+    llm_queries: Option<&'a RefCell<LlmQueries>>,
 }
 
 impl RuntimeMethodInvoker<'_> {
@@ -727,6 +827,7 @@ impl RuntimeMethodInvoker<'_> {
             save_dir: self.save_dir,
             debug_mode: self.debug_mode,
             next_request_id: &mut *self.next_request_id,
+            llm: self.llm,
             in_method: true,
         }
     }
@@ -1100,6 +1201,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
             ));
         }
 
+        let llm_queries = self.llm_queries;
         let mut exec = self.exec_env(env);
         let bound =
             bind_user_call_args(&mut exec, label, args).map_err(|e| attach_pos(e, pos.as_ref()))?;
@@ -1120,6 +1222,10 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         exec.state.set_current_line(saved_line);
         exec.state.method_return = saved_ret;
         exec.state.method_stack -= 1;
+        // A #FUNCTION can change exposed variables before the surrounding expression reads them.
+        if let Some(queries) = llm_queries {
+            *queries.borrow_mut() = LlmQueries::new(exec.llm);
+        }
         result
     }
 
@@ -1961,7 +2067,12 @@ fn exec_instruction(
             }
             let base = env.save_base_dir().to_path_buf();
             match save_load::save_to(&base, slot, &desc, env.config, env.constant, env.vars) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if env.idents.llm_enabled() {
+                        let path = save_load::save_file_path(&base, env.config, slot)?;
+                        env.llm.save_memory(&path);
+                    }
+                }
                 Err(e @ EmueraError::NotImpl { .. }) => return Err(e),
                 Err(_) => {
                     env.console
@@ -2000,6 +2111,7 @@ fn exec_instruction(
                 env.idents,
                 env.vars,
             )?;
+            env.llm.load_memory(&save_load::save_file_path(&base, env.config, slot)?, env.idents.llm_enabled());
             env.state.reset_static_privates();
             env.state.clear_function_list();
             env.state.set_current_line(None);
@@ -2014,6 +2126,9 @@ fn exec_instruction(
             let slot = to_u32_arg(ev_int(env, pos, e)?, "DELDATA", 1)?;
             let base = env.save_base_dir().to_path_buf();
             save_load::del_data(&base, slot, env.config)?;
+            if env.idents.llm_enabled() {
+                LlmMemoryStore::remove_for_sav(&save_load::save_file_path(&base, env.config, slot)?)?;
+            }
             shift(env)
         }
         C::SAVEGLOBAL => {
@@ -2028,6 +2143,8 @@ fn exec_instruction(
             shift(env)
         }
         C::RESETDATA => {
+            env.llm.clear_transient();
+            env.llm.memory = LlmMemoryStore::default();
             env.vars.reset_data(env.constant, env.replace);
             env.state.reset_static_privates();
             env.console.emit_reset_style();
@@ -2207,6 +2324,10 @@ fn exec_instruction(
                 StepResult::Await { ms } => {
                     shift(env)?;
                     Ok(StepResult::Await { ms })
+                }
+                StepResult::AwaitAsync(req) => {
+                    shift(env)?;
+                    Ok(StepResult::AwaitAsync(req))
                 }
                 StepResult::Quit => Ok(StepResult::Quit),
             }

@@ -1,3 +1,4 @@
+use crate::instruction::FunctionCode;
 use crate::methods::id::{BUILTIN_METHODS, BuiltinMethodId};
 use crate::value::{Value, ValueType};
 use emuera_core::{Config, DefineMacro, EmueraError, MacroProvider, ScriptPosition};
@@ -305,6 +306,7 @@ pub enum DefinedNameType {
     SystemInstruction,
     UserGlobalVariable,
     UserMacro,
+    UserMethod,
     UserRefMethod,
 }
 
@@ -341,6 +343,8 @@ pub struct IdentifierDictionary {
     ic_function: bool,
     name_dic: HashMap<String, DefinedNameType>,
     builtin_methods: HashMap<String, BuiltinMethodId>,
+    llm_enabled: bool,
+    llm_exposed_vars: Vec<(String, String)>,
     macros: HashMap<String, DefineMacro>,
     user_global_vars: HashMap<String, UserDefinedVarDef>,
     user_chara_vars: HashMap<String, (usize, UserDefinedVarDef)>,
@@ -361,7 +365,7 @@ impl IdentifierDictionary {
         }
 
         let mut builtin_methods = HashMap::with_capacity(BUILTIN_METHODS.len());
-        for meta in BUILTIN_METHODS {
+        for meta in BUILTIN_METHODS.iter().filter(|meta| !meta.id.is_llm_opt_in()) {
             let key = normalize_key(meta.name, ic_function);
             builtin_methods.insert(key.clone(), meta.id);
             name_dic.insert(meta.name.to_string(), DefinedNameType::SystemMethod);
@@ -392,6 +396,8 @@ impl IdentifierDictionary {
             ic_function,
             name_dic,
             builtin_methods,
+            llm_enabled: false,
+            llm_exposed_vars: Vec::new(),
             macros: HashMap::new(),
             user_global_vars: HashMap::new(),
             user_chara_vars: HashMap::new(),
@@ -400,6 +406,51 @@ impl IdentifierDictionary {
             disabled_names: HashSet::new(),
             forbidden_vars,
         }
+    }
+
+    pub fn enable_llm(&mut self) {
+        if self.llm_enabled {
+            return;
+        }
+        self.llm_enabled = true;
+        for meta in BUILTIN_METHODS.iter().filter(|meta| meta.id.is_llm_opt_in()) {
+            self.builtin_methods
+                .insert(self.norm_func(meta.name), meta.id);
+            self.name_dic
+                .insert(meta.name.to_owned(), DefinedNameType::SystemMethod);
+        }
+        for code in FunctionCode::LLM_OPT_IN_CODES {
+            self.name_dic.insert(
+                code.canonical_name().to_owned(),
+                DefinedNameType::SystemInstruction,
+            );
+        }
+    }
+
+    pub fn llm_enabled(&self) -> bool {
+        self.llm_enabled
+    }
+
+    pub fn add_llm_exposed_var(&mut self, table: impl Into<String>, name: impl Into<String>) {
+        self.llm_exposed_vars.push((table.into(), name.into()));
+    }
+
+    pub fn llm_exposed_vars(&self) -> &[(String, String)] {
+        &self.llm_exposed_vars
+    }
+
+    pub(crate) fn llm_opt_in_name_conflict(&self) -> Option<&'static str> {
+        BUILTIN_METHODS
+            .iter()
+            .filter(|meta| meta.id.is_llm_opt_in())
+            .map(|meta| meta.name)
+            .chain(FunctionCode::LLM_OPT_IN_CODES.map(FunctionCode::canonical_name))
+            .find(|&name| {
+                matches!(
+                    self.get_defined_name_type(name),
+                    Some(DefinedNameType::UserMacro | DefinedNameType::UserGlobalVariable)
+                )
+            })
     }
 
     pub fn ic_variable(&self) -> bool {
@@ -561,7 +612,7 @@ impl IdentifierDictionary {
                 DefinedNameType::UserGlobalVariable => {
                     format!("{kind}名{name}はユーザー定義の広域変数名に使用されています")
                 }
-                DefinedNameType::UserRefMethod => {
+                DefinedNameType::UserMethod | DefinedNameType::UserRefMethod => {
                     format!("{kind}名{name}は参照型関数名に使用されています")
                 }
             };
@@ -580,7 +631,9 @@ impl IdentifierDictionary {
             }
             self.norm_func(name)
         };
-        self.name_dic.get(&key).copied()
+        self.name_dic.get(&key).copied().or_else(|| {
+            self.get_user_method_sig(name).map(|_| DefinedNameType::UserMethod)
+        })
     }
 
     pub fn check_user_var_name(&self, name: &str) -> Result<(), EmueraError> {
@@ -605,7 +658,7 @@ impl IdentifierDictionary {
                 DefinedNameType::UserGlobalVariable => {
                     format!("変数名{name}はユーザー定義の広域変数名に使用されています")
                 }
-                DefinedNameType::UserRefMethod => {
+                DefinedNameType::UserMethod | DefinedNameType::UserRefMethod => {
                     format!("変数名{name}は参照型関数の名称に使用されています")
                 }
             }));
@@ -643,7 +696,7 @@ impl IdentifierDictionary {
                 DefinedNameType::UserGlobalVariable => {
                     format!("変数名{name}はユーザー定義の広域変数名に使用されています")
                 }
-                DefinedNameType::UserRefMethod => {
+                DefinedNameType::UserMethod | DefinedNameType::UserRefMethod => {
                     format!("変数名{name}は参照型関数の名称に使用されています")
                 }
             }));
@@ -674,7 +727,7 @@ impl IdentifierDictionary {
                 DefinedNameType::UserGlobalVariable => {
                     format!("マクロ名{name}はユーザー定義の広域変数名に使用されています")
                 }
-                DefinedNameType::UserRefMethod => {
+                DefinedNameType::UserMethod | DefinedNameType::UserRefMethod => {
                     format!("マクロ名{name}は参照型関数の名称に使用されています")
                 }
             }));
@@ -819,7 +872,7 @@ impl IdentifierDictionary {
                         None
                     }
                 }
-                DefinedNameType::SystemMethod | DefinedNameType::UserRefMethod => {
+                DefinedNameType::SystemMethod | DefinedNameType::UserMethod | DefinedNameType::UserRefMethod => {
                     if !is_func {
                         Some(format!("関数名\"{raw}\"が変数のように使われています"))
                     } else {

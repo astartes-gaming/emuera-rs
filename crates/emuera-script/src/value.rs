@@ -59,6 +59,24 @@ pub type SpriteSizeLookup<'a> = dyn Fn(&str) -> Option<(i32, i32)> + 'a;
 
 /// Decouples expression evaluation from the Phase 4-7 console/GUI subsystems.
 pub trait ConsoleQuery {
+    fn llm_ready(&self) -> i64 {
+        0
+    }
+    fn llm_last_error(&self) -> String {
+        String::new()
+    }
+    fn llm_chara_brief(&self, _chara_id: i64) -> String {
+        String::new()
+    }
+    fn llm_json_int(&self, _field: &str, default: i64) -> i64 {
+        default
+    }
+    fn llm_json_str(&self, _field: &str, default: &str) -> String {
+        default.to_owned()
+    }
+    fn llm_json_bool(&self, _field: &str, default: i64) -> i64 {
+        i64::from(default != 0)
+    }
     fn line_count(&self) -> i64 {
         0
     }

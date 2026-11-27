@@ -243,6 +243,23 @@ pub enum InstructionArg {
         base: Expr,
         exp: Expr,
     },
+    LlmRequest {
+        prompt: Expr,
+        schema: Option<Expr>,
+        system: Option<Expr>,
+        max_tokens: Option<Expr>,
+        profile: Option<Expr>,
+    },
+    LlmMemAdd {
+        key: Expr,
+        text: Expr,
+        importance: Option<Expr>,
+    },
+    LlmMemSearch {
+        query: Expr,
+        top_k: Option<Expr>,
+        scope: Option<Expr>,
+    },
 }
 
 /// Validates passing `arg_var` into a `REF` formal parameter (`ReferenceToken.MatchType`).

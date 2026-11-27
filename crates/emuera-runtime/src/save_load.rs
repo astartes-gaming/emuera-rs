@@ -121,7 +121,7 @@ fn slot_file_name(slot: i64) -> Result<String, EmueraError> {
     Ok(format!("save{slot:02}.sav"))
 }
 
-fn sav_path(base_dir: &Path, config: &Config, slot: i64) -> Result<PathBuf, EmueraError> {
+pub fn save_file_path(base_dir: &Path, config: &Config, slot: i64) -> Result<PathBuf, EmueraError> {
     Ok(resolve_sav_dir(base_dir, config).join(slot_file_name(slot)?))
 }
 
@@ -2063,7 +2063,7 @@ fn check_file(
 
 /// `CheckData`: inspects save slot `slot` under `base_dir`.
 pub fn check_data(base_dir: &Path, slot: i64, config: &Config, vars: &VariableData) -> EraDataResult {
-    match sav_path(base_dir, config, slot) {
+    match save_file_path(base_dir, config, slot) {
         Ok(path) => check_file(&path, EraSaveFileType::Normal, config, &vars.game_base),
         Err(_) => EraDataResult {
             state: EraDataState::FileNotFound,
@@ -2101,7 +2101,7 @@ pub fn save_to(
     _constant: &ConstantData,
     vars: &VariableData,
 ) -> Result<(), EmueraError> {
-    let path = sav_path(base_dir, config, slot)?;
+    let path = save_file_path(base_dir, config, slot)?;
     let bytes = if config.system_save_in_binary {
         encode_normal_binary(vars, message)
     } else {
@@ -2122,7 +2122,7 @@ pub fn load_from(
     idents: &IdentifierDictionary,
     vars: &mut VariableData,
 ) -> Result<(), EmueraError> {
-    let path = sav_path(base_dir, config, slot)?;
+    let path = save_file_path(base_dir, config, slot)?;
     if !path.is_file() {
         return Err(EmueraError::exe("存在しないパスを呼び出した"));
     }
@@ -2140,7 +2140,7 @@ pub fn load_from(
 }
 
 pub fn del_data(base_dir: &Path, slot: i64, config: &Config) -> Result<(), EmueraError> {
-    let path = sav_path(base_dir, config, slot)?;
+    let path = save_file_path(base_dir, config, slot)?;
     if !path.is_file() {
         return Ok(());
     }
