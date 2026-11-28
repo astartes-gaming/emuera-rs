@@ -116,6 +116,8 @@ pub trait ConsoleQuery {
     }
     /// EM+EE PLAYSOUND / PLAYBGM / STOPSOUND / STOPBGM / SET*VOLUME.
     fn emit_sound(&mut self, _cmd: emuera_core::SoundCommand) {}
+    /// EM+EE MOVETEXTBOX (x, y from the bottom-left, width) / RESUMETEXTBOX (None).
+    fn emit_move_text_box(&mut self, _place: Option<(i64, i64, i64)>) {}
     /// EM+EE `GETDISPLAYLINE`: plain text of display line `line_no` (empty when out of range).
     fn display_line(&self, _line_no: i64) -> String {
         String::new()

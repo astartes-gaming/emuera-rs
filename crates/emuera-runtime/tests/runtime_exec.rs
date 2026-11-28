@@ -1938,3 +1938,47 @@ QUIT
         S::StopBgm,
     ]);
 }
+
+#[test]
+fn em_ee_phase6_compat_fixes_found_by_the_sample_game() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF COLOR_FROMNAME("") != -1 || COLOR_FROMNAME("nosuchcolor") != -1 || COLOR_FROMNAME("red") != 0xFF0000
+    THROW COLOR_FROMNAME unknown names return -1
+SIF STRFIND("abc", "b", -1) != -1 || STRFINDU("abc", "b", -5) != -1 || STRFIND("abc", "c", 1) != 2
+    THROW STRFIND negative start returns -1
+SIF MOVETEXTBOX(10, 20, 300) != 1 || RESUMETEXTBOX() != 1
+    THROW MOVETEXTBOX / RESUMETEXTBOX
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    let moves: Vec<_> = process
+        .console_mut()
+        .take_frontend_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            emuera_console::FrontendEvent::MoveTextBox(place) => Some(place),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moves, [Some([10, 20, 300]), None]);
+}
+
+#[test]
+fn em_ee_phase6_load_errors_do_not_block_start_up() {
+    // C# Process.Initialize ignores `noError` and begins TITLE; only the error line fails when run.
+    let root = TempDir::new();
+    fs::create_dir(root.0.join("csv")).unwrap();
+    fs::create_dir(root.0.join("erb")).unwrap();
+    fs::write(root.0.join("csv/GAMEBASE.CSV"), "\u{feff}コード,1\n").unwrap();
+    fs::write(root.0.join("erb/a.erb"), "\u{feff}@SYSTEM_TITLE\nFLAG:0 = 7\nQUIT\n@NEVER_CALLED\nBREAK\n").unwrap();
+    let mut warnings = Vec::new();
+    let game = emuera_runtime::RuntimeGame::load_with_options(&root.0, None, false, false, false, &mut warnings)
+        .expect("a game with a load error still starts");
+    let mut all = warnings;
+    all.extend(game.diag.warnings().iter().cloned());
+    assert!(all.iter().any(|w| w.message.contains("BREAK")), "the load error is still reported: {all:?}");
+}

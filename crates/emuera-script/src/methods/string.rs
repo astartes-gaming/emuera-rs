@@ -130,8 +130,9 @@ pub fn eval(
             let hay = eval_str_arg(args, 0, ctx)?;
             let needle = eval_str_arg(args, 1, ctx)?;
             let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            // C# StrfindMethod: a start outside the string returns -1 (no error).
             if start < 0 {
-                return Err(EmueraError::code("STRFIND関数の3番目の引数に負の値が指定されました"));
+                return Ok(Value::Int(-1));
             }
             let total_cols = strlen_lang(&hay, ctx.config.use_language) as i64;
             if start > total_cols {
@@ -161,8 +162,9 @@ pub fn eval(
             let hay = eval_str_arg(args, 0, ctx)?;
             let needle = eval_str_arg(args, 1, ctx)?;
             let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            // C# StrfindMethod: a start outside the string returns -1 (no error).
             if start < 0 {
-                return Err(EmueraError::code("STRFINDU関数の3番目の引数に負の値が指定されました"));
+                return Ok(Value::Int(-1));
             }
             Ok(Value::Int(strfind_utf16(&hay, &needle, start as usize)))
         }

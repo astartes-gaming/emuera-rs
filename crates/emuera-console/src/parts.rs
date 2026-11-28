@@ -916,6 +916,8 @@ pub use emuera_core::SoundCommand;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrontendEvent {
     Sound(SoundCommand),
+    /// EM+EE MOVETEXTBOX `[x, y, width]` (bottom-left origin) or RESUMETEXTBOX (`None`).
+    MoveTextBox(Option<[i64; 3]>),
     SetTextBox(String),
     UpdateBgImages(Vec<BackgroundImageLayer>),
     UpdateHtmlIsland(Vec<DisplayLine>),

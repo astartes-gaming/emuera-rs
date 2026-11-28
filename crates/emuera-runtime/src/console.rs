@@ -297,6 +297,7 @@ impl ConsoleQuery for LlmConsoleQuery<'_> {
         fn emit_remove_bg_image(&mut self, sprite_name: &str);
         fn emit_clear_bg_image(&mut self);
         fn emit_sound(&mut self, cmd: emuera_core::SoundCommand);
+        fn emit_move_text_box(&mut self, place: Option<(i64, i64, i64)>);
         fn line_count(&self) -> i64;
         fn display_line(&self, line_no: i64) -> String;
         fn html_string_len(&self, html: &str, pixel: bool, config: &Config) -> i64;
@@ -796,6 +797,10 @@ impl HeadlessConsole {
 }
 
 impl ConsoleQuery for HeadlessConsole {
+    fn emit_move_text_box(&mut self, place: Option<(i64, i64, i64)>) {
+        self.frontend_events.push(FrontendEvent::MoveTextBox(place.map(|(x, y, w)| [x, y, w])));
+    }
+
     fn emit_sound(&mut self, cmd: emuera_core::SoundCommand) {
         self.frontend_events.push(FrontendEvent::Sound(cmd));
     }

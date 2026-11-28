@@ -245,6 +245,8 @@ define_builtin_methods! {
     (GGetBrush, "GGETBRUSH", Int, false, false),
     (SpriteDisposeAll, "SPRITEDISPOSEALL", Int, false, false),
     (ExistSound, "EXISTSOUND", Int, false, false),
+    (MoveTextBox, "MOVETEXTBOX", Int, false, false),
+    (ResumeTextBox, "RESUMETEXTBOX", Int, false, false),
     // EM+EE Phase 2 (methods/reflect.rs)
     (ExistFunction, "EXISTFUNCTION", Int, false, false),
     (ExistMeth, "EXISTMETH", Int, false, false),
@@ -384,6 +386,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 267);
+        assert_eq!(BUILTIN_METHODS.len(), 269);
     }
 }

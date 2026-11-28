@@ -161,12 +161,8 @@ pub fn eval(
                     "COLOR_FROMNAME関数にTransparentを指定することはできません",
                 ));
             }
-            let Some(rgb) = emuera_core::lookup_named_color(&name) else {
-                return Err(EmueraError::code(format!(
-                    "色名\"{name}\"を解釈できません"
-                )));
-            };
-            Ok(Value::Int(i64::from(rgb)))
+            // C# ColorFromNameMethod: unknown names return -1 (the throwing line is commented out).
+            Ok(Value::Int(emuera_core::lookup_named_color(&name).map_or(-1, i64::from)))
         }
         BuiltinMethodId::SaveText => {
             let text = eval_str(args[0].as_ref().unwrap(), ctx)?;

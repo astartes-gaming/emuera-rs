@@ -26,7 +26,7 @@ pub fn handles(id: M) -> bool {
             | M::IsDefined | M::GetVar | M::GetVarS | M::SetVar | M::VarSetEx
             | M::RegExpMatch | M::EnumFiles | M::ExistFile | M::GetMemoryUsage | M::ClearMemory
             | M::GetDoingFunction | M::GetDisplayLine | M::HtmlStringLen | M::HtmlStringLines
-            | M::HtmlSubString | M::ArrayMSortEx
+            | M::HtmlSubString | M::ArrayMSortEx | M::MoveTextBox | M::ResumeTextBox
     )
 }
 
@@ -43,7 +43,11 @@ pub fn check_args(id: M, name: &str, args: &[Option<Expr>]) -> Result<(), Emuera
             optional_arg(name, args, 2, Int)?;
             optional_arg(name, args, 3, Int)
         }
-        M::GetMemoryUsage | M::ClearMemory | M::GetDoingFunction => check_min_max(name, args, 0, 0),
+        M::GetMemoryUsage | M::ClearMemory | M::GetDoingFunction | M::ResumeTextBox => check_min_max(name, args, 0, 0),
+        M::MoveTextBox => {
+            check_min_max(name, args, 3, 3)?;
+            (0..3).try_for_each(|i| require_arg(name, args, i, Int))
+        }
         M::ExistMeth | M::ExistVar | M::IsDefined | M::GetVar | M::GetVarS | M::ExistFile
         | M::EnumFuncBeginsWith | M::EnumFuncEndsWith | M::EnumFuncWith
         | M::EnumVarBeginsWith | M::EnumVarEndsWith | M::EnumVarWith
@@ -528,6 +532,15 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
             let (head, tail) = ctx.console.html_substring(&html, width, ctx.config);
             ctx.vars.set_results_x(&[head.clone(), tail]);
             Ok(Value::Str(head))
+        }
+        M::MoveTextBox => {
+            let place = (int_arg(args, 0, 0, ctx)?, int_arg(args, 1, 0, ctx)?, int_arg(args, 2, 0, ctx)?);
+            ctx.console.emit_move_text_box(Some(place));
+            Ok(Value::Int(1))
+        }
+        M::ResumeTextBox => {
+            ctx.console.emit_move_text_box(None);
+            Ok(Value::Int(1))
         }
         _ => Err(EmueraError::exe("reflect::eval called with a foreign method")),
     }

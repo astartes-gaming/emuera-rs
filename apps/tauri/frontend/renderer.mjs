@@ -92,6 +92,9 @@ export function applyFrontendEvents(state, events, maxLog) {
         next.cbg = ev.UpdateCbg;
       } else if ("SetAnimeTimer" in ev) {
         next.animeTimerMs = ev.SetAnimeTimer;
+      } else if ("MoveTextBox" in ev) {
+        // EM+EE MOVETEXTBOX [x, y, width] (bottom-left origin) / RESUMETEXTBOX (null).
+        next.textBoxPlace = Array.isArray(ev.MoveTextBox) ? ev.MoveTextBox.slice(0, 3) : null;
       } else if ("SetTextBox" in ev) {
         next.textBox = ev.SetTextBox;
         next.textBoxVersion = (next.textBoxVersion ?? 0) + 1;

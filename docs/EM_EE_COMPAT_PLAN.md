@@ -177,3 +177,28 @@ Phase 3（拡張データ構造・`VarExt*.csv`・EM バイナリ拡張/`ZipSave
 ### 7.3 未対応・近似
 - `GDRAWTEXT` の縁取り（GSETPEN による輪郭）は未対応。斜体は簡易シアー。
 - ゲーム再起動時に再生中の BGM は止めていない（終了時のみ停止）。
+
+---
+
+## 8. Phase 6 実施結果（統合監査・実機互換検証）
+
+### 8.1 EM+EE 同梱サンプル（`E:\AI_temp\Emuera.NET 1824+v24+EMv18+EEv56+Rikaichan`、読み取り専用）
+- `emuera-cli check`: ERH 1・ERB 3（50 関数・1064 行）・ERD を読み込み、診断は `サンプルコード.ERB:139` の「ループ外でBREAK」1件のみ。本家 1824 の `ErbLoader.cs` も同じ行を重大度2（エラー行）とするため、サンプル側の誤り。
+- `emuera-cli run`（各メニュー 100〜105 × 3 通りの入力列）と GUI 起動で、エンジン起因のエラーなし（範囲外の入力値による配列エラーは本家と同じ挙動）。参照フォルダへの書き込みなし。
+
+### 8.2 検証で見つけて修正した互換性の不具合
+| 不具合 | 本家の挙動（C# ソースで確認） | 修正 |
+|---|---|---|
+| 読み込みエラーが1件でもあると起動しない | `Process.Initialize` は `noError` を無視して TITLE を開始し、エラー行は実行時のみ失敗 | ERB 読み込み失敗・ERH 失敗のときだけ起動を中止 |
+| `COLOR_FROMNAME` が未知の色名でエラー | -1 を返す（例外行はコメントアウト） | -1 を返す |
+| `STRFIND` / `STRFINDU` の負の開始位置でエラー | 範囲外の開始位置は -1 | -1 を返す |
+| `MOVETEXTBOX` / `RESUMETEXTBOX` 未実装 | 次の INPUT/INPUTS で入力欄を左下基準の位置・幅へ移動 | 式中関数・`FrontendEvent::MoveTextBox`・フロントエンドの入力欄移動を追加 |
+
+### 8.3 回帰
+- `era紅魔館protoNTR`: CLI で 2 通りの入力列、GUI 起動でエラーなし。
+- 全テスト: Rust 390 件・フロントエンド 81 件（`frontend.test.mjs` / `em_phase4.test.mjs` / `em_phase5.test.mjs`）通過、`clippy -D warnings` 警告なし。
+
+### 8.4 残課題
+- リファレンス索引との突き合わせで未実装の命令・関数は残っていない（グループ名ページ・文書内の綴り誤りを除く）。
+- 近似実装: `HTML_STRING*`（プレーンテキスト幅）、`GDRAWTEXT` の縁取り、`TOOLTIP_IMG` / `TOOLTIP_FORMAT` の表示、`<div>` の 1px 単位一致、再起動時の BGM 停止。
+- スコープ外（§1.2）: Rikaichan、クリップボード監視、多言語 UI、Undo、`UPDATECHECK` の通信、`CALLSHARP` の実行。

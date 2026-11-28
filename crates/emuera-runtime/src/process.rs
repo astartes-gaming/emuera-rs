@@ -125,9 +125,10 @@ impl RuntimeGame {
             &erb_dir, &config, &replace, &rename, &constant, &mut var_data, &mut idents,
             &mut diag, ErbLoadOptions { debug_mode, analysis_mode, force_reduce_all },
         );
-        if program.is_err() || erh_result.had_error
-            || diag.warnings().iter().any(|warning| warning.level >= emuera_core::WarningLevel::Error)
-        {
+        // C# Process.Initialize ignores `noError` from LoadErbFiles and still begins TITLE: lines
+        // with load errors are marked `is_error` and only fail when executed. Only a failed load or
+        // a broken ERH header stops start-up; other diagnostics stay in `diag` for the host to show.
+        if program.is_err() || erh_result.had_error {
             warnings.extend(diag.drain());
             program?;
             return Err(EmueraError::exe("script loading reported errors"));

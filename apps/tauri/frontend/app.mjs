@@ -1149,6 +1149,19 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       lastIsland = c.htmlIsland;
       renderHtmlIsland(doc, $("html-island"), c.htmlIsland ?? [], ctx);
     }
+    // MOVETEXTBOX applies only while INPUT / INPUTS waits; afterwards the box returns.
+    const place = c.textBoxPlace;
+    const waitsText = ["IntValue", "StrValue", "AnyValue"].includes(ctrl.state.pending?.input_type);
+    if (place && waitsText && !isBacklog()) {
+      const z = zoom || 1;
+      input.classList.add("moved");
+      input.style.left = `${place[0] * z}px`;
+      input.style.bottom = `${place[1] * z}px`;
+      input.style.width = `${Math.max(16, place[2] * z)}px`;
+    } else if (input.classList.contains("moved")) {
+      input.classList.remove("moved");
+      input.style.left = input.style.bottom = input.style.width = "";
+    }
     if ((c.textBoxVersion ?? 0) !== lastTextBoxVersion) {
       lastTextBoxVersion = c.textBoxVersion ?? 0;
       input.value = c.textBox ?? "";
