@@ -6,7 +6,7 @@ use crate::eval::restructure;
 use crate::instruction::{ArgKind, FunctionCode};
 use crate::parser::{
     ArgsEndWith, ParseContext, TermEndWith, parse_arguments, parse_case_expressions,
-    parse_expression, parse_integer_expression, parse_str_form_word,
+    parse_expression, parse_str_form_word,
 };
 use crate::value::{EvalContext, ValueType};
 use emuera_core::{
@@ -65,7 +65,9 @@ fn expect_writable_var(
     ctx: &mut EvalContext<'_>,
 ) -> Result<VariableRef, EmueraError> {
     let mut var = expect_var(expr, what)?;
-    if var.is_calc {
+    // C# getChangeableVariable は IsConst (__UNCHANGEABLE__) しか見ない。
+    // __CALC__ だが __UNCHANGEABLE__ でない WINDOW_TITLE は代入可能 (VariableCode.cs: 「変更可能」)。
+    if var.is_calc && var.var_code() != Some(emuera_data::VariableCode::WINDOW_TITLE) {
         return Err(EmueraError::code(format!(
             "疑似変数{}は変更できません",
             var.name
@@ -141,28 +143,24 @@ fn parse_single_int(
     ctx: &mut EvalContext<'_>,
     debug_mode: bool,
 ) -> Result<Expr, EmueraError> {
-    let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
-    if wc.eol() {
-        return Err(EmueraError::code("引数が指定されていません"));
-    }
-    let expr = {
-        let mut pctx = ParseContext {
-            config: ctx.config,
-            constant: ctx.constant,
-            idents: ctx.idents,
-            diag: ctx.diag,
-            allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
-        };
-        parse_integer_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
-    };
-    if !wc.eol() {
-        return Err(EmueraError::code("余分な引数が指定されています"));
-    }
-    restructure(expr, ctx)
+    parse_int_expression_arg(raw_arg, ctx, debug_mode)?
+        .ok_or_else(|| EmueraError::code("引数が指定されていません"))
 }
 
 fn parse_opt_int(
+    raw_arg: &str,
+    ctx: &mut EvalContext<'_>,
+    debug_mode: bool,
+) -> Result<Option<Expr>, EmueraError> {
+    parse_int_expression_arg(raw_arg, ctx, debug_mode)
+}
+
+/// C# `INT_EXPRESSION_ArgumentBuilder`: `popTerms` (= `ReduceArguments(wc, EoL)`) + `checkArgumentType`.
+///
+/// - 引数はカンマ区切りで解釈されるため、末尾カンマ (`SIF A && B,`) は黙って無視される。
+/// - 2 個以上の引数は警告レベル 1「引数が多すぎます」を出し、第 1 引数だけを使う。
+/// - 第 1 引数が省略 (`, X`) なら「第1引数を認識できません」、数値以外なら「第1引数の型が正しくありません」。
+fn parse_int_expression_arg(
     raw_arg: &str,
     ctx: &mut EvalContext<'_>,
     debug_mode: bool,
@@ -171,7 +169,7 @@ fn parse_opt_int(
     if wc.eol() {
         return Ok(None);
     }
-    let expr = {
+    let args = {
         let mut pctx = ParseContext {
             config: ctx.config,
             constant: ctx.constant,
@@ -180,10 +178,17 @@ fn parse_opt_int(
             allow_private_vars: ctx.private_var_defs,
             position: ctx.position.clone(),
         };
-        parse_integer_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
+        parse_arguments(&mut wc, ArgsEndWith::EoL, false, &mut pctx)?
     };
-    if !wc.eol() {
-        return Err(EmueraError::code("余分な引数が指定されています"));
+    if args.len() > 1 {
+        ctx.diag.warn("引数が多すぎます", ctx.position.clone(), WarningLevel::Warn);
+    }
+    let Some(first) = args.into_iter().next() else {
+        return Ok(None);
+    };
+    let expr = first.ok_or_else(|| EmueraError::code("第1引数を認識できません"))?;
+    if expr.value_type() != ValueType::Int {
+        return Err(EmueraError::code("第1引数の型が正しくありません"));
     }
     Ok(Some(restructure(expr, ctx)?))
 }

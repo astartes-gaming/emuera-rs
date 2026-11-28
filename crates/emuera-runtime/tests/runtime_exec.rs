@@ -1984,3 +1984,38 @@ fn em_ee_phase6_load_errors_do_not_block_start_up() {
     all.extend(game.diag.warnings().iter().cloned());
     assert!(all.iter().any(|w| w.message.contains("BREAK")), "the load error is still reported: {all:?}");
 }
+
+/// eraTW 4.920 起動時に踏んだ C# 互換性の差異:
+/// - `WINDOW_TITLE` は __CALC__ だが代入可能 (C# getChangeableVariable は IsConst のみ検査)
+/// - INT_EXPRESSION 引数の末尾カンマは ReduceArguments で黙って無視される (`SIF A && B,`)
+/// - REF 引数に添字付き配列を渡すと添字は無視され配列全体が参照される (`CALL F(iRand:1)`)
+#[test]
+fn eratw_startup_csharp_parity() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+#DIM ARR, 3
+WINDOW_TITLE = %GAMEBASE_TITLE% 1.00
+WINDOW_TITLE '= "TITLE_X"
+SIF WINDOW_TITLE == "TITLE_X"
+    FLAG:0 = 1
+SIF FLAG:0 == 1 && !FLAG:9,
+    FLAG:1 = 1
+IF 1,
+    FLAG:2 = 1
+ENDIF
+ARR:0 = 5
+CALL SETREF(ARR:1)
+FLAG:3 = ARR:2
+QUIT
+
+@SETREF(pArr)
+#DIM REF pArr
+pArr:2 = pArr:0 + 2
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 4), [1, 1, 1, 7]);
+}

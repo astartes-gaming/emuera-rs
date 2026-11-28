@@ -315,11 +315,10 @@ pub fn match_ref_type(
             arg_var.name, arg_var.dimensions
         )));
     }
-    let is_whole_var = arg_var.is_no_arg
-        || (expected_dims == 1
-            && !expected_is_chara
-            && matches!(arg_var.args.as_slice(), [Expr::Int(0)]));
-    if expected_dims > 0 && !is_whole_var {
+    // C# ReferenceToken.MatchType は変数トークン同士しか比較せず、添字は無視して配列全体を参照させる
+    // (eraTW: `TRYCALL F(2, iRand:1)` が `#DIM REF pRand` に iRand 全体を渡す)。
+    // キャラ変数だけは添字がキャラ番号の束縛に使われるため従来どおり検査する。
+    if expected_dims > 0 && expected_is_chara && !arg_var.is_no_arg {
         return Err(EmueraError::code(format!(
             "参照型引数に渡す配列変数{}の引数を指定することはできません",
             arg_var.name
