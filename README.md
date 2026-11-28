@@ -7,6 +7,7 @@ Rust-based refactoring and full-compatibility port of **Emuera 1824 + 私家改�
 Unlike the original C# WinForms codebase—which relied heavily on `GlobalStatic` singletons and coupled script execution tightly to Windows Forms UI—`emuera-rs` separates the headless engine into clean, modular workspace crates with explicit ownership, dependency injection, and `serde`-serializable state/event types designed to support both CLI inspection/testing and a future **Tauri 2** (WebView2/HTML) frontend.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the C#-to-Rust module mapping, VM design, and phased roadmap.
+See [`docs/LLM_GUIDE.md`](docs/LLM_GUIDE.md) for the Japanese manual covering LLM connection settings, AI assist features, debug AI tools, and ERB `#LLM_ENABLE` scripting.
 
 ## Workspace Crates (Phase 1)
 
