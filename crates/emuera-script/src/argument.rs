@@ -88,6 +88,9 @@ pub enum InstructionArg {
     RawStr(String),
     /// `[str][, int]` (EM+EE `OUTPUTLOG [file][, hideInfo]`, `PLAYSOUND file[, count]`).
     StrOptInt { text: Option<Expr>, int: Option<Expr> },
+    /// EM+EE `PRINT_IMG src[, srcb[, srcm]][, width, height, ypos]` (`<img>` タグ相当)。
+    /// `srcs` は 1～3 個の文字列式 (src, srcb, srcm)、`dims` は 0～3 個の整数式 (width, height, ypos)。
+    PrintImg { srcs: Vec<Expr>, dims: Vec<Expr> },
     MethodExpr(Expr),
     Set {
         lhs: VariableRef,

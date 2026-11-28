@@ -1093,3 +1093,14 @@ fn regex_backreference_and_lookaround_dotnet_compat() {
     assert_eq!(env.eval_str(r#"REPLACE("aabbcd", "(.)\\1", "[$1]")"#), "[a][b]cd");
     assert_eq!(env.eval_str(r#"REPLACE("price100", "\\d+(?!\\d)", "N")"#), "priceN");
 }
+
+/// C# __INT_MAX__ / __INT_MIN__ は CanRestructure = true のため定数配列の初期値に使える
+/// (erablue_resort DIM.ERH: `#DIM CONST 年齢ボーダー, (年齢層_最大 + 1) = ..., __INT_MAX__`)。
+#[test]
+fn int_max_min_fold_in_const_array_initializer() {
+    let erh = "#DIM CONST BORDER, 3 = 0, __INT_MAX__, __INT_MIN__\r\n";
+    let mut env = TestEnv::new("int_max_fold", Some(("b.erh", erh)));
+    assert!(!env.header_res.had_error, "{:?}", env.diag.warnings());
+    assert_eq!(env.eval_int("BORDER:1"), i64::MAX);
+    assert_eq!(env.eval_int("BORDER:2"), i64::MIN);
+}

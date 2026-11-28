@@ -2019,3 +2019,33 @@ pArr:2 = pArr:0 + 2
     quit(&mut process);
     assert_eq!(flags(&process, 4), [1, 1, 1, 7]);
 }
+
+/// erablue_resort 起動時に踏んだ EM+EE 互換性の差異:
+/// - `PRINT_IMG src, width, height[, ypos]` / `src, srcb, ...` / `src, srcb, srcm, ...` の拡張形式
+/// - `DT_COLUMN_ADD` の type 省略時は string (5)
+#[test]
+fn erablue_startup_emee_parity() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+PRINT_IMG "logo"
+PRINT_IMG "logo", 5330, 1520
+PRINT_IMG "logo", 100, 100, -5
+PRINT_IMG "normal", "hover", 200, 100, 0
+PRINT_IMG "normal", "hover", "mask", 200, 100, 0
+PRINTL
+DT_CREATE "db"
+DT_COLUMN_ADD "db", "名前"
+FLAG:0 = DT_COLUMN_EXIST("db", "名前")
+DT_ROW_ADD "db", "名前", "アリス"
+FLAG:1 = RESULT > 0
+SIF DT_CELL_GETS("db", 0, "名前") == "アリス"
+    FLAG:2 = 1
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 3), [5, 1, 1]);
+}

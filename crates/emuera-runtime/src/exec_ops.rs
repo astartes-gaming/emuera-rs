@@ -30,6 +30,7 @@ fn text(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<String, EmueraErr
         RawStr(s) => Ok(s.clone()),
         StrForm(form) => eval_str_form(form, ctx),
         Str(expr) | Int(expr) => Ok(display(eval_expr(expr, ctx)?)),
+        PrintImg { srcs, .. } if !srcs.is_empty() => Ok(display(eval_expr(&srcs[0], ctx)?)),
         OptStr(Some(expr)) => Ok(display(eval_expr(expr, ctx)?)),
         OptStr(None) | Void => Ok(String::new()),
         PrintV(items) => {
@@ -541,6 +542,31 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 )?,
                 crate::console::ExecConsole::Query(console) => console.emit_print_html_with_lookup(
                     &html, no_newline, Some(&|s| contents.sprite_base_size(s)),
+                )?,
+            }
+        }
+        (PRINT_IMG, InstructionArg::PrintImg { srcs, dims }) if srcs.len() > 1 || !dims.is_empty() => {
+            // EM+EE 拡張形式は HTML_PRINT の <img> タグと等価 (改行しない)。
+            let (srcs, dims) = env.with_eval_ctx(position(env), |ctx| {
+                let srcs = srcs.iter().map(|e| emuera_script::eval_str(e, ctx)).collect::<Result<Vec<_>, _>>()?;
+                let dims = dims.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, EmueraError>((srcs, dims))
+            })?;
+            let mut html = String::from("<img");
+            for (attr, value) in ["src", "srcb", "srcm"].iter().zip(&srcs) {
+                html.push_str(&format!(" {attr}='{}'", emuera_console::html::escape(value)));
+            }
+            for (attr, value) in ["width", "height", "ypos"].iter().zip(&dims) {
+                html.push_str(&format!(" {attr}='{value}'"));
+            }
+            html.push('>');
+            let contents = &*env.contents;
+            match &mut env.console {
+                crate::console::ExecConsole::Runtime(console) => console.print_html_with_sprites(
+                    &html, true, Some(&crate::console::ContentSprites(contents)),
+                )?,
+                crate::console::ExecConsole::Query(console) => console.emit_print_html_with_lookup(
+                    &html, true, Some(&|s| contents.sprite_base_size(s)),
                 )?,
             }
         }

@@ -1462,6 +1462,30 @@ pub fn build_instruction_arg(
             }
             Ok(InstructionArg::IntVec(ints))
         }
+        ArgKind::SpPrintImg => {
+            // EM+EE: PRINT_IMG src / src, w, h, ypos / src, srcb, w, h, ypos / src, srcb, srcm, w, h, ypos
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            check_len_range(&args, 1, 6, fn_name)?;
+            let n_str = args
+                .iter()
+                .take(3)
+                .take_while(|a| a.as_ref().is_some_and(|e| e.value_type() == ValueType::Str))
+                .count()
+                .max(1);
+            let mut srcs = Vec::with_capacity(n_str);
+            for i in 0..n_str {
+                srcs.push(require_str_at(&args, i, fn_name)?);
+            }
+            if args.len() - n_str > 3 {
+                return Err(EmueraError::code(format!("{fn_name}の引数が多すぎます")));
+            }
+            let mut dims = Vec::with_capacity(args.len() - n_str);
+            for i in n_str..args.len() {
+                dims.push(require_int_at(&args, i, fn_name)?);
+            }
+            Ok(InstructionArg::PrintImg { srcs, dims })
+        }
         ArgKind::SpVarSize => Ok(InstructionArg::Str(
             parse_single_str(raw_arg, false, ctx, debug_mode)?.unwrap(),
         )),

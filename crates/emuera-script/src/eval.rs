@@ -470,6 +470,13 @@ pub fn restructure(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, Emuera
                 }
                 v.args[i] = folded;
             }
+            // C# __INT_MAX__Token / __INT_MIN__Token は CanRestructure = true (定数畳み込み対象)。
+            // これを畳まないと `#DIM CONST X, 2 = 0, __INT_MAX__` が「配列の初期値には定数のみ」になる。
+            match v.target {
+                VarTarget::Builtin(VariableCode::__INT_MAX__) => return Ok(Expr::Int(i64::MAX)),
+                VarTarget::Builtin(VariableCode::__INT_MIN__) => return Ok(Expr::Int(i64::MIN)),
+                _ => {}
+            }
             if v.is_const && !v.is_calc && all_const && !v.is_no_arg {
                 return Ok(value_to_literal(var_eval::get_var_value(&v, ctx)?));
             }

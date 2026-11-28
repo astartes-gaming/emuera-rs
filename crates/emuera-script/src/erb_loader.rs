@@ -2430,6 +2430,11 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
         | InstructionArg::OptionalVar(_)
         | InstructionArg::OptStr(None)
         | InstructionArg::ReturnF(None) => {}
+        InstructionArg::PrintImg { srcs, dims } => {
+            for e in srcs.iter().chain(dims) {
+                collect_expr_user_calls(e, out);
+            }
+        }
         InstructionArg::IntVec(v) | InstructionArg::Return(v) => {
             for e in v {
                 collect_expr_user_calls(e, out);

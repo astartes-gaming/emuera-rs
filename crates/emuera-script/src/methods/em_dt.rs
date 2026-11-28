@@ -154,7 +154,8 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
                 return Ok(Value::Int(0));
             }
             let ty = match arg(args, 2).map(|e| eval_expr(e, ctx)).transpose()? {
-                None => Some(DtColumnType::Int64),
+                // EE リファレンス: type 省略時は 5 (string) がデフォルト。
+                None => Some(DtColumnType::Str),
                 Some(Value::Int(n)) => DtColumnType::from_int(n),
                 Some(Value::Str(s)) => DtColumnType::from_name(&s),
             }.ok_or_else(|| code("Invalid data table column type"))?;

@@ -409,6 +409,8 @@ pub enum ArgKind {
     SpRefByName,
     SpAlignment,
     SpPrintRect,
+    /// EM+EE 拡張 `PRINT_IMG` (文字列 1～3 個 + 整数 0～3 個)。
+    SpPrintImg,
     SpVarSize,
     SpPower,
     SpSet,
@@ -1284,7 +1286,7 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::REFBYNAME => m("REFBYNAME", MS.or(EX), A::SpRefByName),
         C::HTML_PRINT => m("HTML_PRINT", MS.or(EX), A::SpHtmlPrint),
         C::HTML_TAGSPLIT => m("HTML_TAGSPLIT", MS.or(EX), A::SpHtmlTagSplit),
-        C::PRINT_IMG => m("PRINT_IMG", MS.or(EX), A::StrExpression),
+        C::PRINT_IMG => m("PRINT_IMG", MS.or(EX), A::SpPrintImg),
         C::PRINT_RECT => m("PRINT_RECT", MS.or(EX), A::SpPrintRect),
         C::PRINT_SPACE => m("PRINT_SPACE", MS.or(EX), A::IntExpression),
         C::TOOLTIP_SETCOLOR => m("TOOLTIP_SETCOLOR", MS.or(EX), A::SpTooltipColor),
