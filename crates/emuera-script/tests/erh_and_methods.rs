@@ -1078,3 +1078,18 @@ fn em_ee_reference_erd_fixture_is_read_only() {
     assert!(eval("CHOGE:AAA:BBB").unwrap_err().to_string().contains("登録番号"));
     assert!(eval(r#"HOGE:"missing""#).unwrap_err().to_string().contains("ERD変数HOGE"));
 }
+
+/// .NET Regex 互換: 後方参照・先読み/後読みを含むパターン (eratohoK `@SINGLE_DRAWLINE` が使用)。
+#[test]
+fn regex_backreference_and_lookaround_dotnet_compat() {
+    let erh = "#DIMS LINES = \"ab\", \"----------------\", \"x\"\r\n";
+    let mut env = TestEnv::new("regex_compat", Some(("r.erh", erh)));
+    // eratohoK ERB/SYSTEM/_FUNCTION.ERB: FINDELEMENT(TMP, "([^ ])\\1{15}", 0, 1, 0)
+    assert_eq!(env.eval_int(r#"FINDELEMENT(LINES, "([^ ])\\1{15}")"#), 1);
+    assert_eq!(env.eval_int(r#"FINDELEMENT(LINES, "([^ ])\\1{15}", 0, 1, 0)"#), -1);
+    assert_eq!(env.eval_int(r#"FINDELEMENT(LINES, "(.)\\1+", 0, 3, 1)"#), 1);
+    assert_eq!(env.eval_int(r#"STRCOUNT("aabbcd", "(.)\\1")"#), 2);
+    assert_eq!(env.eval_int(r#"STRCOUNT("a1b2c", "(?<=[a-z])\\d")"#), 2);
+    assert_eq!(env.eval_str(r#"REPLACE("aabbcd", "(.)\\1", "[$1]")"#), "[a][b]cd");
+    assert_eq!(env.eval_str(r#"REPLACE("price100", "\\d+(?!\\d)", "N")"#), "priceN");
+}

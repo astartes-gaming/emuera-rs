@@ -451,9 +451,11 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
         M::RegExpMatch => {
             let text = str_arg(args, 0, ctx)?;
             let pattern = str_arg(args, 1, ctx)?;
-            let re = regex::Regex::new(&pattern)
-                .map_err(|e| EmueraError::code(format!("REGEXPMATCH: 正規表現が不正です: {e}")))?;
-            let captures: Vec<regex::Captures<'_>> = re.captures_iter(&text).collect();
+            let re = crate::regex_util::compile(&pattern, "REGEXPMATCH: ")?;
+            let captures: Vec<fancy_regex::Captures<'_, str>> = re
+                .captures_iter(text.as_str())
+                .collect::<Result<_, _>>()
+                .map_err(|e| crate::regex_util::runtime_err("REGEXPMATCH: ", e))?;
             let count = captures.len() as i64;
             let groups = re.captures_len();
             let flat = || -> Vec<String> {

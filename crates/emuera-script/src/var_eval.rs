@@ -6,7 +6,7 @@ use emuera_data::game_base::EMUERA_INTERNAL_VERSION;
 use emuera_data::{
     CharacterData, CsvNameTable, UserDefCharaArray, UserDefinedVarStorage, VariableCode,
 };
-use regex::Regex;
+use crate::regex_util::{self, Regex};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1429,12 +1429,12 @@ pub fn find_element_regex(
         idx.push(i);
         let s = get_var_str_at(var, &idx, ctx)?;
         if is_exact {
-            if let Some(m) = regex.find(&s)
-                && m.len() == s.len()
+            if let Some(m) = regex.find(&s).map_err(|e| regex_util::runtime_err("", e))?
+                && m.end() - m.start() == s.len()
             {
                 return Ok(i);
             }
-        } else if regex.is_match(&s) {
+        } else if regex.is_match(&s).map_err(|e| regex_util::runtime_err("", e))? {
             return Ok(i);
         }
     }

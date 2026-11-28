@@ -7,7 +7,7 @@ use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg
 use crate::value::{EvalContext, Value, ValueType};
 use crate::var_eval::{self, CsvIntField, CsvStrField};
 use emuera_core::EmueraError;
-use regex::Regex;
+use crate::regex_util;
 
 pub fn check_args(
     id: BuiltinMethodId,
@@ -272,8 +272,7 @@ pub fn eval(
                 }
                 ValueType::Str => {
                     let pattern = eval_str_arg(args, 1, ctx)?;
-                    let re = Regex::new(&pattern)
-                        .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+                    let re = regex_util::compile(&pattern, "")?;
                     let is_exact = opt_int(args, 4, ctx)?.unwrap_or(0) != 0;
                     var_eval::find_element_regex(
                         v, &prefix, &re, start, end, is_exact, is_last, ctx,

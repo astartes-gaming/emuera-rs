@@ -10,7 +10,7 @@ use emuera_core::{
     EmueraError, LexicalAnalyzer, StringStream, WarningLevel, strlen_lang, substring_lang,
     to_full_width, to_half_width, utf_index_from_lang,
 };
-use regex::Regex;
+use crate::regex_util;
 use std::borrow::Cow;
 
 pub fn check_args(
@@ -171,9 +171,13 @@ pub fn eval(
         BuiltinMethodId::StrCount => {
             let target = eval_str_arg(args, 0, ctx)?;
             let pattern = eval_str_arg(args, 1, ctx)?;
-            let re = Regex::new(&pattern)
-                .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
-            Ok(Value::Int(re.find_iter(&target).count() as i64))
+            let re = regex_util::compile(&pattern, "")?;
+            let mut count = 0i64;
+            for m in re.find_iter(&target) {
+                m.map_err(|e| regex_util::runtime_err("", e))?;
+                count += 1;
+            }
+            Ok(Value::Int(count))
         }
         BuiltinMethodId::ToStr => {
             let val = eval_int_arg(args, 0, ctx)?;
@@ -207,10 +211,12 @@ pub fn eval(
             let target = eval_str_arg(args, 0, ctx)?;
             let pattern = eval_str_arg(args, 1, ctx)?;
             let replacement = eval_str_arg(args, 2, ctx)?;
-            let re = Regex::new(&pattern)
-                .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+            let re = regex_util::compile(&pattern, "")?;
             let rust_rep = adapt_dotnet_replacement(&replacement);
-            Ok(Value::Str(re.replace_all(&target, rust_rep.as_ref()).into_owned()))
+            let replaced = re
+                .try_replacen(&target, 0, rust_rep.as_ref())
+                .map_err(|e| regex_util::runtime_err("", e))?;
+            Ok(Value::Str(replaced.into_owned()))
         }
         BuiltinMethodId::Unicode => {
             let code = eval_int_arg(args, 0, ctx)?;

@@ -9,7 +9,7 @@ bitflags = { workspace = true }
 chrono = { workspace = true }
 emuera-core = { path = "../emuera-core" }
 emuera-data = { path = "../emuera-data" }
-regex = { workspace = true }
+fancy-regex = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

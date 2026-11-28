@@ -1723,6 +1723,8 @@ SIF REGEXPMATCH("k=v; x=y", "([a-z])=([a-z])", 1) != 2 || RESULT:1 != 3 || RESUL
     THROW REGEXPMATCH output
 SIF REGEXPMATCH("ab", "(a)(b)", FLAG:5, MYARR) != 1 || FLAG:5 != 3 || MYARR:1 != "a" || MYARR:2 != "b"
     THROW REGEXPMATCH ref
+SIF REGEXPMATCH("xxyzz", "(.)\\1") != 2 || REGEXPMATCH("a1b2", "(?<=b)\\d") != 1
+    THROW REGEXPMATCH backreference/lookbehind
 SIF EXISTFILE("csv/TRAIN.CSV") != 1 || EXISTFILE("csv/NONE.CSV") != 0 || EXISTFILE("../x") != 0
     THROW EXISTFILE
 SIF ENUMFILES("csv", "CHARA*.CSV") != 2 || ENUMFILES("csv") != 4 || ENUMFILES("..") != 0

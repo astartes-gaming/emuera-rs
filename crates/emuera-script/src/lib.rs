@@ -11,6 +11,7 @@ pub mod instruction;
 pub mod methods;
 pub mod parser;
 pub mod program;
+pub mod regex_util;
 pub mod value;
 pub mod var_eval;
 
