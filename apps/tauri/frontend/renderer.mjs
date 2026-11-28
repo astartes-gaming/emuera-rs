@@ -413,28 +413,17 @@ export function buildLineElement(line, ctx) {
       } else if (kind === "Div") {
         const p = part.Div;
         const fontSize = ctx.fontSize ?? 16;
+        // EE ConsoleDivPart 準拠:
+        // - SetWidth が空 = 行内の幅 0。relative div は文字位置を進めず、同じ行の div はすべて
+        //   同じ「現在位置」を原点に (xpos, ypos) だけずらして描かれる。
+        // - width×height は外枠。DrawTo は margin → border → padding の順に内側へ縮める (border-box)。
         const div = doc.createElement("div");
         div.className = "em-div";
-
-        // Positioning
-        if (p.display === "Absolute") {
-          div.style.position = "absolute";
-        } else {
-          div.style.position = "relative";
-          div.style.display = "inline-block";
-          div.style.verticalAlign = "top";
-        }
-
-        // Coordinates
+        div.style.position = "absolute";
         div.style.left = `${p.xpos ?? 0}px`;
         div.style.top = `${p.ypos ?? 0}px`;
-
-        // Size (content-box)
         div.style.width = `${p.width ?? 0}px`;
         div.style.height = `${p.height ?? 0}px`;
-        div.style.boxSizing = "content-box";
-
-        // Z-index
         div.style.zIndex = String(p.depth ?? 0);
 
         // Box model
@@ -444,47 +433,60 @@ export function buildLineElement(line, ctx) {
         const borderWidth = sidesToPx(bm.border_width, fontSize);
         const borderRadius = sidesToPx(bm.border_radius, fontSize);
 
-        div.style.marginTop = `${margin.top}px`;
-        div.style.marginRight = `${margin.right}px`;
-        div.style.marginBottom = `${margin.bottom}px`;
-        div.style.marginLeft = `${margin.left}px`;
+        // margin は外枠の内側の余白 (枠線・背景はその内側に描く)。
+        const box = doc.createElement("div");
+        box.className = "em-div-box";
+        box.style.position = "absolute";
+        box.style.top = `${margin.top}px`;
+        box.style.right = `${margin.right}px`;
+        box.style.bottom = `${margin.bottom}px`;
+        box.style.left = `${margin.left}px`;
+        box.style.boxSizing = "border-box";
 
-        div.style.paddingTop = `${padding.top}px`;
-        div.style.paddingRight = `${padding.right}px`;
-        div.style.paddingBottom = `${padding.bottom}px`;
-        div.style.paddingLeft = `${padding.left}px`;
+        box.style.paddingTop = `${padding.top}px`;
+        box.style.paddingRight = `${padding.right}px`;
+        box.style.paddingBottom = `${padding.bottom}px`;
+        box.style.paddingLeft = `${padding.left}px`;
 
-        div.style.borderStyle = "solid";
-        div.style.borderWidth = `${borderWidth.top}px ${borderWidth.right}px ${borderWidth.bottom}px ${borderWidth.left}px`;
+        box.style.borderStyle = "solid";
+        box.style.borderWidth = `${borderWidth.top}px ${borderWidth.right}px ${borderWidth.bottom}px ${borderWidth.left}px`;
 
         const bc = bm.border_color ?? {};
-        div.style.borderTopColor = bc.top ? rgbCss(bc.top) : "transparent";
-        div.style.borderRightColor = bc.right ? rgbCss(bc.right) : "transparent";
-        div.style.borderBottomColor = bc.bottom ? rgbCss(bc.bottom) : "transparent";
-        div.style.borderLeftColor = bc.left ? rgbCss(bc.left) : "transparent";
+        box.style.borderTopColor = bc.top ? rgbCss(bc.top) : "transparent";
+        box.style.borderRightColor = bc.right ? rgbCss(bc.right) : "transparent";
+        box.style.borderBottomColor = bc.bottom ? rgbCss(bc.bottom) : "transparent";
+        box.style.borderLeftColor = bc.left ? rgbCss(bc.left) : "transparent";
 
         // Border radius: top-left=top, top-right=right, bottom-right=bottom, bottom-left=left
-        div.style.borderTopLeftRadius = `${borderRadius.top}px`;
-        div.style.borderTopRightRadius = `${borderRadius.right}px`;
-        div.style.borderBottomRightRadius = `${borderRadius.bottom}px`;
-        div.style.borderBottomLeftRadius = `${borderRadius.left}px`;
+        box.style.borderTopLeftRadius = `${borderRadius.top}px`;
+        box.style.borderTopRightRadius = `${borderRadius.right}px`;
+        box.style.borderBottomRightRadius = `${borderRadius.bottom}px`;
+        box.style.borderBottomLeftRadius = `${borderRadius.left}px`;
 
-        // Background color
         if (bm.background_color) {
-          div.style.backgroundColor = rgbCss(bm.background_color);
+          box.style.backgroundColor = rgbCss(bm.background_color);
         }
+        box.style.overflow = "hidden";
 
-        // Overflow
-        div.style.overflow = "hidden";
-
-        // Children
-        const children = p.children ?? [];
-        for (const childLine of children) {
-          const childEl = buildLineElement(childLine, ctx);
-          div.appendChild(childEl);
+        for (const childLine of p.children ?? []) {
+          box.appendChild(buildLineElement(childLine, ctx));
         }
+        div.appendChild(box);
 
-        bEl.appendChild(div);
+        if (p.display === "Absolute") {
+          bEl.appendChild(div);
+        } else {
+          // 幅 0 のアンカーを現在位置に置き、div はそこを原点に絶対配置する。
+          const anchor = doc.createElement("span");
+          anchor.className = "em-div-anchor";
+          anchor.style.position = "relative";
+          anchor.style.display = "inline-block";
+          anchor.style.width = "0";
+          anchor.style.height = "0";
+          anchor.style.verticalAlign = "top";
+          anchor.appendChild(div);
+          bEl.appendChild(anchor);
+        }
       }
     }
     if (button.is_button) {

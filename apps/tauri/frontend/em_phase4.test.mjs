@@ -301,6 +301,32 @@ test("buildLineElement renders a Div part with em-div class, absolute position, 
   assert.equal(divEl.style.position, "absolute");
   assert.equal(divEl.style.width, "200px");
 
+  // EE: margin は外枠 (width×height) の内側。枠線・背景を持つ内箱が margin 分だけ内側に置かれる。
   // MixedNum {num:50,is_px:false} with fontSize 20 -> (50*20)/100 = 10 -> "10px"
-  assert.equal(divEl.style.marginTop, "10px");
+  const box = divEl.children[0];
+  assert.equal(box.className, "em-div-box");
+  assert.equal(box.style.top, "10px");
+  assert.equal(box.style.boxSizing, "border-box");
+});
+
+test("relative Div takes no inline width: zero-size anchor at the current position (EE SetWidth is empty)", () => {
+  const doc = makeDoc();
+  const ctx = { doc, assetBaseUrl: "", assetVersion: 0, tickMs: 0, fontSize: 16 };
+  const mk = (xpos) => ({ Div: { display: "Relative", xpos, ypos: 5, width: 300, height: 100, box_model: {}, children: [] } });
+  const row = buildLineElement(makeDisplayLine([mk(14), mk(369)]), ctx);
+  const anchors = [];
+  (function walk(el) {
+    if (el.className === "em-div-anchor") anchors.push(el);
+    for (const c of el.children ?? []) walk(c);
+  })(row);
+  assert.equal(anchors.length, 2);
+  for (const a of anchors) {
+    assert.equal(a.style.width, "0");
+    assert.equal(a.style.position, "relative");
+    const div = a.children[0];
+    assert.equal(div.className, "em-div");
+    assert.equal(div.style.position, "absolute");
+  }
+  assert.equal(anchors[0].children[0].style.left, "14px");
+  assert.equal(anchors[1].children[0].style.left, "369px");
 });
