@@ -2049,3 +2049,69 @@ QUIT
     quit(&mut process);
     assert_eq!(flags(&process, 3), [5, 1, 1]);
 }
+
+/// erablue_resort のロード後 CSV チェック高速化で追加した高速経路が従来と同じ結果になること:
+/// FINDELEMENT / FINDLASTELEMENT / MATCH の行スライス走査 (グローバル・キャラ・組込・LOCAL)、
+/// VARSET の一括書き込み、SET の単一評価コンテキスト経路 (C# と同じ右辺→左辺の順)、
+/// EXISTFUNCTION / ENUMFUNC* のキャッシュ。
+#[test]
+fn fast_paths_match_generic_semantics() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+ADDCHARA 1
+GARR:3 = 7
+GARR:8 = 7
+CARR:0:5 = 9
+FLAG:10 = 4
+LOCAL:2 = 6
+SIF FINDELEMENT(GARR, 7) != 3 || FINDLASTELEMENT(GARR, 7) != 8 || FINDELEMENT(GARR, 7, 4, 8) != -1
+    THROW FINDELEMENT global
+SIF FINDELEMENT(CARR:0:0, 9) != 5 || FINDELEMENT(CARR:0:0, 1) != -1
+    THROW FINDELEMENT chara
+SIF FINDELEMENT(FLAG, 4) != 10 || FINDELEMENT(LOCAL, 6) != 2
+    THROW FINDELEMENT builtin/local
+SIF MATCH(GARR, 7) != 2 || MATCH(GARR, 7, 0, 5) != 1 || MATCH(CARR:0:0, 9) != 1
+    THROW MATCH
+RESULTS:3 = abc
+VARSET RESULTS
+SIF RESULTS:3 != "" || RESULTS:(VARSIZE("RESULTS") - 1) != ""
+    THROW VARSET RESULTS
+VARSET GARR, 5, 2, 4
+SIF GARR:1 != 0 || GARR:2 != 5 || GARR:3 != 5 || GARR:4 != 0 || GARR:8 != 7
+    THROW VARSET range
+VARSET CARR:0:0, 3
+SIF CARR:0:0 != 3 || CARR:0:9 != 3
+    THROW VARSET chara
+LOCALS:1 = x
+VARSET LOCALS, "y"
+SIF LOCALS:0 != "y" || LOCALS:1 != "y"
+    THROW VARSET LOCALS
+IDX = 1
+GARR:IDX = BUMP()
+SIF GARR:2 != 100 || GARR:1 != 0
+    THROW SET order rhs then lhs indices
+FLAG:20 = 5
+FLAG:20 += 3
+FLAG:20 *= 2
+FLAG:20 --
+STR:0 = ab
+STR:0 += "cd"
+SIF FLAG:20 != 15 || STR:0 != "abcd"
+    THROW SET compound
+SIF EXISTFUNCTION("BUMP") != 2 || EXISTFUNCTION("bump") != 0 || EXISTFUNCTION("bump", 1) != 2 || EXISTFUNCTION("NOPE") != 0
+    THROW EXISTFUNCTION
+SIF ENUMFUNCBEGINSWITH("BU") != 1 || RESULTS:0 != "BUMP" || ENUMFUNCENDSWITH("TITLE") != 1
+    THROW ENUMFUNC
+QUIT
+
+@BUMP
+#FUNCTION
+IDX = 2
+RETURNF 100
+"#,
+        "#DIM GARR, 10\n#DIM CHARADATA CARR, 10\n#DIM IDX\n",
+        false,
+    );
+    quit(&mut process);
+}

@@ -240,6 +240,19 @@ fn filter_names(names: Vec<String>, keyword: &str, id: M) -> Vec<String> {
         .collect()
 }
 
+/// [`filter_names`] の借用版: 一致した名前だけを複製する。
+fn filter_name_refs(names: &[String], keyword: &str, id: M) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| match id {
+            M::EnumFuncBeginsWith | M::EnumVarBeginsWith | M::EnumMacroBeginsWith => n.starts_with(keyword),
+            M::EnumFuncEndsWith | M::EnumVarEndsWith | M::EnumMacroEndsWith => n.ends_with(keyword),
+            _ => n.contains(keyword),
+        })
+        .cloned()
+        .collect()
+}
+
 fn return_list(names: &[String], ctx: &mut EvalContext<'_>) -> Value {
     ctx.vars.set_results_x(names);
     Value::Int(names.len() as i64)
@@ -386,8 +399,11 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
         }
         M::EnumFuncBeginsWith | M::EnumFuncEndsWith | M::EnumFuncWith => {
             let key = str_arg(args, 0, ctx)?;
-            let names = ctx.user_methods.as_deref().map(|u| u.function_names()).unwrap_or_default();
-            let hits = filter_names(names, &key, id);
+            let hits: Vec<String> = ctx
+                .user_methods
+                .as_deref()
+                .map(|u| filter_name_refs(u.function_names(), &key, id))
+                .unwrap_or_default();
             Ok(return_list(&hits, ctx))
         }
         M::EnumVarBeginsWith | M::EnumVarEndsWith | M::EnumVarWith => {

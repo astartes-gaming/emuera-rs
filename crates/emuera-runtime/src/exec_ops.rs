@@ -761,6 +761,35 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
     use InstructionArg::*;
     let pos = position(env);
     match arg {
+        Set { lhs, op, rhs, raw_str, is_array_set } if !*is_array_set && (raw_str.is_some() || rhs.len() <= 1) => {
+            // 高速経路 (C# SET_Instruction と同じ順序): 右辺を評価してから左辺の添字を評価して代入する。
+            // 1 つの評価コンテキストで済ませ、Operand::resolve による変数参照の複製を避ける。
+            // 複合代入 `X op= e` は C# と同じく `X op e` を評価して代入する (左辺の読み出し → 右辺)。
+            let (lhs, op) = (lhs, *op);
+            env.with_eval_ctx(pos, |ctx| {
+                use emuera_script::var_eval::{get_var_value, set_var_int, set_var_str};
+                let value = if let Some(form) = raw_str {
+                    Value::Str(eval_str_form(form, ctx)?)
+                } else if matches!(op, OperatorCode::Assignment | OperatorCode::AssignmentStr) {
+                    let expr = rhs.first().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
+                    eval_expr(expr, ctx)?
+                } else if matches!(op, OperatorCode::Increment | OperatorCode::Decrement) {
+                    let n = get_var_value(lhs, ctx)?.as_int()?;
+                    Value::Int(if op == OperatorCode::Increment { n.wrapping_add(1) } else { n.wrapping_sub(1) })
+                } else {
+                    let previous = get_var_value(lhs, ctx)?;
+                    let expr = rhs.first().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
+                    let value = eval_expr(expr, ctx)?;
+                    let combined = emuera_script::make_binary_expr(op, literal(previous), literal(value))?;
+                    eval_expr(&combined, ctx)?
+                };
+                match value {
+                    Value::Int(n) if lhs.value_type == emuera_script::ValueType::Int => set_var_int(lhs, n, ctx),
+                    Value::Str(s) if lhs.value_type == emuera_script::ValueType::Str => set_var_str(lhs, s, ctx),
+                    _ => Err(EmueraError::code(format!("変数{}の型と代入する値の型が一致しません", lhs.name))),
+                }
+            })?;
+        }
         Set { lhs, op, rhs, raw_str, is_array_set } => {
             let dst = Operand::resolve(env, lhs)?;
             let values = env.with_eval_ctx(pos, |ctx| {

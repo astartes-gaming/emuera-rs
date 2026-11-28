@@ -326,7 +326,17 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             let count = Some(end.saturating_sub(start));
             let bounds = range(start, count, len)?;
             if lengths.len() == 1 {
-                dst.write_row(env, start, vec![value; bounds.len()])?;
+                // 高速経路: 1 次元の行はストレージを直接埋める (RESULTS 10000 要素などで要素ごとの
+                // 書き込みが重かった)。直接書けない形 (プライベート等) は従来の経路。
+                dst.validate_write(&value)?;
+                let filled = dst.private.is_none() && {
+                    let prefix = &dst.indices[..dst.indices.len().saturating_sub(1)];
+                    let (s, e) = (bounds.start, bounds.end);
+                    env.with_eval_ctx(position(env), |ctx| emuera_script::var_eval::fill_var_row(&dst.var, prefix, s, e, &value, ctx))?
+                };
+                if !filled {
+                    dst.write_row(env, start, vec![value; bounds.len()])?;
+                }
             } else {
                 let offset = usize::from(dst.var.is_chara);
                 let mut indices = dst.indices.clone();

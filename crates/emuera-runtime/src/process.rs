@@ -1260,10 +1260,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
     }
 
     fn function_kind(&self, name: &str, ignore_case: bool) -> i64 {
-        let upper = name.to_uppercase();
-        let label = self.program.labels.iter().find(|l| {
-            l.name == name || (ignore_case && l.name.to_uppercase() == upper)
-        });
+        let label = self.program.find_label_by_name(name, ignore_case).map(|id| self.program.get_label(id));
         match label.map(|l| l.method_return_type) {
             None => 0,
             Some(None) => 1,
@@ -1272,11 +1269,8 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         }
     }
 
-    fn function_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.program.labels.iter().map(|l| l.name.clone()).collect();
-        names.sort();
-        names.dedup();
-        names
+    fn function_names(&self) -> &[String] {
+        self.program.sorted_function_names()
     }
 
     fn exe_dir(&self) -> Option<&Path> {

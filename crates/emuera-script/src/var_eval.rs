@@ -1256,10 +1256,21 @@ pub fn match_array(
     end: i64,
     ctx: &mut EvalContext<'_>,
 ) -> Result<i64, EmueraError> {
+    if start >= end {
+        return Ok(0);
+    }
+    // 高速経路: 1 次元整数配列は行スライスで数える (範囲は check_array_range で検査済み)。
+    if let Value::Int(t) = target
+        && let Some(row) = int_row_slice(var, fixed_prefix, ctx)
+        && (end as usize) <= row.len()
+    {
+        return Ok(row[start as usize..end as usize].iter().filter(|&&v| v == *t).count() as i64);
+    }
     let mut count = 0i64;
+    let mut idx = fixed_prefix.to_vec();
+    idx.push(0);
     for i in start..end {
-        let mut idx = fixed_prefix.to_vec();
-        idx.push(i);
+        *idx.last_mut().unwrap() = i;
         match target {
             Value::Int(t) => {
                 if get_var_int_at(var, &idx, ctx)? == *t {
@@ -1390,6 +1401,113 @@ pub fn in_range_carray(
     Ok(count)
 }
 
+/// 整数 1 次元配列の「行」をスライスで直接返す (FINDELEMENT などの走査高速化用)。
+/// `prefix` はキャラ変数ならキャラ番号のみ、非キャラなら空。対応しない形 (2 次元以上・プライベート等)
+/// や未確保の LOCAL は `None` (呼び出し側は従来の要素ごとの経路を使う)。範囲検査は呼び出し側で済ませておくこと。
+pub fn int_row_slice<'a>(var: &VariableRef, prefix: &[i64], ctx: &'a EvalContext<'_>) -> Option<&'a [i64]> {
+    let chara = |i: usize| -> Option<usize> {
+        let c = *prefix.get(i)?;
+        (c >= 0 && (c as usize) < ctx.vars.characters.len()).then_some(c as usize)
+    };
+    match &var.target {
+        VarTarget::Builtin(code) if code.is_array_1d() && !code.is_calc() && code.is_int() => {
+            if code.is_chara() {
+                Some(&ctx.vars.characters[chara(0)?].data_integer_array[code.slot_index()])
+            } else if prefix.is_empty() {
+                Some(ctx.vars.int_1d(*code))
+            } else {
+                None
+            }
+        }
+        VarTarget::Local { code, sub_key } if prefix.is_empty() => {
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx).ok()?;
+            ctx.vars.local_ints.get(&key).map(Vec::as_slice)
+        }
+        VarTarget::UserGlobal(name) if prefix.is_empty() => match ctx.vars.user_def_storage.get(name)? {
+            UserDefinedVarStorage::Int1D(v) => Some(v),
+            _ => None,
+        },
+        VarTarget::UserChara { slot, .. } if prefix.len() == 1 => {
+            match ctx.vars.characters[chara(0)?].user_def_vars.get(*slot)? {
+                UserDefCharaArray::Int1D(v) => Some(v),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// VARSET などの 1 次元行の一括書き込み。`var` の行 `[start, end)` を `value` で埋める。
+/// 直接書けない形 (2 次元以上・プライベート・定数・疑似変数) なら `Ok(false)` を返す。
+pub fn fill_var_row(
+    var: &VariableRef,
+    prefix: &[i64],
+    start: usize,
+    end: usize,
+    value: &Value,
+    ctx: &mut EvalContext<'_>,
+) -> Result<bool, EmueraError> {
+    if var.is_const || var.is_calc || start > end {
+        return Ok(false);
+    }
+    fn fill<T: Clone>(row: &mut [T], start: usize, end: usize, v: T) -> bool {
+        if end > row.len() {
+            return false;
+        }
+        row[start..end].fill(v);
+        true
+    }
+    let chara = |ctx: &EvalContext<'_>| -> Option<usize> {
+        let c = *prefix.first()?;
+        (c >= 0 && (c as usize) < ctx.vars.characters.len()).then_some(c as usize)
+    };
+    Ok(match (&var.target, value) {
+        (VarTarget::Builtin(code), _) if !code.is_array_1d() || code.is_calc() => false,
+        (VarTarget::Builtin(code), Value::Int(n)) if code.is_int() => {
+            if code.is_chara() {
+                let Some(c) = chara(ctx) else { return Ok(false) };
+                fill(&mut ctx.vars.characters[c].data_integer_array[code.slot_index()], start, end, *n)
+            } else {
+                prefix.is_empty() && fill(ctx.vars.int_1d_mut(*code), start, end, *n)
+            }
+        }
+        (VarTarget::Builtin(code), Value::Str(s)) if code.is_str() => {
+            if code.is_chara() {
+                let Some(c) = chara(ctx) else { return Ok(false) };
+                fill(&mut ctx.vars.characters[c].data_string_array[code.slot_index()], start, end, Some(s.clone()))
+            } else {
+                prefix.is_empty() && fill(ctx.vars.str_1d_mut(*code), start, end, Some(s.clone()))
+            }
+        }
+        (VarTarget::Local { code, sub_key }, Value::Int(n)) if prefix.is_empty() => {
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
+            let len = local_int_len(*code, &key, ctx);
+            let row = ctx.vars.local_ints.entry(key).or_insert_with(|| vec![0i64; len]);
+            fill(row, start, end, *n)
+        }
+        (VarTarget::Local { code, sub_key }, Value::Str(s)) if prefix.is_empty() => {
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx)?;
+            let len = local_str_len(*code, &key, ctx);
+            let row = ctx.vars.local_strs.entry(key).or_insert_with(|| vec![None; len]);
+            fill(row, start, end, Some(s.clone()))
+        }
+        (VarTarget::UserGlobal(name), _) if prefix.is_empty() => match (ctx.vars.user_def_storage.get_mut(name), value) {
+            (Some(UserDefinedVarStorage::Int1D(v)), Value::Int(n)) => fill(v, start, end, *n),
+            (Some(UserDefinedVarStorage::Str1D(v)), Value::Str(s)) => fill(v, start, end, Some(s.clone())),
+            _ => false,
+        },
+        (VarTarget::UserChara { slot, .. }, _) if prefix.len() == 1 => {
+            let Some(c) = chara(ctx) else { return Ok(false) };
+            match (ctx.vars.characters[c].user_def_vars.get_mut(*slot), value) {
+                (Some(UserDefCharaArray::Int1D(v)), Value::Int(n)) => fill(v, start, end, *n),
+                (Some(UserDefCharaArray::Str1D(v)), Value::Str(s)) => fill(v, start, end, Some(s.clone())),
+                _ => false,
+            }
+        }
+        _ => false,
+    })
+}
+
 pub fn find_element_int(
     var: &VariableRef,
     fixed_prefix: &[i64],
@@ -1402,14 +1520,19 @@ pub fn find_element_int(
     if start >= end {
         return Ok(-1);
     }
-    let iter: Vec<i64> = if is_last {
-        (start..end).rev().collect()
-    } else {
-        (start..end).collect()
-    };
-    for i in iter {
-        let mut idx = fixed_prefix.to_vec();
-        idx.push(i);
+    // 高速経路: 1 次元整数配列は行スライスを直接走査する (範囲は check_array_range で検査済み)。
+    if let Some(row) = int_row_slice(var, fixed_prefix, ctx)
+        && (end as usize) <= row.len()
+    {
+        let row = &row[start as usize..end as usize];
+        let hit = if is_last { row.iter().rposition(|&v| v == target) } else { row.iter().position(|&v| v == target) };
+        return Ok(hit.map_or(-1, |i| start + i as i64));
+    }
+    let mut idx = fixed_prefix.to_vec();
+    idx.push(0);
+    for n in 0..(end - start) {
+        let i = if is_last { end - 1 - n } else { start + n };
+        *idx.last_mut().unwrap() = i;
         if get_var_int_at(var, &idx, ctx)? == target {
             return Ok(i);
         }
@@ -1431,14 +1554,11 @@ pub fn find_element_regex(
     if start >= end {
         return Ok(-1);
     }
-    let iter: Vec<i64> = if is_last {
-        (start..end).rev().collect()
-    } else {
-        (start..end).collect()
-    };
-    for i in iter {
-        let mut idx = fixed_prefix.to_vec();
-        idx.push(i);
+    let mut idx = fixed_prefix.to_vec();
+    idx.push(0);
+    for n in 0..(end - start) {
+        let i = if is_last { end - 1 - n } else { start + n };
+        *idx.last_mut().unwrap() = i;
         let s = get_var_str_at(var, &idx, ctx)?;
         if is_exact {
             if let Some(m) = regex.find(&s).map_err(|e| regex_util::runtime_err("", e))?

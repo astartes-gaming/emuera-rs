@@ -480,8 +480,8 @@ pub trait UserMethodInvoker {
         0
     }
     /// EM+EE `ENUMFUNC*`: names of every non-event and event function defined in ERB.
-    fn function_names(&self) -> Vec<String> {
-        Vec::new()
+    fn function_names(&self) -> &[String] {
+        &[]
     }
     /// Folder holding the game (Emuera.exe's folder): base of EM+EE relative file paths.
     fn exe_dir(&self) -> Option<&std::path::Path> {
