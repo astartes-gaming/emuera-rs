@@ -131,6 +131,11 @@ input[type=color] { width: 44px; height: 28px; padding: 2px; border: 1px solid v
 .line { white-space: pre; min-height: var(--line-height); line-height: var(--line-height); color: var(--fore); font-size: var(--font-size); }
 .line.positioned { position: relative; height: var(--line-height); width: var(--window-x, 100%); }
 .line.positioned > .btn, .line.positioned > .seg { position: absolute; top: 0; white-space: pre; }
+/* EM+EE <div> は行高を超えて後続行に重なって描画される (後続の空 PRINTL で領域を確保する前提)。
+   後続の positioned 行は木構造順で div より上に積まれるため、行の箱自体はクリックを素通しにし、
+   中身の .btn / .seg (と div 内部) だけがヒットするようにする。 */
+.line.positioned { pointer-events: none; }
+.line.positioned > .btn, .line.positioned > .seg { pointer-events: auto; }
 .line .txt { white-space: pre; }
 .console-viewport.is-backlog .line .txt.use-log-color { color: var(--log) !important; }
 .btn { cursor: pointer; }

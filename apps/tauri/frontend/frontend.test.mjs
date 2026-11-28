@@ -1402,3 +1402,11 @@ test("script LLM wait chip streams live text and its cancel button discards stal
   assert.equal(ctrl.state.pending_async, null);
   assert.equal(ctrl.state.quit, false);
 });
+
+test("positioned rows let clicks through to overflowing EM+EE <div> buttons", () => {
+  // erablue_resort: <div> の高さが行高を超えて後続の空行に重なる。後続の .line.positioned が
+  // div より上に積まれてもクリックを奪わないこと (行は素通し、中身の .btn/.seg のみヒット)。
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.line\.positioned\s*\{\s*pointer-events:\s*none;\s*\}/);
+  assert.match(css, /\.line\.positioned > \.btn, \.line\.positioned > \.seg\s*\{\s*pointer-events:\s*auto;\s*\}/);
+});
