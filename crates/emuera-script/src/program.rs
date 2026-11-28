@@ -141,7 +141,7 @@ pub struct FunctionLabel {
     pub raw_arg_text: String,
     pub params: Vec<FunctionParam>,
     /// Keyed by normalized variable name (`idents.norm_var(&def.name)`).
-    pub private_vars: HashMap<String, UserDefinedVarDef>,
+    pub private_vars: rustc_hash::FxHashMap<String, UserDefinedVarDef>,
     pub lines: Vec<LogicalLine>,
     /// `$LABEL` key (`idents.norm_func(name)`) -> line index within `lines`.
     pub goto_labels: HashMap<String, usize>,
@@ -183,7 +183,7 @@ impl FunctionLabel {
             args_length: None,
             raw_arg_text,
             params: Vec::new(),
-            private_vars: HashMap::new(),
+            private_vars: Default::default(),
             lines: Vec::new(),
             goto_labels: HashMap::new(),
             depth: None,

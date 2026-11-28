@@ -32,7 +32,6 @@ use emuera_script::{
     eval_case_match, eval_expr, eval_int, eval_str, eval_str_form, parse_expression_str,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// All loaded, mutable game data (`GlobalStatic` replacement).
@@ -168,7 +167,7 @@ const MAX_METHOD_STACK: usize = 100;
 
 /// Lazily built instruction arguments (`ArgumentParser.SetArgumentTo` at first execution). The
 /// loader only pre-builds flow-control / force-set-arg lines unless `ReduceArgumentOnLoad`.
-pub(crate) type ArgCache = HashMap<LineId, InstructionArg>;
+pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, InstructionArg>;
 
 pub struct Process {
     pub cbg: CbgState,
@@ -201,7 +200,7 @@ impl Process {
             next_request_id: 0,
             total_steps: 0,
             quit: false,
-            arg_cache: ArgCache::new(),
+            arg_cache: ArgCache::default(),
             llm_state: LlmRuntimeState::default(),
         }
     }
@@ -466,7 +465,8 @@ impl Process {
     }
 
     fn exec_env_and_cache(&mut self) -> (ExecEnv<'_>, &mut ArgCache) {
-        let now_ms = self.now_ms();
+        // 性能: 現在時刻は GDRAWSPRITE のアニメーションでしか使わないので、毎ステップ読まずに起点だけ渡す。
+        let anime_start = self.anime_start;
         let RuntimeGame {
             contents,
             config,
@@ -495,7 +495,7 @@ impl Process {
             contents,
             cbg: &mut self.cbg,
             cbg_events: &mut self.cbg_events,
-            now_ms,
+            anime_start,
             state: &mut self.state,
             game_dir: game_dir.as_path(),
             save_dir: save_dir.as_deref(),
@@ -601,7 +601,7 @@ impl Process {
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn get_static_private_slot(&self, label: LabelId, name: &str) -> Option<&PrivateSlot> {
-        self.state.static_privates.get(&(label, name.to_string()))
+        self.state.static_privates.get(label, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -610,9 +610,7 @@ impl Process {
         label: LabelId,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state
-            .static_privates
-            .get_mut(&(label, name.to_string()))
+        self.state.static_privates.get_mut(label, name)
     }
 }
 
@@ -631,7 +629,8 @@ pub(crate) struct ExecEnv<'a> {
     pub contents: &'a mut ContentStore,
     pub cbg: &'a mut CbgState,
     pub cbg_events: &'a mut Vec<CbgViewSnapshot>,
-    pub now_ms: u64,
+    /// アニメーション時刻の起点 (`now_ms()` で経過ミリ秒)。
+    pub anime_start: std::time::Instant,
     pub state: &'a mut ProcessState,
     pub game_dir: &'a Path,
     pub save_dir: Option<&'a Path>,
@@ -698,7 +697,7 @@ impl ExecEnv<'_> {
             contents: self.contents,
             cbg: self.cbg,
             cbg_events: self.cbg_events,
-            now_ms: self.now_ms,
+            anime_start: self.anime_start,
             game_dir: self.game_dir,
             state: &mut *self.state,
             save_dir: self.save_dir,
@@ -775,7 +774,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Option<&PrivateSlot> {
-        self.state.static_privates.get(&(label, name.to_string()))
+        self.state.static_privates.get(label, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -784,9 +783,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state
-            .static_privates
-            .get_mut(&(label, name.to_string()))
+        self.state.static_privates.get_mut(label, name)
     }
 
     /// Static private slot, created with its `#DIM` initial values on first use.
@@ -796,8 +793,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Result<&mut PrivateSlot, EmueraError> {
-        let key = (label, name.to_string());
-        if !self.state.static_privates.contains_key(&key) {
+        if !self.state.static_privates.contains(label, name) {
             let def = self
                 .program
                 .get_label(label)
@@ -806,14 +802,12 @@ impl ExecEnv<'_> {
                 .ok_or_else(|| {
                     EmueraError::code(format!("プライベート変数 {name} の定義が見つかりません"))
                 })?;
-            self.state
-                .static_privates
-                .insert(key.clone(), slot_from_def(def));
+            self.state.static_privates.get_or_insert_with(label, name, || slot_from_def(def));
         }
         Ok(self
             .state
             .static_privates
-            .get_mut(&key)
+            .get_mut(label, name)
             .expect("inserted above"))
     }
 }
@@ -823,7 +817,7 @@ pub(crate) struct RuntimeMethodInvoker<'a> {
     contents: &'a mut ContentStore,
     cbg: &'a mut CbgState,
     cbg_events: &'a mut Vec<CbgViewSnapshot>,
-    now_ms: u64,
+    anime_start: std::time::Instant,
     game_dir: &'a Path,
     pub program: &'a Program,
     pub state: &'a mut ProcessState,
@@ -849,7 +843,7 @@ impl RuntimeMethodInvoker<'_> {
             contents: self.contents,
             cbg: self.cbg,
             cbg_events: self.cbg_events,
-            now_ms: self.now_ms,
+            anime_start: self.anime_start,
             state: &mut *self.state,
             game_dir: self.game_dir,
             save_dir: self.save_dir,
@@ -1061,7 +1055,7 @@ impl RuntimeMethodInvoker<'_> {
                     Some((w, h)) => graphics_rect(x, y, w, h)?,
                     None => Rect::new(coordinate(x)?, coordinate(y)?, w, h),
                 };
-                contents.draw_sprite(id, &name, dest, color_matrix.as_ref(), self.now_ms);
+                contents.draw_sprite(id, &name, dest, color_matrix.as_ref(), self.anime_start.elapsed().as_millis() as u64);
                 Ok(1)
             }
             GDrawG { id, src_id, dest_x, dest_y, dest_w, dest_h, src_x, src_y, src_w, src_h, color_matrix } => {
@@ -1374,16 +1368,16 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
                 .map_err(|e| attach_pos(e, pos));
         }
         let r = if def.is_const {
-            slot_from_def(def).get(indices)
+            def_default_get(def, indices)
         } else if def.scope == UserDefScope::PrivateDynamic {
             match frame.privates.get(key) {
                 Some(slot) => slot.get(indices),
-                None => slot_from_def(def).get(indices),
+                None => def_default_get(def, indices),
             }
         } else {
-            match self.state.static_privates.get(&(label_id, key.to_owned())) {
+            match self.state.static_privates.get(label_id, key) {
                 Some(slot) => slot.get(indices),
-                None => slot_from_def(def).get(indices),
+                None => def_default_get(def, indices),
             }
         };
         r.map_err(|e| attach_pos(e, pos))
@@ -1410,12 +1404,18 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
     ) -> Result<i64, EmueraError> {
         // 高速経路: 通常の DYNAMIC 整数プライベート変数 (FOR のカウンタ、`X += n` など) は
         // スロットを直接 1 回で読み書きする (位置情報の複製と 2 度の名前解決を避ける)。
-        if let Ok((_, _, key, def)) = private_ctx(self.state, self.program, env.idents, name)
-            && !def.is_ref
-            && !def.is_const
-            && def.scope == UserDefScope::PrivateDynamic
-            && let Some(frame) = self.state.current_frame_mut()
-            && let Some(slot) = frame.privates.get_mut(key)
+        // STATIC (関数の #DIM の既定) も同様に、既存スロットがあれば直接更新する。
+        let fast_slot = match private_ctx(self.state, self.program, env.idents, name) {
+            Ok((_, label_id, key, def)) if !def.is_ref && !def.is_const => {
+                if def.scope == UserDefScope::PrivateDynamic {
+                    self.state.current_frame_mut().and_then(|frame| frame.privates.get_mut(key))
+                } else {
+                    self.state.static_privates.get_mut(label_id, key)
+                }
+            }
+            _ => None,
+        };
+        if let Some(slot) = fast_slot
             && !slot.is_str
         {
             let off = slot.offset(indices).map_err(|e| attach_pos(e, env.position.as_ref()))?;
@@ -1724,10 +1724,9 @@ pub(crate) fn step_env(
     cache: &mut ArgCache,
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
-    let Some(frame) = env.state.current_frame() else {
+    if env.state.current_frame().is_none() {
         return Ok(StepResult::Continue);
-    };
-    let frame_name = frame.name.clone();
+    }
     let line_id = match env.state.current_line() {
         Some(l) if l.index < program.get_label(l.label).lines.len() => l,
         _ => {
@@ -1736,8 +1735,11 @@ pub(crate) fn step_env(
         }
     };
     let line = &program.get_label(line_id.label).lines[line_id.index];
-    let pos = line.position.clone();
-    env.console.emit_set_position(Some(pos.clone()), &frame_name);
+    // 性能: 位置と関数名は複製せず参照で渡す (毎ステップの確保を避ける)。
+    let pos = &line.position;
+    if let Some(frame) = env.state.current_frame() {
+        env.console.emit_set_position(Some(pos), &frame.name);
+    }
     let result = match &line.kind {
         // `$LABEL` line: nothing to do (`continue` in `runScriptProc`).
         LineKind::GotoLabel { .. } => shift(env),
@@ -1747,12 +1749,12 @@ pub(crate) fn step_env(
         } else {
             message.clone()
         })),
-        LineKind::Instruction(node) => match instruction_arg(env, cache, line_id, node, &pos) {
-            Ok(arg) => exec_instruction(env, line_id, node, arg, &pos),
+        LineKind::Instruction(node) => match instruction_arg(env, cache, line_id, node, pos) {
+            Ok(arg) => exec_instruction(env, line_id, node, arg, pos),
             Err(e) => Err(e),
         },
     };
-    result.map_err(|e| attach_pos(e, Some(&pos)))
+    result.map_err(|e| attach_pos(e, Some(pos)))
 }
 
 /// The parsed argument of `node`, building (and caching) it on first execution.
@@ -2909,6 +2911,16 @@ fn bind_user_call_args(
     Ok(out)
 }
 
+/// 未確保スロットの読み出し: 定義の初期値をそのまま返す ([`slot_from_def`] で配列全体を作って捨てない)。
+fn def_default_get(def: &UserDefinedVarDef, indices: &[i64]) -> Result<Value, EmueraError> {
+    let off = PrivateSlot::offset_for(&def.lengths, indices)?;
+    Ok(if def.is_str {
+        Value::Str(def.default_str.get(off).cloned().unwrap_or_default())
+    } else {
+        Value::Int(def.default_int.get(off).copied().unwrap_or(0))
+    })
+}
+
 fn slot_from_def(def: &UserDefinedVarDef) -> PrivateSlot {
     let mut slot = PrivateSlot::new(def.is_str, def.lengths.clone());
     if def.is_str {
@@ -2996,7 +3008,7 @@ fn run_method(
     let mut frame = CallFrame::new_call(label.name.clone(), id, label.key.clone(), return_line);
     frame.is_method = true;
     enter_frame(exec, frame, bound)?;
-    let mut cache = ArgCache::new();
+    let mut cache = ArgCache::default();
     while exec.state.function_count() > exec.state.current_min {
         match step_env(exec, &mut cache)? {
             StepResult::Continue => {}
@@ -4185,8 +4197,7 @@ fn set_private_impl(
     } else {
         state
             .static_privates
-            .entry((label_id, key.to_owned()))
-            .or_insert_with(|| slot_from_def(def))
+            .get_or_insert_with(label_id, key, || slot_from_def(def))
             .set(indices, value)
     }
 }
@@ -4493,13 +4504,13 @@ fn ref_get(
             })
         }
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            match state.static_privates.get(&(*label, name.clone())) {
+            match state.static_privates.get(*label, name) {
                 Some(slot) => slot.get(indices),
                 None => {
                     let def = program.get_label(*label).private_vars.get(name).ok_or_else(|| {
                         EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
                     })?;
-                    slot_from_def(def).get(indices)
+                    def_default_get(def, indices)
                 }
             }
         }
@@ -4739,8 +4750,7 @@ fn ref_set(
             })?;
             state
                 .static_privates
-                .entry((*label, name.clone()))
-                .or_insert_with(|| slot_from_def(def))
+                .get_or_insert_with(*label, name, || slot_from_def(def))
                 .set(indices, value)
         }
         ResolvedRefTarget::UserPrivate { frame_depth, name } => state
@@ -4830,7 +4840,7 @@ fn ref_lengths(
             .map(|d| d.lengths.clone())
             .ok_or_else(|| EmueraError::exe("未登録キャラ変数")),
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            if let Some(slot) = state.static_privates.get(&(*label, name.clone())) {
+            if let Some(slot) = state.static_privates.get(*label, name) {
                 return Ok(slot.lengths.clone());
             }
             program

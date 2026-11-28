@@ -1031,7 +1031,7 @@ mod tests {
             contents: &mut emuera_content::ContentStore::default(),
             cbg: &mut emuera_content::CbgState::default(),
             cbg_events: &mut Vec::new(),
-            now_ms: 0,
+            anime_start: std::time::Instant::now(),
             state: &mut state,
             game_dir: Path::new("."),
             save_dir: None,

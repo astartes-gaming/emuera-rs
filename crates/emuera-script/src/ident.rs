@@ -384,7 +384,7 @@ pub struct IdentifierDictionary {
     llm_enabled: bool,
     llm_exposed_vars: Vec<(String, String)>,
     macros: HashMap<String, DefineMacro>,
-    user_global_vars: HashMap<String, UserDefinedVarDef>,
+    user_global_vars: rustc_hash::FxHashMap<String, UserDefinedVarDef>,
     user_chara_vars: HashMap<String, (usize, UserDefinedVarDef)>,
     user_methods: HashMap<String, UserMethodSignature>,
     private_dim_names: HashSet<String>,
@@ -437,7 +437,7 @@ impl IdentifierDictionary {
             llm_enabled: false,
             llm_exposed_vars: Vec::new(),
             macros: HashMap::new(),
-            user_global_vars: HashMap::new(),
+            user_global_vars: Default::default(),
             user_chara_vars: HashMap::new(),
             user_methods: HashMap::new(),
             private_dim_names: HashSet::new(),
@@ -837,7 +837,7 @@ impl IdentifierDictionary {
         &self,
         name: &str,
         sub_key: Option<&str>,
-        allow_private: Option<&HashMap<String, UserDefinedVarDef>>,
+        allow_private: Option<&rustc_hash::FxHashMap<String, UserDefinedVarDef>>,
     ) -> Result<Option<ResolvedVariable>, EmueraError> {
         let key = self.norm_var(name);
         if let Some(priv_map) = allow_private

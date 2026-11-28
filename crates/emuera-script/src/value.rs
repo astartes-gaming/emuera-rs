@@ -312,7 +312,7 @@ pub trait ConsoleQuery {
     fn emit_set_tooltip_color(&mut self, _fg: i64, _bg: i64) {}
     fn emit_set_tooltip_delay(&mut self, _ms: i32) {}
     fn emit_set_tooltip_duration(&mut self, _ms: i32) {}
-    fn emit_set_position(&mut self, _position: Option<ScriptPosition>, _function: &str) {}
+    fn emit_set_position(&mut self, _position: Option<&ScriptPosition>, _function: &str) {}
     fn emit_output_log(
         &self,
         _path: &Path,
@@ -582,7 +582,7 @@ pub struct EvalContext<'a> {
     pub console: &'a mut dyn ConsoleQuery,
     pub user_methods: Option<&'a mut dyn UserMethodInvoker>,
     pub current_function_key: Option<String>,
-    pub private_var_defs: Option<&'a std::collections::HashMap<String, emuera_data::UserDefinedVarDef>>,
+    pub private_var_defs: Option<&'a rustc_hash::FxHashMap<String, emuera_data::UserDefinedVarDef>>,
     pub game_dir: Option<&'a Path>,
     pub position: Option<ScriptPosition>,
 }

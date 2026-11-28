@@ -255,6 +255,9 @@ pub struct ConstantData {
     pub character_templates: Vec<CharacterTemplate>,
     #[serde(default)]
     pub erd: ErdStore,
+    /// キャラ番号 → character_templates の添字 (登録順)。CSV 系関数の線形探索を避けるための遅延索引。
+    #[serde(skip)]
+    pub template_index: TemplateIndexCache,
     /// Configured persistence scopes for extension variables.
     #[serde(default)]
     pub var_ext: VarExtConfig,
@@ -345,6 +348,7 @@ impl ConstantData {
             item_price,
             character_templates: Vec::new(),
             erd: ErdStore::default(),
+            template_index: TemplateIndexCache::default(),
         }
     }
 
@@ -1220,6 +1224,7 @@ impl ConstantData {
         for tmpl in &mut self.character_templates {
             tmpl.set_sp_flag();
         }
+        self.template_index = TemplateIndexCache::default();
 
         let mut normal_map: HashMap<i64, bool> = HashMap::new();
         let mut sp_map: HashMap<i64, bool> = HashMap::new();
@@ -1326,6 +1331,7 @@ impl ConstantData {
 
         if let Some(t) = tmpl {
             self.character_templates.push(t);
+            self.template_index = TemplateIndexCache::default();
         }
         Ok(())
     }
@@ -1732,9 +1738,19 @@ impl ConstantData {
         sp: bool,
         compati_sp_chara: bool,
     ) -> Option<&CharacterTemplate> {
-        self.character_templates.iter().find(|c| {
-            c.no == no && (!compati_sp_chara || c.is_sp_chara == sp)
-        })
+        // 以前は呼び出しのたびに全テンプレートを線形探索していた (CSVTALENT 等で数千件 × 数百万回)。
+        let index = self.template_index.0.get_or_init(|| {
+            let mut m: HashMap<i64, Vec<usize>> = HashMap::new();
+            for (i, c) in self.character_templates.iter().enumerate() {
+                m.entry(c.no).or_default().push(i);
+            }
+            m
+        });
+        index
+            .get(&no)?
+            .iter()
+            .map(|&i| &self.character_templates[i])
+            .find(|c| !compati_sp_chara || c.is_sp_chara == sp)
     }
 
     pub fn get_character_template_from_csv_no(&self, csv_no: i64) -> Option<&CharacterTemplate> {
@@ -1857,5 +1873,15 @@ mod var_ext_tests {
         assert!(cfg.is_global_dt("DT_TEST") && cfg.is_save_dt("slot") && cfg.is_static_dt("cache"));
         assert_eq!(diagnostics.warnings().len(), 1);
         assert!(diagnostics.warnings()[0].message.contains("UNKNOWN"));
+    }
+}
+
+/// [`ConstantData::template_index`] の中身。比較・複製では空として扱う (内容は character_templates から再構築できる)。
+#[derive(Debug, Default)]
+pub struct TemplateIndexCache(std::sync::OnceLock<HashMap<i64, Vec<usize>>>);
+
+impl Clone for TemplateIndexCache {
+    fn clone(&self) -> Self {
+        Self::default()
     }
 }

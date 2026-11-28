@@ -8,7 +8,6 @@ use crate::var_code::{
 };
 use emuera_core::{EmueraError, ReplaceConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Array2D<T> {
@@ -164,11 +163,11 @@ pub struct VariableData {
     pub data_string_array_3d: Vec<Array3D<Option<String>>>,
 
     /// Function-scoped `LOCAL` / `LOCALS` / `ARG` / `ARGS` storage keyed by `(VariableCode, function_sub_key)`.
-    pub local_ints: HashMap<(VariableCode, String), Vec<i64>>,
-    pub local_strs: HashMap<(VariableCode, String), Vec<Option<String>>>,
+    pub local_ints: rustc_hash::FxHashMap<(VariableCode, String), Vec<i64>>,
+    pub local_strs: rustc_hash::FxHashMap<(VariableCode, String), Vec<Option<String>>>,
 
     pub user_def_defs: Vec<UserDefinedVarDef>,
-    pub user_def_storage: HashMap<String, UserDefinedVarStorage>,
+    pub user_def_storage: rustc_hash::FxHashMap<String, UserDefinedVarStorage>,
     pub user_def_chara_defs: Vec<UserDefinedVarDef>,
 
     pub characters: Vec<CharacterData>,
@@ -226,10 +225,10 @@ impl VariableData {
             data_string_array_2d,
             data_integer_array_3d,
             data_string_array_3d,
-            local_ints: HashMap::new(),
-            local_strs: HashMap::new(),
+            local_ints: Default::default(),
+            local_strs: Default::default(),
             user_def_defs: Vec::new(),
-            user_def_storage: HashMap::new(),
+            user_def_storage: Default::default(),
             user_def_chara_defs: Vec::new(),
             characters: Vec::new(),
             last_load_version: -1,

@@ -110,7 +110,7 @@ impl RuntimeConsole for Capture {
         fn set_tooltip_color(fg: i64, bg: i64);
         fn set_tooltip_delay(ms: i32);
         fn set_tooltip_duration(ms: i32);
-        fn set_position(position: Option<ScriptPosition>, function: &str);
+        fn set_position(position: Option<&ScriptPosition>, function: &str);
         fn configure(config: &Config, replace: &ReplaceConfig);
     }
 

@@ -9,7 +9,6 @@ use emuera_core::{
     WarningLevel, Word, WordCollection,
 };
 use emuera_data::{ConstantData, UserDefinedVarDef, VariableCode};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgsEndWith {
@@ -40,7 +39,7 @@ pub struct ParseContext<'a> {
     pub constant: &'a ConstantData,
     pub idents: &'a IdentifierDictionary,
     pub diag: &'a mut DiagnosticSink,
-    pub allow_private_vars: Option<&'a HashMap<String, UserDefinedVarDef>>,
+    pub allow_private_vars: Option<&'a rustc_hash::FxHashMap<String, UserDefinedVarDef>>,
     pub position: Option<ScriptPosition>,
 }
 

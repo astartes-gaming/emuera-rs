@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mimalloc = { workspace = true }
 emuera-content = { path = "../emuera-content" }
 emuera-core = { path = "../emuera-core" }
 emuera-data = { path = "../emuera-data" }

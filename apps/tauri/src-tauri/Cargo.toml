@@ -8,6 +8,7 @@ license.workspace = true
 tauri-build = "2"
 
 [dependencies]
+mimalloc = { workspace = true }
 tauri = "2"
 tauri-plugin-dialog = "2"
 serde.workspace = true

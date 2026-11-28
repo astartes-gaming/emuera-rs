@@ -167,6 +167,10 @@ fn new_empty_game() -> LoadedGame {
     }
 }
 
+// Windows 既定ヒープは小さな確保・解放が多いインタプリタで遅い (解放処理だけで実行時間の約半分を占めていた)。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -988,7 +992,7 @@ impl ConsoleQuery for CapturedConsole {
         emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
         emit_set_tooltip_delay(self: &mut Self, ms: i32);
         emit_set_tooltip_duration(self: &mut Self, ms: i32);
-        emit_set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+        emit_set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
         emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
     }
 }
@@ -1068,7 +1072,7 @@ impl RuntimeConsole for CapturedConsole {
         set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
         set_tooltip_delay(self: &mut Self, ms: i32);
         set_tooltip_duration(self: &mut Self, ms: i32);
-        set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+        set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
         output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
         last_line_is_temporary(self: &Self) -> bool;
         configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);

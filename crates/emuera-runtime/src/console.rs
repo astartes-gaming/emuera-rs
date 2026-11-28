@@ -377,7 +377,7 @@ impl ConsoleQuery for LlmConsoleQuery<'_> {
         fn emit_set_tooltip_color(&mut self, fg: i64, bg: i64);
         fn emit_set_tooltip_delay(&mut self, ms: i32);
         fn emit_set_tooltip_duration(&mut self, ms: i32);
-        fn emit_set_position(&mut self, position: Option<ScriptPosition>, function: &str);
+        fn emit_set_position(&mut self, position: Option<&ScriptPosition>, function: &str);
         fn emit_output_log(&self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
     }
 }
@@ -451,7 +451,7 @@ pub trait RuntimeConsole: ConsoleQuery {
     fn set_tooltip_color(&mut self, fg: i64, bg: i64);
     fn set_tooltip_delay(&mut self, ms: i32);
     fn set_tooltip_duration(&mut self, ms: i32);
-    fn set_position(&mut self, position: Option<ScriptPosition>, function: &str);
+    fn set_position(&mut self, position: Option<&ScriptPosition>, function: &str);
     fn output_log(&self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
     fn last_line_is_temporary(&self) -> bool {
         false
@@ -1215,7 +1215,7 @@ impl ConsoleQuery for HeadlessConsole {
         RuntimeConsole::set_tooltip_duration(self, ms);
     }
 
-    fn emit_set_position(&mut self, position: Option<ScriptPosition>, function: &str) {
+    fn emit_set_position(&mut self, position: Option<&ScriptPosition>, function: &str) {
         RuntimeConsole::set_position(self, position, function);
     }
 
@@ -1564,8 +1564,18 @@ impl RuntimeConsole for HeadlessConsole {
         self.sync_frontend_events();
     }
 
-    fn set_position(&mut self, position: Option<ScriptPosition>, function: &str) {
-        self.position = position;
+    fn set_position(&mut self, position: Option<&ScriptPosition>, function: &str) {
+        // 毎ステップ呼ばれるので、既存の領域を再利用して確保を避ける。
+        match (position, &mut self.position) {
+            (Some(p), Some(cur)) => {
+                cur.line_no = p.line_no;
+                if cur.filename != p.filename {
+                    cur.filename.clone_from(&p.filename);
+                }
+            }
+            (Some(p), cur) => *cur = Some(p.clone()),
+            (None, cur) => *cur = None,
+        }
         self.function_name.clear();
         self.function_name.push_str(function);
     }

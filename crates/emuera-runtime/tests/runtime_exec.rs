@@ -1383,7 +1383,7 @@ fn phase5_wave4_parity_generation_split_printc_blank_newline_and_tooltip_clamp()
             emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
             emit_set_tooltip_delay(self: &mut Self, ms: i32);
             emit_set_tooltip_duration(self: &mut Self, ms: i32);
-            emit_set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+            emit_set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
             emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, emuera_core::EmueraError>;
         }
     }
@@ -1420,7 +1420,7 @@ fn phase5_wave4_parity_generation_split_printc_blank_newline_and_tooltip_clamp()
             set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
             set_tooltip_delay(self: &mut Self, ms: i32);
             set_tooltip_duration(self: &mut Self, ms: i32);
-            set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+            set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
             output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, emuera_core::EmueraError>;
             last_line_is_temporary(self: &Self) -> bool;
             configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);
