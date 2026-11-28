@@ -1004,6 +1004,35 @@ impl RuntimeConsole for CapturedConsole {
     fn display_lines(&self) -> &[emuera_runtime::DisplayLine] { self.inner.display_lines() }
     fn plain_log_text(&self) -> String { self.inner.plain_log_text() }
 
+    // トレイトのデフォルト実装 (常に false / 空) に落ちないよう、ボタン判定・入力状態系を内側へ委譲する。
+    // 未委譲だと BINPUT が常に「選択可能なボタンが存在しません」になる。
+    fn flush_pending_line(&mut self) { self.inner.flush_pending_line() }
+    fn has_active_button(&self, int_only: bool) -> bool { self.inner.has_active_button(int_only) }
+    fn matches_active_int_button(&self, val: i64) -> bool { self.inner.matches_active_int_button(val) }
+    fn matches_active_str_button(&self, val: &str) -> bool { self.inner.matches_active_str_button(val) }
+    fn last_button_generation(&self) -> i64 { self.inner.last_button_generation() }
+    fn html_island(&self) -> &[emuera_runtime::DisplayLine] { self.inner.html_island() }
+    fn bg_images(&self) -> &[emuera_runtime::BackgroundImageLayer] { self.inner.bg_images() }
+    fn pending_display_line(&self) -> Option<emuera_runtime::DisplayLine> { self.inner.pending_display_line() }
+    fn print_html_island_with_sprites(
+        &mut self,
+        html: &str,
+        no_newline: bool,
+        sprites: Option<&dyn emuera_runtime::SpriteLookup>,
+    ) -> Result<(), EmueraError> {
+        self.inner.print_html_island_with_sprites(html, no_newline, sprites)
+    }
+    fn set_hovered_button(&mut self, text: String) { self.inner.set_hovered_button(text) }
+    fn set_text_box_from_host(&mut self, text: String) { self.inner.set_text_box_from_host(text) }
+    fn current_text_box(&self) -> &str { self.inner.current_text_box() }
+    fn flow_input_state(&self) -> emuera_runtime::FlowInputState { self.inner.flow_input_state() }
+    fn set_mouse_pos(&mut self, x: i32, y: i32) { self.inner.set_mouse_pos(x, y) }
+    fn set_client_size(&mut self, width: i32, height: i32) { self.inner.set_client_size(width, height) }
+    fn set_active(&mut self, active: bool) { self.inner.set_active(active) }
+    fn set_messkip(&mut self, skip: bool) { self.inner.set_messkip(skip) }
+    fn set_key_state(&mut self, vk: i32, down: bool) { self.inner.set_key_state(vk, down) }
+    fn debug_console_log(&self) -> String { self.inner.debug_console_log() }
+
     forward_console! {
         print_html_with_sprites(self: &mut Self, html: &str, no_newline: bool, sprites: Option<&dyn emuera_runtime::SpriteLookup>) -> Result<(), EmueraError>;
         print_img_with_sprites(self: &mut Self, name: &str, sprites: Option<&dyn emuera_runtime::SpriteLookup>);
