@@ -557,6 +557,18 @@ pub fn plus_var_int(
             var.name
         )));
     }
+    // プライベート変数は invoker が読み書きを 1 回で行うので、先に値を読む必要はない
+    // (FOR/NEXT のカウンタ更新で毎周回通るため、無駄な取得を避ける)。
+    if let VarTarget::UserPrivate(name) = &var.target {
+        let (invoker, mut env) = ctx.split_user();
+        let Some(invoker) = invoker else {
+            return Err(EmueraError::NotImpl {
+                message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
+                position: env.position.clone(),
+            });
+        };
+        return invoker.plus_private_var(name, &indices, delta, &mut env);
+    }
     let cur = get_var_int_at(var, &indices, ctx)?;
     let next = cur.wrapping_add(delta);
     match &var.target {

@@ -1373,7 +1373,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
             let label = self.program.get_label(label_id);
-            let target = bound_ref(frame, label, env.idents, &key).ok_or_else(|| {
+            let target = bound_ref(frame, label, env.idents, key).ok_or_else(|| {
                 err_at(format!("参照型変数{name}は何も参照していません"), pos)
             })?;
             return ref_get(target, indices, env.vars, env.constant, self.state, self.program)
@@ -1382,12 +1382,12 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         let r = if def.is_const {
             slot_from_def(def).get(indices)
         } else if def.scope == UserDefScope::PrivateDynamic {
-            match frame.privates.get(&key) {
+            match frame.privates.get(key) {
                 Some(slot) => slot.get(indices),
                 None => slot_from_def(def).get(indices),
             }
         } else {
-            match self.state.static_privates.get(&(label_id, key.clone())) {
+            match self.state.static_privates.get(&(label_id, key.to_owned())) {
                 Some(slot) => slot.get(indices),
                 None => slot_from_def(def).get(indices),
             }
@@ -1414,6 +1414,21 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         delta: i64,
         env: &mut EvalEnv<'_>,
     ) -> Result<i64, EmueraError> {
+        // 高速経路: 通常の DYNAMIC 整数プライベート変数 (FOR のカウンタ、`X += n` など) は
+        // スロットを直接 1 回で読み書きする (位置情報の複製と 2 度の名前解決を避ける)。
+        if let Ok((_, _, key, def)) = private_ctx(self.state, self.program, env.idents, name)
+            && !def.is_ref
+            && !def.is_const
+            && def.scope == UserDefScope::PrivateDynamic
+            && let Some(frame) = self.state.current_frame_mut()
+            && let Some(slot) = frame.privates.get_mut(key)
+            && !slot.is_str
+        {
+            let off = slot.offset(indices).map_err(|e| attach_pos(e, env.position.as_ref()))?;
+            let next = slot.ints[off].wrapping_add(delta);
+            slot.ints[off] = next;
+            return Ok(next);
+        }
         let cur = {
             let r = EvalEnvRef {
                 config: env.config,
@@ -1442,14 +1457,14 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
             let label = self.program.get_label(label_id);
-            let target = bound_ref(frame, label, env.idents, &key).ok_or_else(|| {
+            let target = bound_ref(frame, label, env.idents, key).ok_or_else(|| {
                 err_at(format!("参照型変数{name}は何も参照していません"), pos)
             })?;
             return ref_lengths(target, env.vars, env.constant, self.state, self.program)
                 .map_err(|e| attach_pos(e, pos));
         }
         if def.scope == UserDefScope::PrivateDynamic
-            && let Some(slot) = frame.privates.get(&key)
+            && let Some(slot) = frame.privates.get(key)
         {
             return Ok(slot.lengths.clone());
         }
@@ -2697,25 +2712,29 @@ fn advance_loop(
     head: usize,
     pos: &ScriptPosition,
 ) -> Result<Option<bool>, EmueraError> {
-    let Some(st) = env
+    // NEXT/REND は毎周回ここを通るため、LoopRuntimeState (VariableRef を含む) を clone せず
+    // 一時的に取り出して使い、終わったら戻す。
+    let Some(mut st) = env
         .state
-        .current_frame()
-        .and_then(|f| f.loop_states.get(&head))
-        .cloned()
+        .current_frame_mut()
+        .and_then(|f| f.loop_states.remove(&head))
     else {
         return Ok(None);
     };
-    let counter =
-        env.with_eval_ctx(Some(pos.clone()), |ctx| plus_var_int(&st.var, st.step, ctx))?;
-    let cont = loop_continues(st.step, st.end, counter);
-    if let Some(frame) = env.state.current_frame_mut() {
-        if cont {
-            if let Some(s) = frame.loop_states.get_mut(&head) {
-                s.counter = counter;
+    let counter = env.with_eval_ctx(Some(pos.clone()), |ctx| plus_var_int(&st.var, st.step, ctx));
+    let counter = match counter {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(frame) = env.state.current_frame_mut() {
+                frame.loop_states.insert(head, st);
             }
-        } else {
-            frame.loop_states.remove(&head);
+            return Err(e);
         }
+    };
+    let cont = loop_continues(st.step, st.end, counter);
+    if cont && let Some(frame) = env.state.current_frame_mut() {
+        st.counter = counter;
+        frame.loop_states.insert(head, st);
     }
     Ok(Some(cont))
 }
@@ -4082,13 +4101,14 @@ fn find_private<'p>(
     idents: &IdentifierDictionary,
     label: LabelId,
     name: &str,
-) -> Option<(String, &'p UserDefinedVarDef)> {
+) -> Option<(&'p str, &'p UserDefinedVarDef)> {
+    // 性能: 変数アクセスのたびに呼ばれるため、まず生の名前で引き (キーは正規化済みで冪等なので
+    // 一致すれば同じ変数)、外れた時だけ正規化した名前を作る。キーは定義表から借用する。
     let defs = &program.get_label(label).private_vars;
-    let key = idents.norm_var(name);
-    if let Some(d) = defs.get(&key) {
-        return Some((key, d));
+    if let Some((k, d)) = defs.get_key_value(name) {
+        return Some((k.as_str(), d));
     }
-    defs.get(name).map(|d| (name.to_string(), d))
+    defs.get_key_value(idents.norm_var(name).as_str()).map(|(k, d)| (k.as_str(), d))
 }
 
 /// Target a `REF` private is bound to in `frame` (`REF` statement or `REF` parameter).
@@ -4119,7 +4139,7 @@ fn private_ctx<'s, 'p>(
     program: &'p Program,
     idents: &IdentifierDictionary,
     name: &str,
-) -> Result<(&'s CallFrame, LabelId, String, &'p UserDefinedVarDef), EmueraError> {
+) -> Result<(&'s CallFrame, LabelId, &'p str, &'p UserDefinedVarDef), EmueraError> {
     let frame = state.current_frame().ok_or_else(|| {
         EmueraError::code(format!(
             "実行中の関数が存在しないためプライベート変数{name}を参照できません"
@@ -4152,7 +4172,7 @@ fn set_private_impl(
     if def.is_ref {
         let target = {
             let frame = state.current_frame().expect("checked by private_ctx");
-            bound_ref(frame, program.get_label(label_id), env.idents, &key)
+            bound_ref(frame, program.get_label(label_id), env.idents, key)
                 .cloned()
                 .ok_or_else(|| EmueraError::code(format!("参照型変数{name}は何も参照していません")))?
         };
@@ -4160,15 +4180,18 @@ fn set_private_impl(
     }
     if def.scope == UserDefScope::PrivateDynamic {
         let frame = state.current_frame_mut().expect("checked by private_ctx");
+        if let Some(slot) = frame.privates.get_mut(key) {
+            return slot.set(indices, value);
+        }
         frame
             .privates
-            .entry(key)
+            .entry(key.to_owned())
             .or_insert_with(|| slot_from_def(def))
             .set(indices, value)
     } else {
         state
             .static_privates
-            .entry((label_id, key))
+            .entry((label_id, key.to_owned()))
             .or_insert_with(|| slot_from_def(def))
             .set(indices, value)
     }
@@ -4219,7 +4242,7 @@ fn resolve_ref_core(
         VarTarget::UserPrivate(name) => {
             let (frame, label_id, key, def) = private_ctx(state, program, idents, name)?;
             if def.is_ref {
-                bound_ref(frame, program.get_label(label_id), idents, &key)
+                bound_ref(frame, program.get_label(label_id), idents, key)
                     .cloned()
                     .ok_or_else(|| {
                         EmueraError::code(format!("参照型変数{name}は何も参照していません"))
@@ -4227,12 +4250,12 @@ fn resolve_ref_core(
             } else if def.scope == UserDefScope::PrivateDynamic && !def.is_const {
                 ResolvedRefTarget::UserPrivate {
                     frame_depth: state.frames().len() - 1,
-                    name: key,
+                    name: key.to_owned(),
                 }
             } else {
                 ResolvedRefTarget::StaticPrivate {
                     label: label_id,
-                    name: key,
+                    name: key.to_owned(),
                 }
             }
         }
