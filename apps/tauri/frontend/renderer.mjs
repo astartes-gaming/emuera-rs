@@ -535,6 +535,12 @@ export function createLineRenderer(container, baseCtx) {
         return el;
       });
       const kids = container.children;
+      // 履歴上限 (maxLog) で先頭行が捨てられた場合: 先頭側の消えた行だけを外す。
+      // これが無いと先頭不一致で全行を外して付け直すことになり、上限到達後は毎回 O(全行) の DOM 操作になる。
+      if (wanted.length > 0 && kids.length > 0 && kids[0] !== wanted[0]) {
+        const start = Array.prototype.indexOf.call(kids, wanted[0]);
+        for (let k = 0; k < start; k++) container.removeChild(container.firstChild);
+      }
       let i = 0;
       while (i < kids.length && i < wanted.length && kids[i] === wanted[i]) i++;
       while (container.children.length > i) container.removeChild(container.lastChild);

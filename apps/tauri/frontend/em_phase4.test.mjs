@@ -10,6 +10,7 @@ import {
   renderBgImages,
   renderHtmlIsland,
   buildLineElement,
+  createLineRenderer,
 } from "./renderer.mjs";
 
 // ---------------------------------------------------------------------------
@@ -329,4 +330,35 @@ test("relative Div takes no inline width: zero-size anchor at the current positi
   }
   assert.equal(anchors[0].children[0].style.left, "14px");
   assert.equal(anchors[1].children[0].style.left, "369px");
+});
+
+test("createLineRenderer keeps existing rows when maxLog trims lines from the front", () => {
+  // 履歴上限到達後: 先頭行が捨てられても、残りの行の DOM を外して付け直さないこと
+  // (以前は先頭不一致で全行を remove/append しており、上限到達後に毎回 O(全行) になっていた)。
+  const doc = makeDoc();
+  let removed = 0;
+  let appended = 0;
+  const container = {
+    children: [],
+    get firstChild() { return this.children[0]; },
+    get lastChild() { return this.children[this.children.length - 1]; },
+    appendChild(c) { appended++; this.children.push(c); return c; },
+    removeChild(c) { removed++; const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; },
+    replaceChildren() { this.children = []; },
+  };
+  const ctx = { doc, assetBaseUrl: "", assetVersion: 0, tickMs: 0, lineHeight: 19, focusColor: "#ff0" };
+  const r = createLineRenderer(container, ctx);
+  let state = createConsoleState();
+  const lines = (n, from) => Array.from({ length: n }, (_, i) => makeDisplayLine([makeTextPart(`L${from + i}`)]));
+  state = applyFrontendEvents(state, [{ PrintLines: lines(10, 0) }], 10);
+  r.render(state.lines, ctx);
+  const kept = container.children.slice(3);
+  removed = 0;
+  appended = 0;
+  state = applyFrontendEvents(state, [{ PrintLines: lines(3, 10) }], 10);
+  r.render(state.lines, ctx);
+  assert.equal(container.children.length, 10);
+  assert.equal(removed, 3, "only the 3 trimmed rows are removed");
+  assert.equal(appended, 3, "only the 3 new rows are appended");
+  assert.deepEqual(container.children.slice(0, 7), kept);
 });
