@@ -67,6 +67,10 @@ pub struct ConsoleConfig {
     pub system_save_in_utf8: bool,
     pub draw_line_string: String,
     pub drawing_param_shape_position_shift: i32,
+    /// 1 行の高さ (VVII 版 Emuera.NET の `<div>` の高さ自動計算に使う)。
+    pub line_height: i32,
+    /// HTML_PRINT を VVII 版 Emuera.NET (AngleSharp ベース) の挙動に合わせる。
+    pub emuera_net_vvii: bool,
 }
 
 impl ConsoleConfig {
@@ -88,6 +92,8 @@ impl ConsoleConfig {
             system_save_in_utf8: config.system_save_in_utf8,
             draw_line_string: replace.draw_line_string.clone(),
             drawing_param_shape_position_shift: config.drawing_param_shape_position_shift,
+            line_height: config.line_height,
+            emuera_net_vvii: config.emuera_net_vvii,
         }
     }
 }
@@ -149,6 +155,11 @@ pub struct BoxSides<T> {
 }
 
 impl<T: Clone> BoxSides<T> {
+    /// 4 辺とも同じ値。
+    pub fn uniform(value: T) -> Self {
+        Self { top: value.clone(), right: value.clone(), bottom: value.clone(), left: value }
+    }
+
     pub fn parse_with<F>(raw: &str, mut parse_elem: F) -> Result<Self, emuera_core::EmueraError>
     where
         F: FnMut(&str) -> Result<T, emuera_core::EmueraError>,
@@ -182,6 +193,10 @@ pub enum DivDisplayMode {
     #[default]
     Relative,
     Absolute,
+    /// VVII 版 Emuera.NET: ウィンドウ左上からの位置。
+    AbsoluteLeftTop,
+    /// VVII 版 Emuera.NET: ウィンドウ左下からの位置 (ypos は通常負の値)。
+    AbsoluteLeftBottom,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -192,6 +207,9 @@ pub struct StyledBoxModel {
     pub border_radius: BoxSides<MixedNum>,
     pub border_color: BoxSides<Option<RgbColor>>,
     pub background_color: Option<RgbColor>,
+    /// VVII 版 Emuera.NET: ボタンにカーソルが乗っている間の背景色。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_background_color: Option<RgbColor>,
 }
 
 /// Tooltip appearance (`duration_ms == 0` uses the platform default per `EmueraConsole.cs`).

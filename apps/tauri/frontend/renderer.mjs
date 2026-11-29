@@ -466,14 +466,31 @@ export function buildLineElement(line, ctx) {
         if (bm.background_color) {
           box.style.backgroundColor = rgbCss(bm.background_color);
         }
-        box.style.overflow = "hidden";
+        // VVII 版 Emuera.NET の div は中身を切り取らない。
+        if (!p.vvii) box.style.overflow = "hidden";
+        // VVII: hover-background-color はボタンにカーソルが乗っている間だけ背景を塗る。
+        if (bm.hover_background_color && button.is_button) {
+          const base = box.style.backgroundColor;
+          const hover = rgbCss(bm.hover_background_color);
+          hoverSetters.push((on) => (box.style.backgroundColor = on ? hover : base));
+        }
 
         for (const childLine of p.children ?? []) {
           box.appendChild(buildLineElement(childLine, ctx));
         }
         div.appendChild(box);
 
-        if (p.display === "Absolute") {
+        if (p.display === "AbsoluteLeftTop" || p.display === "AbsoluteLeftBottom") {
+          // VVII: コンソール表示領域の左上 / 左下を原点に置く (行が画面内にある間だけ表示)。
+          const y = p.ypos ?? 0;
+          div.style.position = "fixed";
+          div.style.left = `calc(var(--em-client-left, 0px) + ${p.xpos ?? 0}px)`;
+          div.style.top = p.display === "AbsoluteLeftTop"
+            ? `calc(var(--em-client-top, 0px) + ${y}px)`
+            : `calc(var(--em-client-bottom, 100vh) + ${y}px)`;
+          bEl.appendChild(div);
+          ctx.trackClientDiv?.(row, div);
+        } else if (p.display === "Absolute") {
           bEl.appendChild(div);
         } else {
           // 幅 0 のアンカーを現在位置に置き、div はそこを原点に絶対配置する。

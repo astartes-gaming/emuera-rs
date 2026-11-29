@@ -677,6 +677,17 @@ impl Default for DebugConfig {
     }
 }
 
+/// ゲームのデータフォルダ (csv / erb / resources / sav などの基準) を返す。
+/// Emuera.NET は実行ファイルの隣に `Data/erb` があれば `Data` をデータフォルダとして使う
+/// (SinEraTenseiP など)。`dir` 自体が `Data` を指している場合や通常の配置ではそのまま返す。
+pub fn resolve_game_dir(dir: &Path) -> PathBuf {
+    let data = dir.join("Data");
+    if data.join("erb").is_dir() {
+        return data;
+    }
+    dir.to_path_buf()
+}
+
 fn find_ci_file(dir: &Path, target: &str) -> Option<PathBuf> {
     let direct = dir.join(target);
     if direct.is_file() {
@@ -1023,6 +1034,10 @@ pub struct Config {
     pub ic_variable: bool,
     pub drawing_param_shape_position_shift: i32,
     pub drawable_width: i32,
+    /// VVII 版 Emuera.NET 向けのゲーム (setting.json の独自キーまたは Data/ 配置)。
+    /// HTML_PRINT をその実装 (AngleSharp ベース) の挙動に合わせる。
+    #[serde(default)]
+    pub emuera_net_vvii: bool,
 
     // Fixed item set from _fixed.config
     pub fixed_items: HashSet<ConfigCode>,
@@ -1111,6 +1126,7 @@ impl Default for Config {
             ic_variable: true,
             drawing_param_shape_position_shift: 3,
             drawable_width: 757,
+            emuera_net_vvii: false,
             fixed_items: HashSet::new(),
         };
         cfg.recompute_derived(false, None);
@@ -1685,7 +1701,19 @@ pub struct SettingJson {
     pub use_button_focus_background_color: bool,
     pub use_new_random: bool,
     pub use_scoped_variable_instruction: bool,
+    /// VVII 版 Emuera.NET 独自のキー (EE の setting.json には無いもの) が書かれているか。
+    #[serde(skip)]
+    pub emuera_net_vvii: bool,
 }
+
+/// VVII 版 Emuera.NET だけが setting.json に書き出すキー。
+const VVII_ONLY_SETTING_KEYS: &[&str] = &[
+    "ImageSamplingOption",
+    "CheckUTF8withBOM",
+    "FontAntialias",
+    "UseRenameInCharaCSV",
+    "起動時に読み込まないERBフォルダ",
+];
 
 impl SettingJson {
     pub fn load_from_dir(exe_dir: &Path, diag: &mut DiagnosticSink) -> Self {
@@ -1696,7 +1724,15 @@ impl SettingJson {
             .map_err(EmueraError::from)
             .and_then(|text| {
                 let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-                serde_json::from_str(text).map_err(|err| EmueraError::code(err.to_string()))
+                let value: serde_json::Value =
+                    serde_json::from_str(text).map_err(|err| EmueraError::code(err.to_string()))?;
+                let vvii = value
+                    .as_object()
+                    .is_some_and(|obj| VVII_ONLY_SETTING_KEYS.iter().any(|key| obj.contains_key(*key)));
+                let mut settings: Self =
+                    serde_json::from_value(value).map_err(|err| EmueraError::code(err.to_string()))?;
+                settings.emuera_net_vvii = vvii;
+                Ok(settings)
             });
         match result {
             Ok(settings) => settings,
@@ -1871,8 +1907,11 @@ mod tests {
             use_button_focus_background_color: true,
             use_new_random: true,
             use_scoped_variable_instruction: false,
+            emuera_net_vvii: false,
         });
         assert!(diag.warnings().is_empty());
+        std::fs::write(&path, r#"{"UseNewRandom":true,"FontAntialias":1}"#).unwrap();
+        assert!(SettingJson::load_from_dir(&dir, &mut diag).emuera_net_vvii);
         std::fs::write(&path, "{]").unwrap();
         assert_eq!(SettingJson::load_from_dir(&dir, &mut diag), SettingJson::default());
         assert_eq!(diag.warnings().len(), 1);

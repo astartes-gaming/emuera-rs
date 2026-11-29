@@ -14,6 +14,7 @@ pub use color::lookup_named_color;
 pub use config::{
     Config, ConfigCode, DebugConfig, DisplayWarningFlag, ErbConfigValue, ReduceArgumentOnLoadFlag,
     ReplaceConfig, RgbColor, SettingJson, TextDrawingMode, TextEditorType, UseLanguage,
+    resolve_game_dir,
 };
 pub use encoding::{decode_era_bytes, encode_era_str, read_era_file};
 pub use error::{DiagnosticSink, EmueraError, ScriptPosition, Warning, WarningLevel};

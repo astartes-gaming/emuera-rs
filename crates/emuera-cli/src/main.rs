@@ -172,6 +172,17 @@ fn new_empty_game() -> LoadedGame {
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
+    // 数千行を行連結した1つの式は式木が深く、メインスレッドの既定 1MB では溢れるので大きいスタックで動かす。
+    std::thread::Builder::new()
+        .name("emuera-main".into())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("failed to spawn main thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_usage();
@@ -218,7 +229,7 @@ fn run_inspect_cmd(args: &[String]) -> ExitCode {
                     eprintln!("Multiple <game_dir> arguments provided");
                     return ExitCode::from(2);
                 }
-                game_dir = Some(PathBuf::from(path));
+                game_dir = Some(emuera_core::resolve_game_dir(Path::new(path)));
             }
         }
     }
@@ -260,7 +271,7 @@ fn run_eval_cmd(args: &[String]) -> ExitCode {
                     eprintln!("Missing directory argument for --game");
                     return ExitCode::from(2);
                 };
-                game_dir = Some(PathBuf::from(dir));
+                game_dir = Some(emuera_core::resolve_game_dir(Path::new(dir)));
             }
             "--add-chara" => {
                 i += 1;
@@ -539,7 +550,7 @@ fn run_check_cmd(args: &[String]) -> ExitCode {
             }
             other => {
                 if game_dir.is_none() {
-                    game_dir = Some(PathBuf::from(other));
+                    game_dir = Some(emuera_core::resolve_game_dir(Path::new(other)));
                 } else {
                     eprintln!("Unexpected argument: {other}");
                     return ExitCode::from(2);
@@ -733,7 +744,7 @@ impl RunOptions {
                     }
                 }
                 flag if flag.starts_with('-') => return Err(format!("Unknown flag: {flag}")),
-                path if game_dir.is_none() => game_dir = Some(PathBuf::from(path)),
+                path if game_dir.is_none() => game_dir = Some(emuera_core::resolve_game_dir(Path::new(path))),
                 other => return Err(format!("Unexpected argument: {other}")),
             }
         }
@@ -781,7 +792,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let mut report = RunReport::default();
     if let Err(err) = run_game(&mut options, &mut report) {
         report.outcome = "Error";
-        report.error = Some(err.to_string());
+        // 実行時エラーはスクリプトの位置も添える。
+        let position = err
+            .downcast_ref::<emuera_core::EmueraError>()
+            .and_then(|e| e.position())
+            .map(|p| format!(" ({}:{})", p.filename, p.line_no))
+            .unwrap_or_default();
+        report.error = Some(format!("{err}{position}"));
     }
     if options.json {
         match serde_json::to_string_pretty(&report) {
@@ -887,7 +904,21 @@ fn next_response(
         return Ok((auto_wait || inputs.pop_front().is_some()).then_some(key));
     }
     if input_type == InputType::PrimitiveMouseKey {
-        return Ok(None);
+        // INPUTMOUSEKEY: `key:<キーコード>` でキー入力 (RESULT:0=3)、`click` で左クリック (RESULT:0=1)。
+        let Some(value) = inputs.front() else { return Ok(None) };
+        let value = value.trim();
+        let (result0, result1) = if let Some(code) = value.strip_prefix("key:") {
+            (3, code.trim().parse::<i64>().map_err(|_| format!("Expected key:<code> for INPUTMOUSEKEY, got {value:?}"))?)
+        } else if value == "click" {
+            (1, 1)
+        } else {
+            return Ok(None);
+        };
+        inputs.pop_front();
+        let result2 = if result0 == 3 { result1 } else { 0 };
+        return Ok(Some(InputResponse::MouseKey {
+            result0, result1, result2, result3: 0, result4: 0, result5: 0, results: None,
+        }));
     }
     let Some(value) = inputs.pop_front() else {
         return Ok(None);

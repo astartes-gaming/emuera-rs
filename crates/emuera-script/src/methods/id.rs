@@ -107,6 +107,11 @@ define_builtin_methods! {
     (FindChara, "FINDCHARA", Int, false, false),
     (FindLastChara, "FINDLASTCHARA", Int, false, false),
     (ExistCsv, "EXISTCSV", Int, true, false),
+    // Emuera.NET: 名前からキャラ番号を引く (該当なしは -1)
+    (GetCsvNoByName, "GETCSVNOBYNAME", Int, true, false),
+    (GetCsvNoByCallName, "GETCSVNOBYCALLNAME", Int, true, false),
+    (GetCsvNoByNickName, "GETCSVNOBYNICKNAME", Int, true, false),
+    (GetCsvNoByMasterName, "GETCSVNOBYMASTERNAME", Int, true, false),
 
     // General / console / save queries
     (VarSize, "VARSIZE", Int, true, true),
@@ -201,6 +206,8 @@ define_builtin_methods! {
     (IsNumeric, "ISNUMERIC", Int, true, false),
     (Escape, "ESCAPE", Str, true, false),
     (EncodeToUni, "ENCODETOUNI", Int, true, false),
+    // Emuera.NET: UTF-8 バイト列の xxHash32 (seed 0)
+    (HashXxh32, "HASH_XXH32", Int, false, false),
     (CharAtU, "CHARATU", Str, true, false),
     (GetLineStr, "GETLINESTR", Str, true, false),
     (StrForm, "STRFORM", Str, true, true),
@@ -386,6 +393,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 269);
+        assert_eq!(BUILTIN_METHODS.len(), 274);
     }
 }

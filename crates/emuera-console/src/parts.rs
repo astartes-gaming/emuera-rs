@@ -447,6 +447,9 @@ pub struct DivPart {
     pub children: Vec<DisplayLine>,
     #[serde(default)]
     pub point_x: i32,
+    /// VVII 版 Emuera.NET の `<div>` (中身をはみ出しても切り取らない)。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vvii: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

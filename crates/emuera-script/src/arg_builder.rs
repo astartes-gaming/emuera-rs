@@ -859,7 +859,8 @@ pub fn build_instruction_arg(
             let count = require_int_at(&args, 2, fn_name)?;
             Ok(InstructionArg::ArrayRemove { var, start, count })
         }
-        ArgKind::SpArraySort => {
+        ArgKind::SpArraySort | ArgKind::SpArraySortLocale => {
+            let with_locale = code.arg_kind() == ArgKind::SpArraySortLocale;
             let mut st = StringStream::new(raw_arg);
             let opts = lex_opts(ctx, debug_mode);
             let mut wc = LexicalAnalyzer::analyse(
@@ -889,6 +890,30 @@ pub fn build_instruction_arg(
             let mut order = SortOrder::Ascending;
             let mut start = None;
             let mut count = None;
+            let mut locale = None;
+            if with_locale {
+                // 第2引数: 言語名 (文字列式)
+                if wc.current_word().word_type() != ',' {
+                    return Err(EmueraError::code("第２引数（言語名）が指定されていません"));
+                }
+                wc.shift_next();
+                let expr = {
+                    let mut pctx = ParseContext {
+                        config: ctx.config,
+                        constant: ctx.constant,
+                        idents: ctx.idents,
+                        diag: ctx.diag,
+                        allow_private_vars: ctx.private_var_defs,
+                        position: ctx.position.clone(),
+                    };
+                    parse_expression(&mut wc, TermEndWith::COMMA, &mut pctx)?
+                        .ok_or_else(|| EmueraError::code("第２引数（言語名）が指定されていません"))?
+                };
+                if expr.value_type() != ValueType::Str {
+                    return Err(EmueraError::code("第２引数（言語名）が文字列ではありません"));
+                }
+                locale = Some(expr);
+            }
             if wc.current_word().word_type() == ',' {
                 wc.shift_next();
                 if let emuera_core::Word::Identifier(id) = wc.current_word() {
@@ -921,7 +946,43 @@ pub fn build_instruction_arg(
                 order,
                 start,
                 count,
+                locale,
             })
+        }
+        ArgKind::SpMatchAll => {
+            let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
+            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;
+            let first = require_arg_at(&args, 0, fn_name)?;
+            let var = expect_writable_var(first, true, None, "第一引数", ctx)?;
+            if var.dimensions > 1 {
+                return Err(EmueraError::code("変数の次元が大きすぎます"));
+            }
+            if !var.is_chara && var.dimensions != 1 {
+                return Err(EmueraError::code("非キャラクタ変数が対象の場合は1次元である必要があります"));
+            }
+            let mut next = 1;
+            let index = if var.is_chara && var.dimensions == 1 {
+                let Some(Some(Expr::Int(n))) = args.get(next) else {
+                    return Err(EmueraError::code("1次元キャラクタ変数に対するインデックス指定は整数定数である必要があります"));
+                };
+                if *n < 0 {
+                    return Err(EmueraError::code("インデックスが負の値です"));
+                }
+                next += 1;
+                Some(*n)
+            } else {
+                None
+            };
+            let value = require_arg_at(&args, next, fn_name)?;
+            if value.value_type() != var.value_type {
+                return Err(EmueraError::code("検索する値と対象変数の型が一致しません"));
+            }
+            let start = opt_int_at(&args, next + 1, fn_name)?;
+            let end = opt_int_at(&args, next + 2, fn_name)?;
+            if args.len() > next + 3 {
+                return Err(EmueraError::code("引数が多すぎます"));
+            }
+            Ok(InstructionArg::MatchAll { var, index, value, start, end })
         }
         ArgKind::SpArrayCopy => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
@@ -1486,9 +1547,21 @@ pub fn build_instruction_arg(
             }
             Ok(InstructionArg::PrintImg { srcs, dims })
         }
-        ArgKind::SpVarSize => Ok(InstructionArg::Str(
-            parse_single_str(raw_arg, false, ctx, debug_mode)?.unwrap(),
-        )),
+        ArgKind::SpVarSize => {
+            // SP_VAR: 変数名をそのまま読む (式として評価しない)。参照型・プライベート変数も可。
+            let mut st = StringStream::new(raw_arg);
+            let opts = lex_opts(ctx, debug_mode);
+            LexicalAnalyzer::skip_white_space(&mut st, &opts);
+            let name = LexicalAnalyzer::read_single_identifier(&mut st, &opts)?;
+            if name.is_empty() {
+                return Err(EmueraError::code("第１引数を読み取ることができません"));
+            }
+            let resolved = ctx.idents.resolve_variable(&name, None, ctx.private_var_defs)?;
+            if resolved.is_none() {
+                return Err(EmueraError::code("第１引数に変数以外を指定することはできません"));
+            }
+            Ok(InstructionArg::RawStr(name))
+        }
         ArgKind::SpPower => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
             let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, false, ctx)?;

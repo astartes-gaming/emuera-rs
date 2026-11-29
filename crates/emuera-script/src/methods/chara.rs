@@ -22,6 +22,10 @@ pub fn check_args(
             optional_arg(name, args, 1, ValueType::Int)
         }
         BuiltinMethodId::GetSpChara => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::CsvName
         | BuiltinMethodId::CsvCallName
         | BuiltinMethodId::CsvNickName
@@ -154,6 +158,30 @@ pub fn eval(
             let no = eval_int_arg(args, 0, ctx)?;
             let sp = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
             Ok(Value::Int(var_eval::exist_csv(no, sp, ctx)))
+        }
+        BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName => {
+            let target = eval_str_arg(args, 0, ctx)?;
+            // Emuera.NET は番号順に並べたテンプレートを逆順に辞書へ入れるため、同名なら最小の番号が残る。
+            let no = ctx
+                .constant
+                .character_templates
+                .iter()
+                .filter(|tmpl| {
+                    let field = match id {
+                        BuiltinMethodId::GetCsvNoByName => &tmpl.name,
+                        BuiltinMethodId::GetCsvNoByCallName => &tmpl.callname,
+                        BuiltinMethodId::GetCsvNoByNickName => &tmpl.nickname,
+                        _ => &tmpl.mastername,
+                    };
+                    field.as_deref() == Some(target.as_str())
+                })
+                .map(|tmpl| tmpl.no)
+                .min()
+                .unwrap_or(-1);
+            Ok(Value::Int(no))
         }
         BuiltinMethodId::CsvName
         | BuiltinMethodId::CsvCallName

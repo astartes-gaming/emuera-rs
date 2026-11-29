@@ -62,6 +62,9 @@ impl RuntimeGame {
         exe_dir: &Path, save_dir: Option<PathBuf>, debug_mode: bool, analysis_mode: bool,
         force_reduce_all: bool, warnings: &mut Vec<emuera_core::Warning>,
     ) -> Result<Self, EmueraError> {
+        let resolved_dir = emuera_core::resolve_game_dir(exe_dir);
+        let data_layout = resolved_dir.as_path() != exe_dir;
+        let exe_dir = resolved_dir.as_path();
         let csv_dir = exe_dir.join("csv");
         let erb_dir = exe_dir.join("erb");
         if !csv_dir.is_dir() {
@@ -76,7 +79,7 @@ impl RuntimeGame {
             .as_deref()
             .filter(|sdir| *sdir != exe_dir && sdir.join("emuera.config").is_file())
             .unwrap_or(exe_dir);
-        let config = Config::load_from_dir(config_dir, &csv_dir, analysis_mode, &mut diag)?;
+        let mut config = Config::load_from_dir(config_dir, &csv_dir, analysis_mode, &mut diag)?;
         diag.min_level = config.display_warning_level;
 
         let mut replace = ReplaceConfig::default();
@@ -94,6 +97,7 @@ impl RuntimeGame {
             diag.min_level = emuera_core::WarningLevel::Info.as_i32();
         }
         let setting = emuera_core::SettingJson::load_from_dir(exe_dir, &mut diag);
+        config.emuera_net_vvii = setting.emuera_net_vvii || data_layout;
         let mut contents = ContentStore::default();
         contents.load_contents(exe_dir, &config, &mut diag)?;
         let game_base = GameBase::load_from_csv(&csv_dir.join("GAMEBASE.CSV"), &config, &mut diag)?;
@@ -2154,7 +2158,10 @@ fn exec_instruction(
                 }
                 _ => String::new(),
             };
-            if code == C::FORCE_BEGIN {
+            // EM+EE (v55/v56 binaries) runs plain BEGIN as `SetBegin(keyword, force: true)`,
+            // so e.g. erablue's `@SHOW_SHOP` → `CALL TRAIN_MAIN` → `BEGIN ABLUP` works there.
+            // Emuera.NET (VVII) and 1824 keep the `__CAN_BEGIN__` state check.
+            if code == C::FORCE_BEGIN || !env.config.emuera_net_vvii {
                 env.state.force_begin_keyword(&keyword)?;
             } else {
                 env.state.set_begin_keyword(&keyword)?;

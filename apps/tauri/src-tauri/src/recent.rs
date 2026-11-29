@@ -78,6 +78,7 @@ pub fn views(list: &[RecentGame]) -> Vec<RecentGameView> {
 }
 
 pub fn is_game_dir(dir: &Path) -> bool {
+    let dir = emuera_core::resolve_game_dir(dir);
     dir.join("csv").is_dir() && dir.join("erb").is_dir()
 }
 
@@ -137,6 +138,14 @@ mod tests {
         assert_eq!(resolve_game_dir(&root.join("Emuera.exe")), Some(root.clone()));
         assert_eq!(resolve_game_dir(&root.join("erb")), Some(root.clone()));
         assert_eq!(resolve_game_dir(&std::env::temp_dir()), None);
+        // Emuera.NET 配置: exe の隣の Data/ に csv と erb がある。
+        let net = root.join("net");
+        fs::create_dir_all(net.join("Data").join("csv")).unwrap();
+        fs::create_dir_all(net.join("Data").join("erb")).unwrap();
+        fs::write(net.join("Emuera.exe"), b"").unwrap();
+        assert_eq!(resolve_game_dir(&net), Some(net.clone()));
+        assert_eq!(resolve_game_dir(&net.join("Emuera.exe")), Some(net.clone()));
+        assert_eq!(emuera_core::resolve_game_dir(&net), net.join("Data"));
         let _ = fs::remove_dir_all(&root);
     }
 }

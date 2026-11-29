@@ -37,6 +37,9 @@ fn record_recent(app: &AppHandle, snap: &SessionSnapshot) {
     let _ = recent::save(&file, &list);
 }
 
+/// セッションスレッドのスタック (予約のみで、実際に使った分しか確保されない)。
+const SESSION_STACK_SIZE: usize = 256 * 1024 * 1024;
+
 type Job = Box<dyn FnOnce(&mut Option<AppSession>) + Send>;
 
 pub struct SessionHost {
@@ -54,7 +57,8 @@ impl SessionHost {
         let startup_debug = args.debug_mode;
         let (jobs, queue) = mpsc::channel::<Job>();
         // Keep the runtime and its console on one thread. IPC and asset rendering share this queue.
-        std::thread::spawn(move || {
+        // 数千行を行連結した1つの式 (SinEraTenseiP の ERH など) は式木が深く、既定の 2MB では溢れる。
+        std::thread::Builder::new().name("emuera-session".into()).stack_size(SESSION_STACK_SIZE).spawn(move || {
             let mut session = AppSession::from_startup_with_llm(StartupArgs {
                 game_dir: None, ..args.clone()
             }, llm_enabled);
@@ -65,7 +69,7 @@ impl SessionHost {
             for job in queue {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut slot)));
             }
-        });
+        }).expect("failed to spawn session thread");
         Self { jobs, startup_debug, applied_window_seq: AtomicU64::new(0) }
     }
 

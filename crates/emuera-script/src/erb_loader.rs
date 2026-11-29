@@ -606,41 +606,51 @@ fn load_single_source(
                     );
                     continue;
                 };
-                if matches!(code, FunctionCode::VARI | FunctionCode::VARS) {
-                    // EM+EE dynamic variable: register like `#DIM(S) DYNAMIC ...` so later lines of
-                    // the function resolve the name.
-                    let dim = vari_as_dim(code == FunctionCode::VARS, &raw_arg);
-                    let parsed = {
-                        let fl = program.get_label(label_id);
-                        let mut eval_ctx = EvalContext {
-                            config,
-                            replace,
-                            constant,
-                            vars,
-                            rng: &mut rng,
-                            idents,
-                            diag,
-                            console: &mut console,
-                            user_methods: None,
-                            current_function_key: Some(fl.key.clone()),
-                            private_var_defs: Some(&fl.private_vars),
-                            game_dir: None,
-                            position: Some(pos.clone()),
+                let (code, raw_arg) = if matches!(code, FunctionCode::VARI | FunctionCode::VARS) {
+                    // Emuera.NET (VVII) の関数ローカル変数: `#DIM(S) DYNAMIC` として登録し、
+                    // スカラーなら初期値の代入行に置き換える (初期値は実行のたびに評価される)。
+                    let decl = parse_vari(code == FunctionCode::VARS, &raw_arg);
+                    let key = idents.norm_var(&decl.name);
+                    // 同じ関数内の再宣言はエラーにせず、最初に登録した変数を使い回す (Emuera.NET と同じ)。
+                    if !program.get_label(label_id).private_vars.contains_key(&key) {
+                        let parsed = {
+                            let fl = program.get_label(label_id);
+                            let mut eval_ctx = EvalContext {
+                                config,
+                                replace,
+                                constant,
+                                vars,
+                                rng: &mut rng,
+                                idents,
+                                diag,
+                                console: &mut console,
+                                user_methods: None,
+                                current_function_key: Some(fl.key.clone()),
+                                private_var_defs: Some(&fl.private_vars),
+                                game_dir: None,
+                                position: Some(pos.clone()),
+                            };
+                            parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
                         };
-                        parse_sharp_line(&dim, &mut eval_ctx, opts.debug_mode)
-                    };
-                    match parsed {
-                        Ok(dir) => apply_sharp_directive(
-                            program.get_label_mut(label_id),
-                            dir,
-                            diag,
-                            &pos,
-                            idents,
-                            config.check_duplicate_identifier.then_some(constant),
-                        ),
-                        Err(e) => diag.warn(e.to_string(), Some(pos.clone()), WarningLevel::Error),
+                        match parsed {
+                            Ok(dir) => apply_sharp_directive(
+                                program.get_label_mut(label_id),
+                                dir,
+                                diag,
+                                &pos,
+                                idents,
+                                config.check_duplicate_identifier.then_some(constant),
+                            ),
+                            Err(e) => diag.warn(e.to_string(), Some(pos.clone()), WarningLevel::Error),
+                        }
                     }
-                }
+                    match decl.assign {
+                        Some(assign) => (FunctionCode::Set, assign),
+                        None => (code, raw_arg),
+                    }
+                } else {
+                    (code, raw_arg)
+                };
                 program.get_label_mut(label_id).lines.push(LogicalLine {
                     position: pos,
                     kind: LineKind::Instruction(Box::new(InstructionNode::new(code, raw_arg))),
@@ -854,19 +864,46 @@ fn apply_sharp_directive(
     }
 }
 
-/// `VARI X = 1` → `DIM DYNAMIC X = 1`; `VARI X, 3` → `DIM DYNAMIC X, 4`.
-/// The EM+EE reference sample declares `VARI INTEGER, 3` and then writes `INTEGER:3`, so the
-/// array length is the given size + 1.
-fn vari_as_dim(is_str: bool, raw_arg: &str) -> String {
+/// `VARI` / `VARS` の宣言 (Emuera.NET `LogicalLineParser` の VARI/VARS 分岐に合わせた解釈)。
+struct VariDecl {
+    name: String,
+    /// 変数登録用の `DIM(S) DYNAMIC ...`。
+    dim: String,
+    /// スカラー変数の初期値代入 (`SET` 行の引数)。配列は実行時に何もしない。
+    assign: Option<String>,
+}
+
+/// `VARI X = 式` / `VARI X, 3` / `VARI X, 3, 5` / `VARS X = "文字列"` を解釈する。
+/// - 配列サイズは指定した値そのまま (`VARI GID, 3` は GID:0〜2)。
+/// - `VARI` の初期値は実行のたびに評価される整数式。省略時は 0。
+/// - `VARS` の初期値は最初と最後の `"` に挟まれた文字列をそのまま使う。省略時は空文字列。
+fn parse_vari(is_str: bool, raw_arg: &str) -> VariDecl {
+    let stmt = raw_arg.split(';').next().unwrap_or_default();
+    let (left, right) = match stmt.split_once('=') {
+        Some((l, r)) => (l, r),
+        None => (stmt, ""),
+    };
+    let mut parts = left.split(',');
+    let name = parts.next().unwrap_or_default().trim().to_string();
+    let lengths: Vec<&str> = parts.map(str::trim).collect();
     let kw = if is_str { "DIMS" } else { "DIM" };
-    let arg = raw_arg.trim();
-    if !arg.contains('=')
-        && let Some((name, size)) = arg.rsplit_once(',')
-        && let Ok(n) = size.trim().parse::<i64>()
-    {
-        return format!("{kw} DYNAMIC {}, {}", name.trim(), n + 1);
+    if !lengths.is_empty() {
+        return VariDecl { dim: format!("{kw} DYNAMIC {name}, {}", lengths.join(", ")), name, assign: None };
     }
-    format!("{kw} DYNAMIC {arg}")
+    let right = right.trim();
+    let assign = if is_str {
+        let value = match (right.find('"'), right.rfind('"')) {
+            (Some(start), Some(end)) if end > start => &right[start + 1..end],
+            _ => "",
+        };
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{name} '= \"{escaped}\"")
+    } else if right.is_empty() {
+        format!("{name} = 0")
+    } else {
+        format!("{name} = {right}")
+    };
+    VariDecl { dim: format!("{kw} DYNAMIC {name}"), name, assign: Some(assign) }
 }
 
 fn warn_erd_identifier_duplicate(
@@ -2556,13 +2593,17 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
             collect_expr_user_calls(count, out);
         }
         InstructionArg::ArraySort {
-            var, start, count, ..
+            var, start, count, locale, ..
         } => {
             collect_var_user_calls(var, out);
-            if let Some(e) = start {
+            for e in [start, count, locale].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
-            if let Some(e) = count {
+        }
+        InstructionArg::MatchAll { var, value, start, end, .. } => {
+            collect_var_user_calls(var, out);
+            collect_expr_user_calls(value, out);
+            for e in [start, end].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }

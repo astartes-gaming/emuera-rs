@@ -408,6 +408,8 @@ impl AppSession {
     pub fn load_game(&mut self, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: bool) -> SessionSnapshot {
         self.advance_epoch();
         if let Some(mut previous) = self.process.take() { previous.unload_all_contents(); }
+        // Emuera.NET 配置 (exe の隣の Data/ に csv・erb) ではデータフォルダを基準にする。
+        let game_dir = emuera_core::resolve_game_dir(&game_dir);
         let macro_path = save_dir.as_ref().unwrap_or(&game_dir).join("macro.txt");
         self.game_dir = Some(game_dir.clone());
         self.save_dir = save_dir.clone();

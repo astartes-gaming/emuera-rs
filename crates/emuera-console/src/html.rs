@@ -453,15 +453,20 @@ fn parse_display_lines(
             st.shift_next();
             if starts_div {
                 let Some(DisplayPart::Div(div)) = css.last_mut() else { unreachable!() };
-                let inner = take_div_contents(&mut st)?;
-                let horizontal = [&div.box_model.margin, &div.box_model.border_width, &div.box_model.padding]
-                    .into_iter()
-                    .flat_map(|sides| [sides.left, sides.right])
-                    .map(|side| i64::from(side.resolve_px(cfg.font_size)))
-                    .sum::<i64>();
-                let inner_w = (i64::from(div.width) - horizontal).clamp(1, i64::from(i32::MAX)) as i32;
-                let sub_cfg = ConsoleConfig { drawable_width: inner_w, window_x: inner_w, ..cfg.clone() };
-                div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true)?;
+                if div.vvii {
+                    let inner = take_div_contents(&mut st, true)?;
+                    layout_div_vvii(div, &inner, measure, cfg, generation, sprites)?;
+                } else {
+                    let inner = take_div_contents(&mut st, false)?;
+                    let horizontal = [&div.box_model.margin, &div.box_model.border_width, &div.box_model.padding]
+                        .into_iter()
+                        .flat_map(|sides| [sides.left, sides.right])
+                        .map(|side| i64::from(side.resolve_px(cfg.font_size)))
+                        .sum::<i64>();
+                    let inner_w = (i64::from(div.width) - horizontal).clamp(1, i64::from(i32::MAX)) as i32;
+                    let sub_cfg = ConsoleConfig { drawable_width: inner_w, window_x: inner_w, ..cfg.clone() };
+                    div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true)?;
+                }
             }
         }
 
@@ -610,11 +615,62 @@ fn read_attr(wc: &mut WordCollection) -> Option<(String, String)> {
     }
 }
 
+/// HTML の規則で開始タグの属性を読む (VVII / AngleSharp 互換)。`st` は終端の `>` を指して返る。
+/// 名前は空白・`=`・`>`・引用符以外の連続、値は引用符付きか空白までで、値の無い属性 (`+` など) も許す。
+/// 同じ名前は最初のものだけが有効。名前は小文字にそろえ、値は文字参照を展開して返す。
+fn read_html_attrs(st: &mut StringStream) -> Result<Vec<(String, String)>, EmueraError> {
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    let is_space = |c: char| c.is_whitespace() || c == '/';
+    loop {
+        while !st.eos() && is_space(st.current()) {
+            st.shift_next();
+        }
+        if st.eos() || st.current() == '>' {
+            return Ok(attrs);
+        }
+        let mut name = String::new();
+        while !st.eos() && !is_space(st.current()) && !matches!(st.current(), '=' | '>') {
+            name.push(st.current());
+            st.shift_next();
+        }
+        while !st.eos() && st.current().is_whitespace() {
+            st.shift_next();
+        }
+        let mut value = String::new();
+        if st.current() == '=' {
+            st.shift_next();
+            while !st.eos() && st.current().is_whitespace() {
+                st.shift_next();
+            }
+            if matches!(st.current(), '\'' | '"') {
+                let quote = st.current();
+                st.shift_next();
+                while !st.eos() && st.current() != quote {
+                    value.push(st.current());
+                    st.shift_next();
+                }
+                st.shift_next();
+            } else {
+                while !st.eos() && !st.current().is_whitespace() && st.current() != '>' {
+                    value.push(st.current());
+                    st.shift_next();
+                }
+            }
+        }
+        let key = name.to_ascii_lowercase();
+        if !key.is_empty() && !attrs.iter().any(|(k, _)| *k == key) {
+            attrs.push((key, unescape(&value)?));
+        }
+    }
+}
+
 /// `tagAnalyze`: `st` points just past `<`; on return it must point at `>`.
 // Scan tag boundaries without interpreting the child HTML. Attribute values and
 // comments can contain text that looks like a closing div tag.
-fn take_div_contents(st: &mut StringStream) -> Result<String, EmueraError> {
+/// `nested` (VVII) では入れ子の `<div>` を数えて対応する `</div>` までを返し、閉じ忘れは末尾までとみなす。
+fn take_div_contents(st: &mut StringStream, nested: bool) -> Result<String, EmueraError> {
     let start = st.position();
+    let mut depth = 0usize;
     while let Some(offset) = st.find_char('<') {
         st.jump(offset);
         let tag_start = st.position();
@@ -642,15 +698,26 @@ fn take_div_contents(st: &mut StringStream) -> Result<String, EmueraError> {
                 let tag = st.substring(name_start, st.position() - name_start);
                 st.shift_next();
                 if tag.trim().eq_ignore_ascii_case("/div") {
-                    return Ok(st.substring(start, tag_start - start));
+                    if depth == 0 {
+                        return Ok(st.substring(start, tag_start - start));
+                    }
+                    depth -= 1;
+                    break;
                 }
                 if tag.split_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("div")) {
-                    return Err(EmueraError::code("<div>タグが入れ子にされています"));
+                    if !nested {
+                        return Err(EmueraError::code("<div>タグが入れ子にされています"));
+                    }
+                    depth += 1;
                 }
                 break;
             }
             st.shift_next();
         }
+    }
+    if nested {
+        st.seek_end();
+        return Ok(st.substring(start, st.position() - start));
     }
     Err(EmueraError::code("</div>が見つかりません"))
 }
@@ -712,8 +779,85 @@ fn parse_div(mut wc: WordCollection, st: &StringStream, cfg: &ConsoleConfig) -> 
     };
     Ok(DivPart {
         xpos: xpos.unwrap_or_default(), ypos: ypos.unwrap_or_default(), width, height,
-        depth, display, box_model, children: Vec::new(), point_x: 0,
+        depth, display, box_model, children: Vec::new(), point_x: 0, vvii: false,
     })
+}
+
+/// 幅・高さの指定がない VVII の `<div>` (中身から自動計算する)。
+const VVII_DIV_AUTO: i32 = -1;
+
+/// VVII 版 Emuera.NET の `<div>` (`HtmlManager.Html2DisplayLine` の `case "DIV"`)。
+/// 属性は AngleSharp の `GetAttribute` で読むため、未知の属性や重複は無視される (最初の値が有効)。
+fn parse_div_vvii(attrs: Vec<(String, String)>, cfg: &ConsoleConfig) -> Result<DivPart, EmueraError> {
+    let get = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
+    let size = |key: &str, def: i32| -> Result<i32, EmueraError> {
+        get(key).map(|v| MixedNum::parse(v).map(|n| n.resolve_px(cfg.font_size))).transpose().map(|v| v.unwrap_or(def))
+    };
+    let color = |key: &str| -> Result<Option<RgbColor>, EmueraError> {
+        get(key).map(|v| string_to_color_i32(v).map(unpack_color)).transpose()
+    };
+    let display = match get("display") {
+        None | Some("relative") => DivDisplayMode::Relative,
+        Some("absolute") => DivDisplayMode::Absolute,
+        Some("absolute-lefttop") => DivDisplayMode::AbsoluteLeftTop,
+        Some("absolute-leftbottom") => DivDisplayMode::AbsoluteLeftBottom,
+        Some(_) => return Err(EmueraError::code("displayの値が解釈できません")),
+    };
+    let mut box_model = StyledBoxModel::default();
+    if let Some(v) = get("padding") {
+        box_model.padding = BoxSides::uniform(MixedNum::parse(v)?);
+    }
+    if let Some(v) = get("border_width") {
+        box_model.border_width = BoxSides::uniform(MixedNum::parse(v)?);
+        // 枠線の色は省略時に白。
+        let border = color("border_color")?.unwrap_or(RgbColor { r: 255, g: 255, b: 255 });
+        box_model.border_color = BoxSides::uniform(Some(border));
+    }
+    box_model.background_color = color("background_color")?;
+    box_model.hover_background_color = color("hover-background-color")?;
+    Ok(DivPart {
+        xpos: size("xpos", 0)?,
+        ypos: size("ypos", 0)?,
+        width: size("width", VVII_DIV_AUTO)?,
+        height: size("height", VVII_DIV_AUTO)?,
+        depth: 0,
+        display,
+        box_model,
+        children: Vec::new(),
+        point_x: 0,
+        vvii: true,
+    })
+}
+
+/// VVII の `<div>` の中身を解析し、幅・高さが省略されていれば中身から決める
+/// (`ConsoleDivElement.DrawTo`: 幅 = 最も長い行 + 左右の padding、高さ = 行数 × 行の高さ + 上下の padding)。
+fn layout_div_vvii(
+    div: &mut DivPart,
+    inner: &str,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    generation: i64,
+    sprites: Option<&dyn SpriteLookup>,
+) -> Result<(), EmueraError> {
+    // 子要素は折り返さない。
+    let wide = i32::MAX / 4;
+    let sub_cfg = ConsoleConfig { drawable_width: wide, window_x: wide, ..cfg.clone() };
+    div.children = parse_display_lines(inner, measure, &sub_cfg, generation, sprites, true)?;
+    let pad = div.box_model.padding;
+    if div.width == VVII_DIV_AUTO {
+        let content = div
+            .children
+            .iter()
+            .map(|line| line.buttons.iter().map(|b| b.width.max(0)).sum::<i32>())
+            .max()
+            .unwrap_or(0);
+        div.width = content + pad.left.resolve_px(cfg.font_size) + pad.right.resolve_px(cfg.font_size);
+    }
+    if div.height == VVII_DIV_AUTO {
+        let lines = div.children.len().max(1) as i32;
+        div.height = cfg.line_height * lines + pad.top.resolve_px(cfg.font_size) + pad.bottom.resolve_px(cfg.font_size);
+    }
+    Ok(())
 }
 
 fn tag_analyze(
@@ -797,6 +941,11 @@ fn tag_analyze(
         ..LexOptions::default()
     };
     let tag = LexicalAnalyzer::read_single_identifier(st, &opts)?;
+    if cfg.emuera_net_vvii && tag.eq_ignore_ascii_case("div") {
+        // VVII は AngleSharp で HTML として読むため、属性は字句解析せず HTML の規則で拾う。
+        let attrs = read_html_attrs(st)?;
+        return Ok(Some(DisplayPart::Div(parse_div_vvii(attrs, cfg)?)));
+    }
     LexicalAnalyzer::skip_white_space(st, &opts);
     let mut wc: Option<WordCollection> = None;
     if st.current() != '>' {
@@ -1249,7 +1398,33 @@ fn write_div_html(out: &mut String, div: &DivPart, cfg: &ConsoleConfig) {
     let display = match div.display {
         DivDisplayMode::Relative => "relative",
         DivDisplayMode::Absolute => "absolute",
+        DivDisplayMode::AbsoluteLeftTop => "absolute-lefttop",
+        DivDisplayMode::AbsoluteLeftBottom => "absolute-leftbottom",
     };
+    if div.vvii {
+        let model = &div.box_model;
+        let _ = write!(out, "<div xpos='{}px' ypos='{}px' width='{}px' height='{}px' display='{display}'",
+            div.xpos, div.ypos, div.width, div.height);
+        if model.padding.top != MixedNum::default() {
+            let _ = write!(out, " padding='{}'", model.padding.top);
+        }
+        if model.border_width.top != MixedNum::default() {
+            let _ = write!(out, " border_width='{}'", model.border_width.top);
+        }
+        if let Some(color) = model.border_color.top {
+            let _ = write!(out, " border_color='#{}'", hex6(color));
+        }
+        if let Some(color) = model.background_color {
+            let _ = write!(out, " background_color='#{}'", hex6(color));
+        }
+        if let Some(color) = model.hover_background_color {
+            let _ = write!(out, " hover-background-color='#{}'", hex6(color));
+        }
+        out.push('>');
+        out.push_str(&display_lines_to_html(&div.children, false, cfg));
+        out.push_str("</div>");
+        return;
+    }
     let _ = write!(out, "<div rect='{}px,{}px,{}px,{}px' depth='{}' display='{display}'",
         div.xpos, div.ypos, div.width, div.height, div.depth);
     let model = &div.box_model;
@@ -2010,6 +2185,35 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn vvii_div_auto_size_nesting_and_lenient_attributes() {
+        let c = ConsoleConfig { emuera_net_vvii: true, line_height: 22, ..cfg() };
+        let parse_vvii = |html: &str| html_to_display_lines(html, &MonospaceStringMeasure::default(), &c, 5);
+        // 幅・高さ省略は中身から決まる。入れ子・ハイフン付き属性・値の無い属性 (`+`) も受け付ける。
+        let lines = parse_vvii(
+            "<button value='10'><div padding='4px' background_color='#15272C' border_width='1px' \
+             hover-background-color='#4CB7A5' + display='absolute-leftbottom' ypos='-100'>\
+             <div xpos='8px'>abc</div>de<br>f</div></button>",
+        )
+        .unwrap();
+        let DisplayPart::Div(div) = &lines[0].buttons[0].parts[0] else { panic!("{lines:?}") };
+        assert!(div.vvii);
+        assert_eq!(div.display, DivDisplayMode::AbsoluteLeftBottom);
+        assert_eq!(div.ypos, -20, "ypos without px is a percentage of the font size");
+        assert_eq!(div.height, 22 * 2 + 8);
+        assert_eq!(div.width, 2 * 10 + 8, "the nested div takes no width in the line");
+        assert_eq!(div.box_model.border_color.top, Some(RgbColor::new(255, 255, 255)));
+        assert_eq!(div.box_model.hover_background_color, Some(RgbColor::new(0x4C, 0xB7, 0xA5)));
+        let DisplayPart::Div(inner) = &div.children[0].buttons[0].parts[0] else { panic!("{div:?}") };
+        assert_eq!((inner.xpos, inner.width, inner.height), (8, 30, 22));
+        // 明示した幅・高さはそのまま。閉じ忘れは末尾までが中身。
+        let lines = parse_vvii("<div width='300px' height='32px'>x").unwrap();
+        let DisplayPart::Div(div) = &lines[0].buttons[0].parts[0] else { panic!() };
+        assert_eq!((div.width, div.height, div.children.len()), (300, 32, 1));
+        // EE の div では従来どおりエラー。
+        assert!(parse("<div xpos='8px'>abc</div>").is_err());
     }
 
     #[test]

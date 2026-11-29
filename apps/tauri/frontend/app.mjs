@@ -611,6 +611,37 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   const searchInput = $("search-input");
   const jumpBtn = $("jump-latest");
   const zoomEl = $("zoom-indicator");
+  // VVII 版 Emuera.NET の absolute-lefttop / absolute-leftbottom の div は表示領域を原点に固定配置し、
+  // その行が画面内にある間だけ見せる (Emuera.NET は表示中の行の要素だけを描く)。
+  const clientDivRows = new WeakMap();
+  const syncClientRect = () => {
+    const r = viewport.getBoundingClientRect?.();
+    if (!r) return;
+    root.style.setProperty("--em-client-left", `${r.left}px`);
+    root.style.setProperty("--em-client-top", `${r.top}px`);
+    root.style.setProperty("--em-client-bottom", `${r.bottom}px`);
+  };
+  const clientDivObserver = win?.IntersectionObserver
+    ? new win.IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          // HTML_PRINT_ISLAND の行は表示領域の外 (常に表示)。
+          const visible = entry.isIntersecting || !viewport.contains(entry.target);
+          for (const el of clientDivRows.get(entry.target) ?? []) el.style.visibility = visible ? "" : "hidden";
+        }
+      }, { root: viewport })
+    : null;
+  if (win?.ResizeObserver) new win.ResizeObserver(syncClientRect).observe(viewport);
+  win?.addEventListener?.("resize", syncClientRect);
+  const trackClientDiv = (row, el) => {
+    syncClientRect();
+    if (!clientDivObserver) return;
+    const list = clientDivRows.get(row);
+    if (list) list.push(el);
+    else {
+      clientDivRows.set(row, [el]);
+      clientDivObserver.observe(row);
+    }
+  };
   let composing = false;
   let lastLength = 0;
   let renderer = null;
@@ -1094,6 +1125,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
         }
       },
       onTooltip: (text, e, on) => showTooltip(text, e.clientX, e.clientY, on, "button"),
+      trackClientDiv,
     };
     if (!renderer) renderer = createLineRenderer(lines, ctx);
     if (what === "cbg_hit") {

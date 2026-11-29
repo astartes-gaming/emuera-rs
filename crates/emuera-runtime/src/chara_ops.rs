@@ -207,6 +207,58 @@ fn range(start: i64, count: Option<i64>, len: usize) -> Result<std::ops::Range<u
     Ok(start..start + count)
 }
 
+/// ARRAYSORTLOCALE が受け付ける言語名 (.NET の定義済みカルチャ名の主なもの)。
+fn check_sort_locale(name: &str) -> Result<(), EmueraError> {
+    let lang = name.split(['-', '_']).next().unwrap_or_default();
+    let valid = !lang.is_empty() && lang.len() <= 3 && lang.chars().all(|c| c.is_ascii_alphabetic());
+    if valid {
+        Ok(())
+    } else {
+        Err(EmueraError::code(format!(
+            "ARRAYSORTLOCALEの第2引数 \"{name}\" は使用できる言語名ではありません（例: \"ja-JP\"、\"zh-CN\"）"
+        )))
+    }
+}
+
+/// 照合順の近似 (.NET `CompareInfo.Compare(IgnoreKanaType | IgnoreWidth)`、同順なら序数比較)。
+/// カタカナはひらがなに、全角英数は半角にそろえ、濁点・半濁点の有無は清音の次に比べる。
+fn compare_locale(a: &str, b: &str) -> std::cmp::Ordering {
+    let (pa, sa) = collation_key(a);
+    let (pb, sb) = collation_key(b);
+    pa.cmp(&pb).then_with(|| sa.cmp(&sb)).then_with(|| a.encode_utf16().cmp(b.encode_utf16()))
+}
+
+fn collation_key(s: &str) -> (Vec<u32>, Vec<u8>) {
+    let mut primary = Vec::with_capacity(s.len());
+    let mut secondary = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let mut c = c as u32;
+        // 全角英数・記号 → 半角
+        if (0xFF01..=0xFF5E).contains(&c) {
+            c -= 0xFEE0;
+        }
+        // 英字は大文字小文字を区別しない (小文字が先)
+        if (b'A' as u32..=b'Z' as u32).contains(&c) {
+            c += 0x20;
+        }
+        // カタカナ → ひらがな
+        if (0x30A1..=0x30F6).contains(&c) {
+            c -= 0x60;
+        }
+        // 濁音・半濁音 → 清音 + 区別
+        let (base, mark) = match c {
+            0x304C..=0x3062 if (c - 0x304B) % 2 == 1 => (c - 1, 1),
+            0x3065..=0x3069 if (c - 0x3064) % 2 == 1 => (c - 1, 1),
+            0x3070..=0x307D => match (c - 0x306F) % 3 { 1 => (c - 1, 1), 2 => (c - 2, 2), _ => (c, 0) },
+            0x3094 => (0x3046, 1),
+            _ => (c, 0),
+        };
+        primary.push(base);
+        secondary.push(mark);
+    }
+    (primary, secondary)
+}
+
 fn compare(a: &Value, b: &Value, order: SortOrder) -> std::cmp::Ordering {
     let cmp = match (a, b) {
         (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -300,7 +352,7 @@ pub(crate) fn exec_chara_or_array_instruction(
                 sort_characters(env, sort_key.as_ref(), *order)?;
             }
         }
-        VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYCOPY | SPLIT | HTML_TAGSPLIT => array(env, arg)?,
+        VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYSORTLOCALE | MATCHALL | ARRAYCOPY | SPLIT | HTML_TAGSPLIT => array(env, arg)?,
         _ => return Err(EmueraError::code("Expected a character or array instruction")),
     }
     Ok(StepResult::Continue)
@@ -417,16 +469,70 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             values.resize(len - bounds.start, dst.default_value());
             dst.write_row(env, start, values)?;
         }
-        ArraySort { var, order, start, count } => {
+        ArraySort { var, order, start, count, locale } => {
             let dst = Operand::resolve(env, var)?;
-            let (start, count) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+            let (start, count, locale) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
                 start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
                 count.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+                locale.as_ref().map(|e| eval_str(e, ctx)).transpose()?,
             )))?;
+            if let Some(name) = &locale {
+                check_sort_locale(name)?;
+            }
             let bounds = range(start, count, dst.row_len(env)?)?;
             let mut values = bounds.map(|i| dst.read_at(env, &dst.row_at(i))).collect::<Result<Vec<_>, _>>()?;
-            values.sort_by(|a, b| compare(a, b, *order));
+            if locale.is_some() {
+                values.sort_by(|a, b| {
+                    let cmp = match (a, b) {
+                        (Value::Str(a), Value::Str(b)) => compare_locale(a, b),
+                        _ => compare(a, b, SortOrder::Ascending),
+                    };
+                    if *order == SortOrder::Descending { cmp.reverse() } else { cmp }
+                });
+            } else {
+                values.sort_by(|a, b| compare(a, b, *order));
+            }
             dst.write_row(env, start, values)?;
+        }
+        MatchAll { var, index, value, start, end } => {
+            let op = Operand::resolve(env, var)?;
+            let (value, start, end) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                emuera_script::eval_expr(value, ctx)?,
+                start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
+                end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+            )))?;
+            // キャラクタ変数はキャラ番号を、それ以外は配列の添字を走査する。
+            let total = if op.var.is_chara { env.vars.characters.len() } else { op.row_len(env)? } as i64;
+            let end = end.unwrap_or(total);
+            if start < 0 || end < 0 {
+                return Err(EmueraError::code("検索範囲に負の値が渡されました"));
+            }
+            if start > end {
+                return Err(EmueraError::code("検索範囲の指定が不正です"));
+            }
+            if end > total {
+                return Err(EmueraError::code("検索範囲が変数のサイズを超えています"));
+            }
+            let mut indices = op.indices.clone();
+            if op.var.is_chara && indices.len() > 1 {
+                indices[1] = index.unwrap_or(0);
+            }
+            let mut found = vec![0];
+            for i in start..end {
+                if op.var.is_chara {
+                    indices[0] = i;
+                } else if let Some(last) = indices.last_mut() {
+                    *last = i;
+                }
+                if op.read_at(env, &indices)? == value {
+                    found.push(i);
+                }
+            }
+            let count = found.len() as i64 - 1;
+            found[0] = count;
+            // RESULT に入りきらない分は件数だけ数える。
+            env.vars.set_result_x(&found);
+            env.vars.set_result(count);
         }
         ArrayCopy { src, dst } => {
             let (src, dst) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_str(src, ctx)?, eval_str(dst, ctx)?)))?;

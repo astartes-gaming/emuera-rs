@@ -164,6 +164,18 @@ pub enum InstructionArg {
         order: SortOrder,
         start: Option<Expr>,
         count: Option<Expr>,
+        /// ARRAYSORTLOCALE の言語名 ("ja-JP" など)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<Expr>,
+    },
+    /// Emuera.NET (VVII) MATCHALL: `var(, 要素番号), 値(, 開始, 終了)`。
+    MatchAll {
+        var: VariableRef,
+        /// 1 次元キャラクタ変数の要素番号 (キャラ番号を走査する)。
+        index: Option<i64>,
+        value: Expr,
+        start: Option<Expr>,
+        end: Option<Expr>,
     },
     ArrayCopy {
         src: Expr,

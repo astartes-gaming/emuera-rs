@@ -225,6 +225,29 @@ QUIT
 }
 
 #[test]
+fn begin_inside_show_shop_is_allowed_like_em_ee() {
+    // erablue: @SHOW_SHOP → CALL TRAIN_MAIN → ... → BEGIN ABLUP. EM+EE forces plain BEGIN.
+    let (_root, _saves, mut process) = fixture(
+        r"
+@EVENTFIRST
+BEGIN SHOP
+@SHOW_SHOP
+CALL NESTED
+@NESTED
+BEGIN TURNEND
+@EVENTTURNEND
+FLAG:0 = 7
+QUIT
+",
+        "",
+        false,
+    );
+    wait(&mut process, InputResponse::Int(0));
+    quit(&mut process);
+    assert_eq!(flags(&process, 1), [7]);
+}
+
+#[test]
 fn calls_jumps_conditionals_and_loops() {
     let (_root, _saves, mut process) = fixture(
         r#"
@@ -1767,11 +1790,30 @@ SIF FLAG:0 != 5
 VARS QUESTION = "answer"
 VARI ANSWER = 42
 VARI INTEGER, 3
-REPEAT 4
+REPEAT 3
     INTEGER:COUNT = COUNT * 14
 REND
-SIF QUESTION != "answer" || ANSWER != 42 || INTEGER:3 != 42
+SIF QUESTION != "answer" || ANSWER != 42 || INTEGER:2 != 28 || VARSIZE("INTEGER") != 3
     THROW VARI/VARS
+REPEAT 2
+    VARI RUNTIME_INIT = ANSWER + COUNT
+    SIF RUNTIME_INIT != 42 + COUNT
+        THROW VARI initializer is evaluated at runtime
+    RUNTIME_INIT += 100
+REND
+IF ANSWER
+    VARS SAME_NAME = "a\b"
+ELSE
+    VARS SAME_NAME = "x"
+ENDIF
+SIF SAME_NAME != "a\\b"
+    THROW VARS redeclaration in another branch
+VARS EMPTY_INIT =
+SIF EMPTY_INIT != ""
+    THROW VARS without a value
+VARI ZERO_INIT
+SIF ZERO_INIT != 0
+    THROW VARI without a value
 UPDATECHECK
 SIF RESULT != 3
     THROW UPDATECHECK offline result
@@ -1790,6 +1832,90 @@ RETURNF 0
     quit(&mut process);
     assert_eq!(flags(&process, 2), [5, 1]);
     assert!(process.restart_requested(), "QUIT_AND_RESTART asks the host to reboot");
+}
+
+#[test]
+fn emuera_net_vvii_instructions_and_functions() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+#DIMS NAMES, 5
+#DIM NUMS, 6
+NAMES:0 = カキ
+NAMES:1 = あか
+NAMES:2 = がっこう
+NAMES:3 = いぬ
+NAMES:4 = かき
+ARRAYSORTLOCALE NAMES, "ja-JP", FORWARD, 0, 5
+SIF NAMES:0 != "あか" || NAMES:1 != "いぬ" || NAMES:2 != "かき" || NAMES:3 != "カキ" || NAMES:4 != "がっこう"
+    THROW ARRAYSORTLOCALE %NAMES:0%,%NAMES:1%,%NAMES:2%,%NAMES:3%,%NAMES:4%
+ARRAYSORTLOCALE NAMES, "ja-JP", BACK
+SIF NAMES:0 != "がっこう"
+    THROW ARRAYSORTLOCALE BACK
+NUMS:1 = 7
+NUMS:4 = 7
+NUMS:5 = 7
+MATCHALL NUMS, 7
+SIF RESULT != 3 || RESULT:1 != 1 || RESULT:2 != 4 || RESULT:3 != 5
+    THROW MATCHALL {RESULT}
+MATCHALL NUMS, 7, 2, 5
+SIF RESULT != 1 || RESULT:1 != 4
+    THROW MATCHALL range
+CALL SIZE_OF_REF(NAMES)
+SIF RESULT != 5
+    THROW VARSIZE on a REF argument
+VARSIZE NUMS
+SIF RESULT != 6
+    THROW VARSIZE
+ENCODETOUNI %NAMES:4%あ
+SIF RESULT != 3 || RESULT:1 != 0x3042 || RESULT:3 != 0x3042
+    THROW ENCODETOUNI takes a FORM string
+SIF GETCSVNOBYNAME("Guest") != 1 || GETCSVNOBYNAME("None") != -1
+    THROW GETCSVNOBYNAME
+SIF HASH_XXH32("abc") != 0x32D153FF
+    THROW HASH_XXH32
+QUIT
+@SIZE_OF_REF(ARR)
+#DIMS REF ARR, 0
+VARSIZE ARR
+RETURN RESULT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn arraymsort_sorts_function_private_arrays() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+CALL SORT_PRIVATE
+QUIT
+@SORT_PRIVATE
+#DIM KEYS, 5
+#DIM VALS, 5
+#DIMS LABELS, 5
+KEYS:0 = -3
+KEYS:1 = -1
+KEYS:2 = -2
+VALS:0 = 30
+VALS:1 = 10
+VALS:2 = 20
+LABELS:0 = c
+LABELS:1 = a
+LABELS:2 = b
+ARRAYMSORT KEYS, VALS, LABELS
+SIF KEYS:0 != -3 || KEYS:1 != -2 || KEYS:2 != -1
+    THROW keys {KEYS:0},{KEYS:1},{KEYS:2}
+SIF VALS:0 != 30 || VALS:1 != 20 || VALS:2 != 10
+    THROW vals {VALS:0},{VALS:1},{VALS:2}
+SIF LABELS:0 != "c" || LABELS:1 != "b" || LABELS:2 != "a"
+    THROW labels %LABELS:0%,%LABELS:1%,%LABELS:2%
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
 }
 
 #[test]

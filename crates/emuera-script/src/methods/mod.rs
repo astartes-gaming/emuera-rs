@@ -45,6 +45,10 @@ pub fn check_builtin_args(
         | BuiltinMethodId::FindChara
         | BuiltinMethodId::FindLastChara
         | BuiltinMethodId::ExistCsv
+        | BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName
         | BuiltinMethodId::VarSize
         | BuiltinMethodId::FindElement
         | BuiltinMethodId::FindLastElement
@@ -103,6 +107,7 @@ pub fn check_builtin_args(
         | BuiltinMethodId::IsNumeric
         | BuiltinMethodId::Escape
         | BuiltinMethodId::EncodeToUni
+        | BuiltinMethodId::HashXxh32
         | BuiltinMethodId::CharAtU
         | BuiltinMethodId::StrForm
         | BuiltinMethodId::StrJoin
@@ -159,6 +164,10 @@ pub fn eval_builtin(
         | BuiltinMethodId::FindChara
         | BuiltinMethodId::FindLastChara
         | BuiltinMethodId::ExistCsv
+        | BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName
         | BuiltinMethodId::VarSize
         | BuiltinMethodId::FindElement
         | BuiltinMethodId::FindLastElement
@@ -217,6 +226,7 @@ pub fn eval_builtin(
         | BuiltinMethodId::IsNumeric
         | BuiltinMethodId::Escape
         | BuiltinMethodId::EncodeToUni
+        | BuiltinMethodId::HashXxh32
         | BuiltinMethodId::CharAtU
         | BuiltinMethodId::StrForm
         | BuiltinMethodId::StrJoin

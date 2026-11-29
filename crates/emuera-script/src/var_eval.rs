@@ -1762,11 +1762,58 @@ fn permute_var_first_dim(
                 }
             }
         }
+        (VarTarget::UserPrivate(_), [_, ..]) => permute_first_dim_generic(var, perm, &lens, ctx)?,
         _ => {
             return Err(EmueraError::exe(format!(
                 "ARRAYMSORT非対応の変数です: {}",
                 var.name
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Element-wise first-dimension permutation through the generic getters/setters
+/// (used for function-private `#DIM` arrays, whose storage lives in the invoker).
+fn permute_first_dim_generic(
+    var: &VariableRef,
+    perm: &[usize],
+    lens: &[usize],
+    ctx: &mut EvalContext<'_>,
+) -> Result<(), EmueraError> {
+    let stride: usize = lens[1..].iter().product();
+    let index_of = |row: usize, flat: usize| -> Vec<i64> {
+        let mut idx = vec![row as i64; lens.len()];
+        let mut rest = flat;
+        for d in (1..lens.len()).rev() {
+            idx[d] = (rest % lens[d]) as i64;
+            rest /= lens[d];
+        }
+        idx
+    };
+    let is_int = var.value_type == crate::value::ValueType::Int;
+    let mut ints = Vec::new();
+    let mut strs = Vec::new();
+    for &src in perm {
+        for flat in 0..stride {
+            let idx = index_of(src, flat);
+            if is_int {
+                ints.push(get_var_int_at(var, &idx, ctx)?);
+            } else {
+                strs.push(get_var_str_at(var, &idx, ctx)?);
+            }
+        }
+    }
+    let mut ints = ints.into_iter();
+    let mut strs = strs.into_iter();
+    for dst in 0..perm.len() {
+        for flat in 0..stride {
+            let idx = index_of(dst, flat);
+            if is_int {
+                set_var_int_at(var, &idx, ints.next().unwrap_or_default(), ctx)?;
+            } else {
+                set_var_str_at(var, &idx, strs.next().unwrap_or_default(), ctx)?;
+            }
         }
     }
     Ok(())

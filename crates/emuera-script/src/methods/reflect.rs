@@ -230,27 +230,33 @@ fn enum_files_at(dir: &Path, pattern: &str, recursive: bool, root: &Path, out: &
 }
 
 fn filter_names(names: Vec<String>, keyword: &str, id: M) -> Vec<String> {
-    names
-        .into_iter()
-        .filter(|n| match id {
-            M::EnumFuncBeginsWith | M::EnumVarBeginsWith | M::EnumMacroBeginsWith => n.starts_with(keyword),
-            M::EnumFuncEndsWith | M::EnumVarEndsWith | M::EnumMacroEndsWith => n.ends_with(keyword),
-            _ => n.contains(keyword),
-        })
-        .collect()
+    let key = keyword.to_uppercase();
+    names.into_iter().filter(|n| name_matches(n, &key, id)).collect()
 }
 
 /// [`filter_names`] の借用版: 一致した名前だけを複製する。
 fn filter_name_refs(names: &[String], keyword: &str, id: M) -> Vec<String> {
-    names
-        .iter()
-        .filter(|n| match id {
-            M::EnumFuncBeginsWith | M::EnumVarBeginsWith | M::EnumMacroBeginsWith => n.starts_with(keyword),
-            M::EnumFuncEndsWith | M::EnumVarEndsWith | M::EnumMacroEndsWith => n.ends_with(keyword),
-            _ => n.contains(keyword),
-        })
-        .cloned()
-        .collect()
+    let key = keyword.to_uppercase();
+    names.iter().filter(|n| name_matches(n, &key, id)).cloned().collect()
+}
+
+/// EM+EE `EnumNameMethod`: both sides are compared upper-cased (`ToUpper()`), and an empty
+/// keyword matches nothing. `upper_key` must already be upper-cased.
+fn name_matches(name: &str, upper_key: &str, id: M) -> bool {
+    if upper_key.is_empty() {
+        return false;
+    }
+    match id {
+        M::EnumFuncBeginsWith | M::EnumVarBeginsWith | M::EnumMacroBeginsWith => {
+            let mut upper = name.chars().flat_map(char::to_uppercase);
+            upper_key.chars().all(|k| upper.next() == Some(k))
+        }
+        M::EnumFuncEndsWith | M::EnumVarEndsWith | M::EnumMacroEndsWith => {
+            let mut upper = name.chars().rev().flat_map(|c| c.to_uppercase().rev());
+            upper_key.chars().rev().all(|k| upper.next() == Some(k))
+        }
+        _ => name.to_uppercase().contains(upper_key),
+    }
 }
 
 fn return_list(names: &[String], ctx: &mut EvalContext<'_>) -> Value {
@@ -650,7 +656,16 @@ fn array_msort_ex(args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<i6
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard_match;
+    use super::{M, filter_names, wildcard_match};
+
+    #[test]
+    fn enum_name_filters_ignore_case_like_em_ee() {
+        let names = || vec!["RINGオプション_Lv1_攻撃力_30".to_string(), "ring_lv2_x".to_string(), "OTHER_LV1".to_string()];
+        assert_eq!(filter_names(names(), "RINGオプション_LV1_", M::EnumFuncBeginsWith), ["RINGオプション_Lv1_攻撃力_30"]);
+        assert_eq!(filter_names(names(), "_lv1", M::EnumFuncEndsWith), ["OTHER_LV1"]);
+        assert_eq!(filter_names(names(), "LV", M::EnumFuncWith).len(), 3);
+        assert!(filter_names(names(), "", M::EnumFuncWith).is_empty());
+    }
 
     #[test]
     fn wildcard_matching_is_case_insensitive_with_star_and_question() {
