@@ -264,7 +264,7 @@ pub fn parse_line(
         while matches!(st.current(), ' ' | '\t') {
             st.shift_next();
         }
-    } else if st.current_equal_to(";!;") {
+    } else if st.current_equal_to(";!;") || st.current_equal_to(";^;") {
         st.jump(3);
         while matches!(st.current(), ' ' | '\t') {
             st.shift_next();
@@ -321,7 +321,9 @@ pub fn parse_line(
     }
 
     let cmd_upper = cmd.to_ascii_uppercase();
-    if let Some(code) = FunctionCode::lookup(&cmd_upper) {
+    if let Some(code) = FunctionCode::lookup(&cmd_upper)
+        && (!code.is_llm_opt_in() || idents.llm_enabled())
+    {
         let sep = st.current();
         match sep {
             '\0' | '\n' => {

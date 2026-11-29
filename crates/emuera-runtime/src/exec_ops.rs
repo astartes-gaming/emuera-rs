@@ -2,6 +2,8 @@
 
 use crate::chara_ops::{self, Operand};
 use crate::console::InputType;
+use crate::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmStatus, CompactJsonSchema};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::process::{ExecEnv, StepResult};
 use crate::state::PendingScriptInput;
 use emuera_core::{EmueraError, OperatorCode, ScriptPosition, Sfmt19937};
@@ -28,6 +30,7 @@ fn text(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<String, EmueraErr
         RawStr(s) => Ok(s.clone()),
         StrForm(form) => eval_str_form(form, ctx),
         Str(expr) | Int(expr) => Ok(display(eval_expr(expr, ctx)?)),
+        PrintImg { srcs, .. } if !srcs.is_empty() => Ok(display(eval_expr(&srcs[0], ctx)?)),
         OptStr(Some(expr)) => Ok(display(eval_expr(expr, ctx)?)),
         OptStr(None) | Void => Ok(String::new()),
         PrintV(items) => {
@@ -62,6 +65,9 @@ pub(crate) fn exec_non_flow_instruction(
     use FunctionCode::*;
     let pos = position(env);
     match code {
+        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH => {
+            return exec_llm(env, code, arg);
+        }
         PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
         | PRINTFORM | PRINTFORML | PRINTFORMW | PRINTFORMS | PRINTFORMSL | PRINTFORMSW
         | PRINTK | PRINTKL | PRINTKW | PRINTVK | PRINTVKL | PRINTVKW | PRINTSK | PRINTSKL
@@ -107,7 +113,61 @@ pub(crate) fn exec_non_flow_instruction(
                 return env.request_script_input(req, PendingScriptInput::Wait);
             }
         }
-        PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC | HTML_PRINT | PRINT_IMG | PRINT_RECT
+        PRINTN | PRINTVN | PRINTSN | PRINTFORMN | PRINTFORMSN => {
+            if env.state.skip_print() {
+                return Ok(StepResult::Continue);
+            }
+            let value = print_text(env, arg, code == PRINTFORMSN)?;
+            env.console.emit_set_use_user_style(true);
+            env.console.emit_set_use_set_color_style(true);
+            env.console.emit_print(&value);
+            let mut req = env.new_request(InputType::EnterKey);
+            req.flush_before_wait = false;
+            return env.request_script_input(req, PendingScriptInput::Wait);
+        }
+        SKIPLOG => {
+            let skip = ints(env, arg)?.first().copied().unwrap_or(0) != 0;
+            env.console.emit_set_messkip(skip);
+        }
+        HTML_PRINT_ISLAND_CLEAR => env.console.emit_clear_html_island(),
+        TOOLTIP_SETFONT => {
+            let name = text(env, arg)?;
+            env.console.emit_set_tooltip_font(&name);
+        }
+        TOOLTIP_SETFONTSIZE => {
+            let size = ints(env, arg)?.first().copied().unwrap_or(0);
+            let size = i32::try_from(size).ok().filter(|size| *size > 0)
+                .ok_or_else(|| EmueraError::code("TOOLTIP_SETFONTSIZE requires a positive i32"))?;
+            env.console.emit_set_tooltip_font_size(size);
+        }
+        TOOLTIP_CUSTOM | TOOLTIP_FORMAT | TOOLTIP_IMG => {
+            let value = ints(env, arg)?.first().copied().unwrap_or(0);
+            match code {
+                TOOLTIP_CUSTOM => env.console.emit_set_tooltip_custom(value != 0),
+                TOOLTIP_FORMAT => env.console.emit_set_tooltip_format(value.clamp(0, 2) as i32),
+                _ => env.console.emit_set_tooltip_img(value != 0),
+            }
+        }
+        SETBGIMAGE | REMOVEBGIMAGE => {
+            let InstructionArg::BgImage { sprite, depth, opacity } = arg else {
+                return Err(EmueraError::exe("Missing background image arguments"));
+            };
+            let name = env.with_eval_ctx(pos.clone(), |ctx| emuera_script::eval_str(sprite, ctx))?;
+            if code == REMOVEBGIMAGE {
+                env.console.emit_remove_bg_image(&name);
+            } else {
+                let (depth, opacity) = env.with_eval_ctx(pos, |ctx| {
+                    let depth = depth.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0);
+                    let opacity = opacity.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(255);
+                    Ok::<_, EmueraError>((depth, opacity))
+                })?;
+                if !name.is_empty() && env.contents.sprite_base_size(&name).is_some() {
+                    env.console.emit_add_bg_image(&name, depth, opacity.clamp(0, 255) as f32 / 255.0);
+                }
+            }
+        }
+        CLEARBGIMAGE => env.console.emit_clear_bg_image(),
+        PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC | HTML_PRINT | HTML_PRINT_ISLAND | PRINT_IMG | PRINT_RECT
         | PRINT_SPACE | DRAWLINE | DRAWLINEFORM | CUSTOMDRAWLINE | BAR | BARL | PRINT_ABL | PRINT_TALENT
         | PRINT_MARK | PRINT_EXP | PRINT_PALAM | PRINT_ITEM | PRINT_SHOPITEM | REUSELASTLINE => {
             if !env.state.skip_print() {
@@ -117,11 +177,54 @@ pub(crate) fn exec_non_flow_instruction(
         Null => {}
         Method => {
             if let InstructionArg::MethodExpr(expr) = arg {
-                env.with_eval_ctx(pos, |ctx| eval_expr(expr, ctx))?;
+                // C# METHOD_Instruction: an expression method called as a statement
+                // stores its return value in RESULT (Int) or RESULTS (Str).
+                match env.with_eval_ctx(pos, |ctx| eval_expr(expr, ctx))? {
+                    Value::Int(v) => env.vars.set_result(v),
+                    Value::Str(s) => env.vars.set_results(s),
+                }
             }
         }
+        DT_COLUMN_OPTIONS => {
+            use emuera_data::em_ext::datatable::DtCell;
+            use emuera_script::instruction::DtColumnOption;
+            let InstructionArg::DtColumnOptions { dt, column, options } = arg else {
+                return Err(EmueraError::exe("Missing DT_COLUMN_OPTIONS arguments"));
+            };
+            env.with_eval_ctx(pos, |ctx| {
+                let name = emuera_script::eval_str(dt, ctx)?;
+                let column = emuera_script::eval_str(column, ctx)?;
+                let has_column = ctx.vars.em_ext.data_tables.get(&name)
+                    .is_some_and(|table| table.column_type_int(&column).is_some());
+                if !has_column {
+                    ctx.vars.set_result(0);
+                    return Ok(());
+                }
+                if column.eq_ignore_ascii_case("id") {
+                    return Err(EmueraError::code("DTCanNotEditIdColumn"));
+                }
+                for (option, expr) in options {
+                    match option {
+                        DtColumnOption::Default => {
+                            let value = match eval_expr(expr, ctx)? {
+                                Value::Int(n) => DtCell::Int(n),
+                                Value::Str(s) => DtCell::Str(s),
+                            };
+                            let Some(table) = ctx.vars.em_ext.data_tables.get_mut(&name) else {
+                                ctx.vars.set_result(0);
+                                return Ok(());
+                            };
+                            table.set_column_default(&column, value)
+                                .map_err(|err| EmueraError::code(err.to_string()))?;
+                        }
+                    }
+                }
+                ctx.vars.set_result(1);
+                Ok(())
+            })?;
+        }
         Set | TIMES | SWAP | SETBIT | CLEARBIT | INVERTBIT | POWER => mutate(env, code, arg)?,
-        VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYCOPY | SPLIT
+        VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYSORTLOCALE | MATCHALL | ARRAYCOPY | SPLIT
         | HTML_TAGSPLIT | ADDCHARA | ADDSPCHARA | ADDDEFCHARA | ADDVOIDCHARA | DELCHARA
         | DELALLCHARA | PICKUPCHARA | SWAPCHARA | COPYCHARA | ADDCOPYCHARA | SORTCHARA
         | UPCHECK | CUPCHECK | RESET_STAIN => {
@@ -258,15 +361,28 @@ pub(crate) fn exec_non_flow_instruction(
             env.vars.set_savedata_text(saved);
         }
         OUTPUTLOG => {
-            let name = text(env, arg)?;
-            let file_name = if name.is_empty() {
-                "emuera.log"
-            } else {
-                crate::save_load::check_dat_filename(&name)?;
-                &name
+            let (file, hide_info) = match arg {
+                InstructionArg::StrOptInt { text: file, int: hide_info } => (file.clone(), hide_info.clone()),
+                _ => (None, None),
             };
-            let path = env.save_base_dir().join(file_name);
-            env.console.emit_output_log(&path, false, env.config)?;
+            let pos = position(env);
+            let (name, hide_info) = env.with_eval_ctx(pos, |ctx| -> Result<_, EmueraError> {
+                let name = file.as_ref().map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
+                let hide = hide_info.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0;
+                Ok((name, hide))
+            })?;
+            // EM+EE: the file name (and sub-folders) may be given; parent folders (`..`) are refused.
+            let rel = std::path::Path::new(&name);
+            if rel.is_absolute()
+                || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+            {
+                return Err(EmueraError::code(format!("OUTPUTLOG: 不正なファイル名です: {name}")));
+            }
+            let path = if name.is_empty() { env.save_base_dir().join("emuera.log") } else { env.save_base_dir().join(rel) };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            env.console.emit_output_log(&path, hide_info, env.config)?;
         }
         RANDOMIZE => {
             let seed = ints(env, arg)?.first().copied().unwrap_or(0);
@@ -344,8 +460,47 @@ pub(crate) fn exec_non_flow_instruction(
         | THROW | SAVEGAME | LOADGAME | SAVEDATA | LOADDATA | DELDATA | SAVEGLOBAL | LOADGLOBAL
         | SAVECHARA | LOADCHARA | RESETDATA | RESETGLOBAL | CALLTRAIN | STOPCALLTRAIN | DOTRAIN
         | INPUT | INPUTS | TINPUT | TINPUTS | ONEINPUT | ONEINPUTS | TONEINPUT | TONEINPUTS
+        | BINPUT | BINPUTS | ONEBINPUT | ONEBINPUTS | INPUTANY
         | WAIT | FORCEWAIT | WAITANYKEY | TWAIT | AWAIT | INPUTMOUSEKEY | SKIPDISP | NOSKIP
-        | ENDNOSKIP => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
+        | ENDNOSKIP | QUIT_AND_RESTART | FORCE_QUIT | FORCE_QUIT_AND_RESTART | FORCE_BEGIN | TRYCALLF
+        | TRYCALLFORMF => return Err(EmueraError::code(format!("{} requires process dispatch", code.canonical_name()))),
+        // EM+EE: the variable was registered as a DYNAMIC private `#DIM` at load time.
+        VARI | VARS => {}
+        PLAYSOUND => {
+            let (file, count) = match arg {
+                InstructionArg::StrOptInt { text, int } => (text.clone(), int.clone()),
+                _ => (None, None),
+            };
+            let pos = position(env);
+            let (file, count) = env.with_eval_ctx(pos, |ctx| -> Result<_, EmueraError> {
+                let file = file.as_ref().map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
+                let count = count.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(1);
+                Ok((file, count))
+            })?;
+            env.console.emit_sound(emuera_core::SoundCommand::PlaySound { file, count });
+        }
+        PLAYBGM => {
+            let file = text(env, arg)?;
+            env.console.emit_sound(emuera_core::SoundCommand::PlayBgm { file });
+        }
+        STOPSOUND => env.console.emit_sound(emuera_core::SoundCommand::StopSound),
+        STOPBGM => env.console.emit_sound(emuera_core::SoundCommand::StopBgm),
+        SETSOUNDVOLUME | SETBGMVOLUME => {
+            let volume = ints(env, arg)?.first().copied().unwrap_or(100).clamp(0, 100);
+            env.console.emit_sound(if code == SETSOUNDVOLUME {
+                emuera_core::SoundCommand::SoundVolume(volume)
+            } else {
+                emuera_core::SoundCommand::BgmVolume(volume)
+            });
+        }
+        BITMAP_CACHE_ENABLE => {
+            ints(env, arg)?;
+        }
+        // No network access: report "not allowed by config" (4) or "could not reach the URL" (3).
+        UPDATECHECK => env.vars.set_result(if env.config.forbid_update_check { 4 } else { 3 }),
+        CALLSHARP => {
+            return Err(EmueraError::code("CALLSHARP(.NETプラグイン呼び出し)はemuera-rsでは使用できません"));
+        }
     }
     Ok(StepResult::Continue)
 }
@@ -372,17 +527,46 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 ),
             }
         }
-        (HTML_PRINT, InstructionArg::HtmlPrint { html, no_newline }) => {
+        (HTML_PRINT | HTML_PRINT_ISLAND, InstructionArg::HtmlPrint { html, no_newline }) => {
             let (html, no_newline) = env.with_eval_ctx(position(env), |ctx| {
                 Ok::<_, EmueraError>((emuera_script::eval_str(html, ctx)?, no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
             })?;
             let contents = &*env.contents;
             match &mut env.console {
+                crate::console::ExecConsole::Runtime(console) if code == HTML_PRINT_ISLAND =>
+                    console.print_html_island_with_sprites(&html, no_newline, Some(&crate::console::ContentSprites(contents)))?,
+                crate::console::ExecConsole::Query(console) if code == HTML_PRINT_ISLAND =>
+                    console.emit_print_html_island(&html, no_newline, Some(&|name| contents.sprite_base_size(name)))?,
                 crate::console::ExecConsole::Runtime(console) => console.print_html_with_sprites(
                     &html, no_newline, Some(&crate::console::ContentSprites(contents)),
                 )?,
                 crate::console::ExecConsole::Query(console) => console.emit_print_html_with_lookup(
                     &html, no_newline, Some(&|s| contents.sprite_base_size(s)),
+                )?,
+            }
+        }
+        (PRINT_IMG, InstructionArg::PrintImg { srcs, dims }) if srcs.len() > 1 || !dims.is_empty() => {
+            // EM+EE 拡張形式は HTML_PRINT の <img> タグと等価 (改行しない)。
+            let (srcs, dims) = env.with_eval_ctx(position(env), |ctx| {
+                let srcs = srcs.iter().map(|e| emuera_script::eval_str(e, ctx)).collect::<Result<Vec<_>, _>>()?;
+                let dims = dims.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, EmueraError>((srcs, dims))
+            })?;
+            let mut html = String::from("<img");
+            for (attr, value) in ["src", "srcb", "srcm"].iter().zip(&srcs) {
+                html.push_str(&format!(" {attr}='{}'", emuera_console::html::escape(value)));
+            }
+            for (attr, value) in ["width", "height", "ypos"].iter().zip(&dims) {
+                html.push_str(&format!(" {attr}='{value}'"));
+            }
+            html.push('>');
+            let contents = &*env.contents;
+            match &mut env.console {
+                crate::console::ExecConsole::Runtime(console) => console.print_html_with_sprites(
+                    &html, true, Some(&crate::console::ContentSprites(contents)),
+                )?,
+                crate::console::ExecConsole::Query(console) => console.emit_print_html_with_lookup(
+                    &html, true, Some(&|s| contents.sprite_base_size(s)),
                 )?,
             }
         }
@@ -500,10 +684,112 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
     Ok(())
 }
 
+fn exec_llm(
+    env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg,
+) -> Result<StepResult, EmueraError> {
+    use emuera_script::eval_str;
+    if env.in_method {
+        return Err(EmueraError::code("LLM instructions cannot run inside #FUNCTION"));
+    }
+    let pos = position(env);
+    let kind = match (code, arg) {
+        (FunctionCode::LLM_CANCEL, InstructionArg::Void) => {
+            env.llm.pending = None;
+            env.llm.last_error = "cancelled".into();
+            env.vars.set_result(AsyncLlmStatus::Cancelled as i64);
+            return Ok(StepResult::Continue);
+        }
+        (FunctionCode::LLM_MEM_ADD, InstructionArg::LlmMemAdd { key, text, importance }) => {
+            let (key, text, importance) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                eval_str(key, ctx)?,
+                eval_str(text, ctx)?,
+                importance.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0),
+            )))?;
+            let added = env.llm.memory.remember(key, text, importance);
+            env.vars.set_result(i64::from(added));
+            return Ok(StepResult::Continue);
+        }
+        (FunctionCode::LLM_MEM_SEARCH, InstructionArg::LlmMemSearch { query, top_k, scope }) => {
+            let (query, top_k, scope) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                eval_str(query, ctx)?,
+                top_k.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(5),
+                scope.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+            )))?;
+            let top_k = top_k.max(0).min(env.vars.str_1d(VariableCode::RESULTS).len() as i64) as usize;
+            let entries = env.llm.memory.entries().iter()
+                .filter(|entry| entry.key.starts_with(&scope)).cloned().collect();
+            AsyncLlmKind::MemorySearch { query, top_k, scope, entries }
+        }
+        (FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON,
+            InstructionArg::LlmRequest { prompt, schema, system, max_tokens, profile }) => {
+            let (prompt, schema_dsl, system, max_tokens, profile) = env.with_eval_ctx(pos, |ctx| {
+                Ok::<_, EmueraError>((
+                    eval_str(prompt, ctx)?,
+                    schema.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    system.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    max_tokens.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
+                    profile.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                ))
+            })?;
+            match code {
+                FunctionCode::LLM_CHAT => AsyncLlmKind::Chat { prompt, system, max_tokens, profile },
+                FunctionCode::LLM_STREAM => AsyncLlmKind::Stream { prompt, system, max_tokens, profile },
+                _ => {
+                    let schema = match CompactJsonSchema::parse(&schema_dsl) {
+                        Ok(schema) => schema,
+                        Err(error) => {
+                            env.llm.last_error = error;
+                            env.llm.last_json.clear();
+                            env.vars.set_result(AsyncLlmStatus::SchemaError as i64);
+                            env.vars.set_results("");
+                            return Ok(StepResult::Continue);
+                        }
+                    };
+                    AsyncLlmKind::Json { prompt, schema_dsl, schema, system, max_tokens, profile }
+                }
+            }
+        }
+        _ => return Err(EmueraError::code("Invalid LLM instruction arguments")),
+    };
+    // Distinct across process replacements so stale frontend requests cannot target a rebooted game.
+    static NEXT_ASYNC_ID: AtomicU64 = AtomicU64::new(1);
+    let request_id = NEXT_ASYNC_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(StepResult::AwaitAsync(AsyncLlmRequest { request_id, kind }))
+}
+
 fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Result<(), EmueraError> {
     use InstructionArg::*;
     let pos = position(env);
     match arg {
+        Set { lhs, op, rhs, raw_str, is_array_set } if !*is_array_set && (raw_str.is_some() || rhs.len() <= 1) => {
+            // 高速経路 (C# SET_Instruction と同じ順序): 右辺を評価してから左辺の添字を評価して代入する。
+            // 1 つの評価コンテキストで済ませ、Operand::resolve による変数参照の複製を避ける。
+            // 複合代入 `X op= e` は C# と同じく `X op e` を評価して代入する (左辺の読み出し → 右辺)。
+            let (lhs, op) = (lhs, *op);
+            env.with_eval_ctx(pos, |ctx| {
+                use emuera_script::var_eval::{get_var_value, set_var_int, set_var_str};
+                let value = if let Some(form) = raw_str {
+                    Value::Str(eval_str_form(form, ctx)?)
+                } else if matches!(op, OperatorCode::Assignment | OperatorCode::AssignmentStr) {
+                    let expr = rhs.first().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
+                    eval_expr(expr, ctx)?
+                } else if matches!(op, OperatorCode::Increment | OperatorCode::Decrement) {
+                    let n = get_var_value(lhs, ctx)?.as_int()?;
+                    Value::Int(if op == OperatorCode::Increment { n.wrapping_add(1) } else { n.wrapping_sub(1) })
+                } else {
+                    let previous = get_var_value(lhs, ctx)?;
+                    let expr = rhs.first().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
+                    let value = eval_expr(expr, ctx)?;
+                    let combined = emuera_script::make_binary_expr(op, literal(previous), literal(value))?;
+                    eval_expr(&combined, ctx)?
+                };
+                match value {
+                    Value::Int(n) if lhs.value_type == emuera_script::ValueType::Int => set_var_int(lhs, n, ctx),
+                    Value::Str(s) if lhs.value_type == emuera_script::ValueType::Str => set_var_str(lhs, s, ctx),
+                    _ => Err(EmueraError::code(format!("変数{}の型と代入する値の型が一致しません", lhs.name))),
+                }
+            })?;
+        }
         Set { lhs, op, rhs, raw_str, is_array_set } => {
             let dst = Operand::resolve(env, lhs)?;
             let values = env.with_eval_ctx(pos, |ctx| {
@@ -745,12 +1031,13 @@ mod tests {
             contents: &mut emuera_content::ContentStore::default(),
             cbg: &mut emuera_content::CbgState::default(),
             cbg_events: &mut Vec::new(),
-            now_ms: 0,
+            anime_start: std::time::Instant::now(),
             state: &mut state,
             game_dir: Path::new("."),
             save_dir: None,
             debug_mode: false,
             next_request_id: &mut request_id,
+            llm: &mut crate::llm::LlmRuntimeState::default(),
             in_method: false,
         };
         let arg = InstructionArg::RawStr("message".into());

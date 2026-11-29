@@ -7,7 +7,6 @@ use emuera_core::EmueraError;
 use emuera_data::VariableCode;
 use emuera_script::{EventLabelBucket, LabelId, LineId, Program, Value, VariableRef};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 const CAN_SAVE: u32 = 0x10000;
 const CAN_BEGIN: u32 = 0x20000;
@@ -160,13 +159,18 @@ impl PrivateSlot {
 
     /// Row-major flat offset, bounds-checked per dimension.
     pub fn offset(&self, indices: &[i64]) -> Result<usize, EmueraError> {
-        if indices.len() != self.lengths.len().max(1) && !(self.lengths.is_empty() && indices.is_empty())
+        Self::offset_for(&self.lengths, indices)
+    }
+
+    /// [`Self::offset`] for a slot shape that has not been allocated yet.
+    pub fn offset_for(lengths: &[usize], indices: &[i64]) -> Result<usize, EmueraError> {
+        if indices.len() != lengths.len().max(1) && !(lengths.is_empty() && indices.is_empty())
         {
             return Err(EmueraError::code("配列変数の次元数が一致しません"));
         }
         let mut off = 0usize;
         for (i, &idx) in indices.iter().enumerate() {
-            let len = self.lengths.get(i).copied().unwrap_or(1);
+            let len = lengths.get(i).copied().unwrap_or(1);
             if idx < 0 || (idx as usize) >= len {
                 return Err(EmueraError::code(format!(
                     "配列変数の第{}引数({idx})は配列の範囲外です",
@@ -213,10 +217,13 @@ pub struct LoopRuntimeState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingScriptInput {
     Wait,
-    InputInt,
-    InputStr,
-    TInputInt { def: i64, timeout_msg: String },
-    TInputStr { def: String, timeout_msg: String },
+    InputInt { mouse: bool },
+    InputStr { mouse: bool },
+    TInputInt { def: i64, timeout_msg: String, mouse: bool },
+    TInputStr { def: String, timeout_msg: String, mouse: bool },
+    BInputInt { mouse: bool },
+    BInputStr { mouse: bool },
+    InputAny,
     MouseKey,
     System,
 }
@@ -306,14 +313,14 @@ pub struct CallFrame {
     pub event: Option<EventCursor>,
     /// Key used for `LOCAL` / `ARG` storage (`VariableData::local_ints`).
     pub local_key: String,
-    pub privates: HashMap<String, PrivateSlot>,
+    pub privates: rustc_hash::FxHashMap<String, PrivateSlot>,
     /// One slot per parameter; `Some` for `REF` parameters.
     pub ref_args: Vec<Option<ResolvedRefTarget>>,
     /// Bound `REF` variables inside this frame keyed by normalized variable name.
-    pub ref_binds: HashMap<String, Option<ResolvedRefTarget>>,
+    pub ref_binds: rustc_hash::FxHashMap<String, Option<ResolvedRefTarget>>,
     pub loops: Vec<LoopRuntimeState>,
     /// Active `FOR`/`REPEAT` loop state keyed by opening line index within the label.
-    pub loop_states: HashMap<usize, LoopRuntimeState>,
+    pub loop_states: rustc_hash::FxHashMap<usize, LoopRuntimeState>,
 }
 
 impl CallFrame {
@@ -335,11 +342,11 @@ impl CallFrame {
             finished: false,
             event: None,
             local_key: local_key.into(),
-            privates: HashMap::new(),
+            privates: Default::default(),
             ref_args: Vec::new(),
-            ref_binds: HashMap::new(),
+            ref_binds: Default::default(),
             loops: Vec::new(),
-            loop_states: HashMap::new(),
+            loop_states: Default::default(),
         }
     }
 
@@ -396,9 +403,44 @@ pub struct SavedProcessState {
     pub current_min: usize,
 }
 
+/// 関数の STATIC プライベート変数 (ラベル → 正規化名 → スロット)。
+/// 以前は `(LabelId, String)` をキーにしていたため、読み書きのたびに名前の String を作っていた。
+/// 2 段のマップにして `&str` のまま引けるようにする。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StaticPrivates(rustc_hash::FxHashMap<LabelId, rustc_hash::FxHashMap<String, PrivateSlot>>);
+
+impl StaticPrivates {
+    pub fn get(&self, label: LabelId, name: &str) -> Option<&PrivateSlot> {
+        self.0.get(&label)?.get(name)
+    }
+
+    pub fn get_mut(&mut self, label: LabelId, name: &str) -> Option<&mut PrivateSlot> {
+        self.0.get_mut(&label)?.get_mut(name)
+    }
+
+    pub fn contains(&self, label: LabelId, name: &str) -> bool {
+        self.get(label, name).is_some()
+    }
+
+    /// `name` のスロットを返す。無ければ `make()` で作って登録する (既存なら確保しない)。
+    pub fn get_or_insert_with(&mut self, label: LabelId, name: &str, make: impl FnOnce() -> PrivateSlot) -> &mut PrivateSlot {
+        let names = self.0.entry(label).or_default();
+        if !names.contains_key(name) {
+            names.insert(name.to_owned(), make());
+        }
+        names.get_mut(name).expect("inserted above")
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Whole interpreter position state (`ProcessState`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessState {
+    /// Set by EM+EE `QUIT_AND_RESTART` / `FORCE_QUIT_AND_RESTART`: the host should reload the game.
+    pub restart_requested: bool,
     frames: Vec<CallFrame>,
     current_line: Option<LineId>,
     pub line_count: u64,
@@ -408,7 +450,7 @@ pub struct ProcessState {
     begin_type: BeginType,
     pub called_when_normal: bool,
     pub method_return: Option<Value>,
-    pub static_privates: HashMap<(LabelId, String), PrivateSlot>,
+    pub static_privates: StaticPrivates,
     pub method_stack: usize,
     pub skip_disp: bool,
     pub noskip_depth: usize,
@@ -436,6 +478,7 @@ impl Default for ProcessState {
 impl ProcessState {
     pub fn new() -> Self {
         Self {
+            restart_requested: false,
             frames: Vec::new(),
             current_line: None,
             line_count: 0,
@@ -444,7 +487,7 @@ impl ProcessState {
             begin_type: BeginType::Null,
             called_when_normal: true,
             method_return: None,
-            static_privates: HashMap::new(),
+            static_privates: Default::default(),
             method_stack: 0,
             skip_disp: false,
             noskip_depth: 0,
@@ -580,6 +623,12 @@ impl ProcessState {
             _ => {}
         }
         self.begin_type = kind;
+        Ok(())
+    }
+
+    /// EM+EE `FORCE_BEGIN`: like `BEGIN` but without the "can BEGIN here" flow check.
+    pub fn force_begin_keyword(&mut self, keyword: &str) -> Result<(), EmueraError> {
+        self.begin_type = BeginType::from_keyword(keyword)?;
         Ok(())
     }
 

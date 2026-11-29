@@ -1,11 +1,16 @@
+mod em_args;
+mod em_dt;
+mod em_map;
+mod em_xml;
 pub mod chara;
 pub mod id;
 pub mod math;
 pub mod runtime_bridge;
+pub mod reflect;
 pub mod string;
 pub mod system;
 
-use crate::ast::Expr;
+use crate::ast::{Expr, VarTarget};
 use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::value::{EvalContext, Value, ValueType};
@@ -19,6 +24,7 @@ pub fn check_builtin_args(
     args: &[Option<Expr>],
     idents: &IdentifierDictionary,
 ) -> Result<(), EmueraError> {
+    ensure_builtin_enabled(id, idents)?;
     match id {
         BuiltinMethodId::GetChara
         | BuiltinMethodId::GetSpChara
@@ -39,6 +45,10 @@ pub fn check_builtin_args(
         | BuiltinMethodId::FindChara
         | BuiltinMethodId::FindLastChara
         | BuiltinMethodId::ExistCsv
+        | BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName
         | BuiltinMethodId::VarSize
         | BuiltinMethodId::FindElement
         | BuiltinMethodId::FindLastElement
@@ -69,6 +79,7 @@ pub fn check_builtin_args(
         | BuiltinMethodId::MinCArray
         | BuiltinMethodId::GetBit
         | BuiltinMethodId::GetNum
+        | BuiltinMethodId::ErdName
         | BuiltinMethodId::GetNumB
         | BuiltinMethodId::GetPalamLv
         | BuiltinMethodId::GetExpLv
@@ -96,6 +107,7 @@ pub fn check_builtin_args(
         | BuiltinMethodId::IsNumeric
         | BuiltinMethodId::Escape
         | BuiltinMethodId::EncodeToUni
+        | BuiltinMethodId::HashXxh32
         | BuiltinMethodId::CharAtU
         | BuiltinMethodId::StrForm
         | BuiltinMethodId::StrJoin
@@ -118,6 +130,10 @@ pub fn check_builtin_args(
         | BuiltinMethodId::SaveText
         | BuiltinMethodId::LoadText => system::check_args(id, name, args),
 
+        id if id.canonical_name().starts_with("XML_") => em_xml::check_args(id, name, args),
+        id if id.canonical_name().starts_with("MAP_") => em_map::check_args(id, name, args),
+        id if id.canonical_name().starts_with("DT_") => em_dt::check_args(id, name, args),
+        id if reflect::handles(id) => reflect::check_args(id, name, args),
         _ => runtime_bridge::check_args(id, name, args),
     }
 }
@@ -127,6 +143,7 @@ pub fn eval_builtin(
     args: &[Option<Expr>],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EmueraError> {
+    ensure_builtin_enabled(id, ctx.idents)?;
     match id {
         BuiltinMethodId::GetChara
         | BuiltinMethodId::GetSpChara
@@ -147,6 +164,10 @@ pub fn eval_builtin(
         | BuiltinMethodId::FindChara
         | BuiltinMethodId::FindLastChara
         | BuiltinMethodId::ExistCsv
+        | BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName
         | BuiltinMethodId::VarSize
         | BuiltinMethodId::FindElement
         | BuiltinMethodId::FindLastElement
@@ -177,6 +198,7 @@ pub fn eval_builtin(
         | BuiltinMethodId::MinCArray
         | BuiltinMethodId::GetBit
         | BuiltinMethodId::GetNum
+        | BuiltinMethodId::ErdName
         | BuiltinMethodId::GetNumB
         | BuiltinMethodId::GetPalamLv
         | BuiltinMethodId::GetExpLv
@@ -204,6 +226,7 @@ pub fn eval_builtin(
         | BuiltinMethodId::IsNumeric
         | BuiltinMethodId::Escape
         | BuiltinMethodId::EncodeToUni
+        | BuiltinMethodId::HashXxh32
         | BuiltinMethodId::CharAtU
         | BuiltinMethodId::StrForm
         | BuiltinMethodId::StrJoin
@@ -226,8 +249,25 @@ pub fn eval_builtin(
         | BuiltinMethodId::SaveText
         | BuiltinMethodId::LoadText => system::eval(id, args, ctx),
 
+        id if id.canonical_name().starts_with("XML_") => em_xml::eval(id, args, ctx),
+        id if id.canonical_name().starts_with("MAP_") => em_map::eval(id, args, ctx),
+        id if id.canonical_name().starts_with("DT_") => em_dt::eval(id, args, ctx),
+        id if reflect::handles(id) => reflect::eval(id, args, ctx),
         _ => runtime_bridge::eval(id, args, ctx),
     }
+}
+
+fn ensure_builtin_enabled(
+    id: BuiltinMethodId,
+    idents: &IdentifierDictionary,
+) -> Result<(), EmueraError> {
+    if id.is_llm_opt_in() && !idents.llm_enabled() {
+        return Err(EmueraError::code(format!(
+            "{}を使うには#LLM_ENABLEが必要です",
+            id.canonical_name()
+        )));
+    }
+    Ok(())
 }
 
 pub fn unique_restructure_builtin(
@@ -247,7 +287,9 @@ pub fn unique_restructure_builtin(
                 || matches!(args[1], Some(Expr::Int(_)));
             if arg0_const && arg1_const {
                 if let Some(Some(Expr::Str(name))) = args.first()
-                    && let Ok(Some(resolved)) = ctx.idents.resolve_variable(name, None, None)
+                    // Private variables (incl. `REF` parameters, whose size comes from the
+                    // bound array) are resolved at run time; EE never folds a reference.
+                    && let Ok(Some(resolved)) = ctx.idents.resolve_variable(name, None, ctx.private_var_defs)
                     && matches!(resolved, crate::ident::ResolvedVariable::UserPrivate(_))
                 {
                     return Ok(false);
@@ -256,12 +298,38 @@ pub fn unique_restructure_builtin(
             }
             Ok(false)
         }
-        BuiltinMethodId::GetNum => {
-            if let Some(Some(arg1)) = args.get_mut(1) {
-                let taken = std::mem::replace(arg1, Expr::Null);
-                *arg1 = restructure(taken, ctx)?;
+        BuiltinMethodId::GetNum | BuiltinMethodId::GetNumB | BuiltinMethodId::ErdName => {
+            let start = if id == BuiltinMethodId::GetNumB { 0 } else { 1 };
+            for arg in args.iter_mut().skip(start).flatten() {
+                let taken = std::mem::replace(arg, Expr::Null);
+                *arg = restructure(taken, ctx)?;
             }
-            Ok(matches!(args.get(1).and_then(|a| a.as_ref()), Some(Expr::Str(_))))
+            // ERH declarations are evaluated before loading ERD mappings.
+            let erd_ready = !ctx.config.use_erd
+                || ctx.private_var_defs.is_some()
+                || !ctx.constant.erd.dims.is_empty();
+            let variable_ready = match args.first().and_then(Option::as_ref) {
+                Some(Expr::Var(var)) => match var.target {
+                    VarTarget::Builtin(_) | VarTarget::Local { .. } => true,
+                    VarTarget::UserGlobal(_) | VarTarget::UserChara { .. } => erd_ready,
+                    VarTarget::UserPrivate(_) => false,
+                },
+                Some(Expr::Str(name)) if id == BuiltinMethodId::GetNumB => {
+                    use crate::ident::ResolvedVariable;
+                    match ctx.idents.resolve_variable(name, None, None)? {
+                        Some(ResolvedVariable::UserGlobal(_) | ResolvedVariable::UserChara { .. }) => erd_ready,
+                        _ => true,
+                    }
+                }
+                _ => false,
+            };
+            let key_ready = match args.get(1).and_then(Option::as_ref) {
+                Some(Expr::Int(_)) => id == BuiltinMethodId::ErdName,
+                Some(Expr::Str(_)) => id != BuiltinMethodId::ErdName,
+                _ => false,
+            };
+            let dim_ready = matches!(args.get(2).and_then(Option::as_ref), None | Some(Expr::Int(_)));
+            Ok(variable_ready && key_ready && dim_ready)
         }
         BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
             let mut is_const = if let Some(Some(Expr::Var(v))) = args.first() {
@@ -331,7 +399,8 @@ pub fn unique_restructure_builtin(
             }
             Ok(false)
         }
-        BuiltinMethodId::Match | BuiltinMethodId::CMatch | BuiltinMethodId::ArrayMSort => {
+        id if matches!(id, BuiltinMethodId::Match | BuiltinMethodId::CMatch | BuiltinMethodId::ArrayMSort | BuiltinMethodId::ArrayMSortEx)
+            || ["XML_", "MAP_", "DT_"].iter().any(|prefix| id.canonical_name().starts_with(prefix)) => {
             for arg in args.iter_mut().flatten() {
                 let taken = std::mem::replace(arg, Expr::Null);
                 *arg = restructure_var_keeping_var(taken, ctx)?;

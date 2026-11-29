@@ -1,0 +1,141 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str, header: &str, script: &str) -> Self {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("emuera-cli-{name}-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Self(root);
+        let game = fixture.game();
+        fs::create_dir_all(game.join("csv")).unwrap();
+        fs::create_dir(game.join("erb")).unwrap();
+        fs::write(game.join("csv/GAMEBASE.CSV"), "\u{feff}コード,12345\nバージョン,1000\n").unwrap();
+        fs::write(game.join("erb/test.erh"), format!("\u{feff}{header}\n")).unwrap();
+        fs::write(game.join("erb/test.erb"), format!("\u{feff}@SYSTEM_TITLE\n{script}\n")).unwrap();
+        fixture
+    }
+
+    fn game(&self) -> PathBuf {
+        self.0.join("game")
+    }
+
+    fn command(&self, name: &str) -> Command {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_emuera-cli"));
+        cli.arg(name).arg(self.game());
+        cli
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn assert_success(output: Output) {
+    assert!(output.status.success(), "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+fn read_report(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            entries.extend(tree(&path));
+        }
+        entries.push(path);
+    }
+    entries.sort();
+    entries
+}
+
+#[test]
+fn offline_playtest_isolates_save_dir_from_game_dir() {
+    let fixture = Fixture::new("offline", "", r#"
+PRINTBUTTON "選択", 7
+PRINTL
+INPUT
+PRINTFORML 入力={RESULT}
+SAVEGLOBAL
+QUIT"#);
+    let before = tree(&fixture.game());
+    let report = fixture.0.join("report.json");
+    assert_success(fixture.command("ai-playtest").args(["--offline", "--max-turns", "5", "--report"]).arg(&report).output().unwrap());
+    let report = read_report(&report);
+    assert_eq!(report["turns"], 1);
+    assert_eq!(report["inputs"], json!([7]));
+    assert_eq!(report["completed"], true);
+    assert_eq!(report["stop_reason"], "quit");
+    assert_eq!(report["errors_count"], 0);
+    assert_eq!(tree(&fixture.game()), before);
+}
+
+#[test]
+fn mock_script_exercises_opt_in_llm_and_replay_matches() {
+    let fixture = Fixture::new("mock", "#LLM_ENABLE", r#"
+LLM_CHAT "hello"
+PRINTFORML %RESULTS%
+LLM_JSON "json", "score:int(0..10); label:str(4)"
+PRINTFORML {LLM_JSON_INT("score")}:%LLM_JSON_STR("label")%
+LLM_STREAM "stream"
+LLM_MEM_SEARCH "query", 1
+PRINTBUTTON "選択", 7
+PRINTL
+INPUT
+PRINTFORML 入力={RESULT}
+QUIT"#);
+    let before = tree(&fixture.game());
+    let script = fixture.0.join("mock.json");
+    let trace = fixture.0.join("trace.json");
+    let recorded = fixture.0.join("recorded.json");
+    let replayed = fixture.0.join("replayed.json");
+    fs::write(&script, serde_json::to_vec(&json!({
+        "inputs": ["7"],
+        "responses": [
+            {"status": "ok", "text": "回答"},
+            {"status": "ok", "json": {"score": 27, "label": "abcde"}},
+            {"text": "配信"},
+            {"search_hits": ["記憶"]}
+        ]
+    })).unwrap()).unwrap();
+    assert_success(fixture.command("ai-playtest").arg("--mock-script").arg(&script)
+        .arg("--record").arg(&trace).arg("--report").arg(&recorded).output().unwrap());
+    assert_success(fixture.command("replay").arg(&trace).arg("--report").arg(&replayed).output().unwrap());
+    let recorded = read_report(&recorded);
+    assert_eq!(recorded, read_report(&replayed));
+    assert_eq!(recorded["stop_reason"], "quit");
+    assert_eq!(recorded["async_calls"], 4);
+    assert_eq!(recorded["inputs"], json!(["7"]));
+    let lines = recorded["lines"].as_array().unwrap();
+    assert!(lines.contains(&json!("回答")));
+    assert!(lines.contains(&json!("10:abcd")));
+    assert!(lines.contains(&json!("配信")));
+    assert_eq!(tree(&fixture.game()), before);
+}
+
+#[test]
+fn refuses_remote_endpoint_without_allow_remote() {
+    let fixture = Fixture::new("remote", "", "QUIT");
+    let config = fixture.0.join("llm_config.json");
+    fs::write(&config, serde_json::to_vec(&json!({
+        "base_url": "https://example.com/v1",
+        "remote_policy": "confirm_remote",
+        "enabled": true
+    })).unwrap()).unwrap();
+    let output = fixture.command("ai-playtest").arg("--llm-config").arg(&config).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Refusing remote endpoint"));
+}

@@ -1,0 +1,445 @@
+//! Persistent configuration for OpenAI-compatible LLM endpoints.
+
+use std::{collections::BTreeMap, fmt, fs, io::{self, Write}, path::Path, sync::atomic::{AtomicU64, Ordering}};
+
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+use crate::client::LlmError;
+
+pub const LLM_CONFIG_FILE_NAME: &str = "llm_config.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    #[default]
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePolicy {
+    #[default]
+    LocalOnly,
+    ConfirmRemote,
+    AllowRemote,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmProfileOverride {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+}
+
+impl fmt::Debug for LlmProfileOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmProfileOverride")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_deref().map(|key| if key.is_empty() { "" } else { "<redacted>" }))
+            .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("system_prompt", &self.system_prompt)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default = "default_temperature")]
+    pub temperature: Option<f32>,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: Option<u32>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub remote_policy: RemotePolicy,
+    #[serde(default = "default_mask_sensitive")]
+    pub mask_sensitive: bool,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, LlmProfileOverride>,
+}
+
+fn default_mask_sensitive() -> bool { true }
+
+fn default_base_url() -> String {
+    "http://localhost:1234/v1".to_owned()
+}
+
+fn default_reasoning_effort() -> Option<ReasoningEffort> {
+    Some(ReasoningEffort::None)
+}
+
+fn default_temperature() -> Option<f32> {
+    Some(0.7)
+}
+
+fn default_max_tokens() -> Option<u32> {
+    Some(512)
+}
+
+fn default_timeout_secs() -> u64 {
+    60
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_base_url(),
+            api_key: String::new(),
+            model: String::new(),
+            reasoning_effort: default_reasoning_effort(),
+            temperature: default_temperature(),
+            max_tokens: default_max_tokens(),
+            timeout_secs: default_timeout_secs(),
+            system_prompt: String::new(),
+            remote_policy: RemotePolicy::default(),
+            mask_sensitive: default_mask_sensitive(),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+impl fmt::Debug for LlmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("enabled", &self.enabled)
+            .field("remote_policy", &self.remote_policy)
+            .field("mask_sensitive", &self.mask_sensitive)
+            .field("profiles", &self.profiles)
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<redacted>" })
+            .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("system_prompt", &self.system_prompt)
+            .finish()
+    }
+}
+
+impl LlmConfig {
+    /// Parses `base_url`, verifies `http` or `https` + host, and strips trailing slashes.
+    pub fn normalized_base_url(&self) -> Result<String, LlmError> {
+        let trimmed = self.base_url.trim();
+        if trimmed.is_empty() {
+            return Err(LlmError::InvalidConfig(
+                "エンドポイントURLを指定してください".into(),
+            ));
+        }
+        let Some((_, after_scheme)) = trimmed.split_once("://") else {
+            return Err(LlmError::InvalidConfig(
+                "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
+                    .into(),
+            ));
+        };
+        if after_scheme.is_empty() || after_scheme.starts_with('/') {
+            return Err(LlmError::InvalidConfig(
+                "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
+                    .into(),
+            ));
+        }
+        let url = Url::parse(trimmed)
+            .map_err(|e| LlmError::InvalidConfig(format!("エンドポイントURLが不正です: {e}")))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.cannot_be_a_base()
+            || !url.host_str().is_some_and(|h| !h.is_empty())
+        {
+            return Err(LlmError::InvalidConfig(
+                "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
+                    .into(),
+            ));
+        }
+        Ok(trimmed.trim_end_matches('/').to_owned())
+    }
+
+    /// Returns true if `base_url` points to a local loopback address (`localhost`, `127.x`, `::1`).
+    pub fn is_loopback(&self) -> bool {
+        let Ok(normalized) = self.normalized_base_url() else {
+            return false;
+        };
+        let Ok(url) = Url::parse(&normalized) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        bare.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    pub fn validate(&self) -> Result<(), LlmError> {
+        self.validate_endpoint()?;
+        for name in self.profiles.keys() {
+            self.resolve_profile(Some(name)).validate_endpoint()?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve_profile(&self, profile: Option<&str>) -> Self {
+        let mut resolved = self.clone();
+        if let Some(overrides) = profile.and_then(|name| self.profiles.get(name)) {
+            if let Some(url) = overrides.base_url.as_ref().filter(|s| !s.trim().is_empty()) {
+                let same_origin = Url::parse(self.base_url.trim()).ok().zip(Url::parse(url.trim()).ok())
+                    .is_some_and(|(base, profile)| {
+                        base.host().is_some() && base.scheme() == profile.scheme()
+                            && base.host() == profile.host()
+                            && base.port_or_known_default() == profile.port_or_known_default()
+                    });
+                if !same_origin {
+                    resolved.api_key.clear();
+                }
+                resolved.base_url.clone_from(url);
+            }
+            if let Some(key) = overrides.api_key.as_ref().filter(|s| !s.trim().is_empty()) {
+                resolved.api_key.clone_from(key);
+            }
+            if let Some(model) = overrides.model.as_ref().filter(|s| !s.trim().is_empty()) {
+                resolved.model.clone_from(model);
+            }
+            if let Some(prompt) = &overrides.system_prompt {
+                resolved.system_prompt.clone_from(prompt);
+            }
+            resolved.reasoning_effort = overrides.reasoning_effort.or(self.reasoning_effort);
+            resolved.temperature = overrides.temperature.or(self.temperature);
+            resolved.max_tokens = overrides.max_tokens.or(self.max_tokens);
+            resolved.timeout_secs = overrides.timeout_secs.unwrap_or(self.timeout_secs);
+        }
+        resolved
+    }
+
+    fn validate_endpoint(&self) -> Result<(), LlmError> {
+        self.normalized_base_url()?;
+        if !(1..=600).contains(&self.timeout_secs) {
+            return Err(LlmError::InvalidConfig(
+                "タイムアウトは 1〜600 秒の範囲で指定してください".into(),
+            ));
+        }
+        if let Some(temp) = self.temperature
+            && (!temp.is_finite() || !(0.0..=2.0).contains(&temp))
+        {
+            return Err(LlmError::InvalidConfig(
+                "temperature は 0.0〜2.0 の範囲で指定してください".into(),
+            ));
+        }
+        if let Some(max_tok) = self.max_tokens
+            && max_tok < 1
+        {
+            return Err(LlmError::InvalidConfig(
+                "max_tokens は 1 以上で指定してください".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn load_config(path: &Path) -> Result<LlmConfig, LlmError> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<LlmConfig>(&bytes)
+            .map_err(|e| LlmError::Parse(format!("LLM設定の読み込みに失敗しました: {e}"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LlmConfig::default()),
+        Err(e) => Err(LlmError::Io(format!("LLM設定の読み込みに失敗しました: {e}"))),
+    }
+}
+
+pub fn save_config(path: &Path, config: &LlmConfig) -> Result<(), LlmError> {
+    config.validate()?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|e| LlmError::Io(format!("設定フォルダの作成に失敗しました: {e}")))?;
+    }
+    let json = serde_json::to_vec_pretty(config)
+        .map_err(|e| LlmError::Parse(format!("LLM設定の保存に失敗しました: {e}")))?;
+    let write = || -> io::Result<()> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let (temp, mut file) = loop {
+            let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp = dir.join(format!(".llm-config-{}-{nonce}.tmp", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let written = file.write_all(&json).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    };
+    write().map_err(|e| LlmError::Io(format!("LLM設定の書き込みに失敗しました: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_partial_json_deserialize() {
+        let partial: LlmConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.base_url, "http://localhost:1234/v1");
+        assert_eq!(partial.reasoning_effort, Some(ReasoningEffort::None));
+        assert_eq!(partial.timeout_secs, 60);
+        assert_eq!(partial.max_tokens, Some(512));
+    }
+
+    #[test]
+    fn url_normalization_and_loopback_detection() {
+        let cfg = LlmConfig {
+            base_url: "  http://localhost:1234/v1/// ".into(),
+            ..LlmConfig::default()
+        };
+        assert_eq!(cfg.normalized_base_url().unwrap(), "http://localhost:1234/v1");
+        assert!(cfg.is_loopback());
+
+        let ipv4 = LlmConfig {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            ..LlmConfig::default()
+        };
+        assert!(ipv4.is_loopback());
+
+        let ipv6 = LlmConfig {
+            base_url: "http://[::1]:1234/v1".into(),
+            ..LlmConfig::default()
+        };
+        assert!(ipv6.is_loopback());
+
+        let remote = LlmConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            ..LlmConfig::default()
+        };
+        assert!(!remote.is_loopback());
+        assert!(!LlmConfig { base_url: "http://x.localhost:1234/v1".into(), ..cfg }.is_loopback());
+
+        for bad in ["", "ftp://localhost:1234/v1", "localhost:1234", "http:///v1"] {
+            let invalid = LlmConfig {
+                base_url: bad.into(),
+                ..LlmConfig::default()
+            };
+            assert!(invalid.normalized_base_url().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn profile_keys_are_scoped_to_origin() {
+        let mut config = LlmConfig {
+            base_url: "https://EXAMPLE.com/v1".into(), api_key: "base-key".into(),
+            ..LlmConfig::default()
+        };
+        for (endpoint, key, expected) in [
+            ("https://other.example/v1", None, ""),
+            ("https://example.com:444/v1", Some(" "), ""),
+            ("http://example.com/v1", None, ""),
+            ("not a URL", None, ""),
+            ("https://other.example/v1", Some("profile-key"), "profile-key"),
+            ("https://example.com:443/v2", None, "base-key"),
+        ] {
+            config.profiles.insert("test".into(), LlmProfileOverride {
+                base_url: Some(endpoint.into()), api_key: key.map(str::to_owned),
+                ..LlmProfileOverride::default()
+            });
+            assert_eq!(config.resolve_profile(Some("test")).api_key, expected, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_api_key_and_validates_bounds() {
+        let cfg = LlmConfig {
+            api_key: "sk-secret-value-123".into(),
+            ..LlmConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-secret-value-123"));
+        assert!(dbg.contains("<redacted>"));
+
+        let bad_temp = LlmConfig {
+            temperature: Some(2.5),
+            ..LlmConfig::default()
+        };
+        assert!(bad_temp.validate().is_err());
+
+        let bad_timeout = LlmConfig {
+            timeout_secs: 0,
+            ..LlmConfig::default()
+        };
+        assert!(bad_timeout.validate().is_err());
+
+        let bad_tokens = LlmConfig {
+            max_tokens: Some(0),
+            ..LlmConfig::default()
+        };
+        assert!(bad_tokens.validate().is_err());
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_and_missing_returns_default() {
+        let dir = std::env::temp_dir().join(format!("emuera-llm-cfg-{}", std::process::id()));
+        let file = dir.join(LLM_CONFIG_FILE_NAME);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(load_config(&file).unwrap(), LlmConfig::default());
+
+        let cfg = LlmConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            api_key: "local-token".into(),
+            model: "gemma4-12b".into(),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            temperature: Some(0.5),
+            max_tokens: Some(256),
+            timeout_secs: 30,
+            system_prompt: "test prompt".into(),
+            ..LlmConfig::default()
+        };
+        save_config(&file, &cfg).unwrap();
+        assert_eq!(load_config(&file).unwrap(), cfg);
+        let updated = LlmConfig { model: "更新".into(), ..cfg };
+        save_config(&file, &updated).unwrap();
+        assert_eq!(load_config(&file).unwrap(), updated);
+        assert!(save_config(&dir, &updated).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

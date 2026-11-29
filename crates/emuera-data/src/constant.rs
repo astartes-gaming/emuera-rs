@@ -41,6 +41,9 @@ pub enum CsvNameTable {
     SaveStrName = 0x17,
     Global = 0x18,
     Globals = 0x19,
+    Day = 0x1A,
+    Time = 0x1B,
+    Money = 0x1C,
 }
 
 impl CsvNameTable {
@@ -71,6 +74,9 @@ impl CsvNameTable {
             VariableCode::SAVESTRNAME => Some(Self::SaveStrName),
             VariableCode::GLOBALNAME => Some(Self::Global),
             VariableCode::GLOBALSNAME => Some(Self::Globals),
+            VariableCode::DAYNAME => Some(Self::Day),
+            VariableCode::TIMENAME => Some(Self::Time),
+            VariableCode::MONEYNAME => Some(Self::Money),
             _ => None,
         }
     }
@@ -130,6 +136,104 @@ impl CharacterTemplate {
 }
 
 /// Holds CSV constant tables, array sizes, and character templates (`ConstantData.cs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ErdDimMap {
+    pub name_to_int: HashMap<String, i64>,
+    pub int_to_name: HashMap<usize, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ErdStore {
+    pub ic_variable: bool,
+    pub dims: HashMap<(String, u8), ErdDimMap>,
+    pub all_identifiers: HashSet<String>,
+}
+
+/// Extension variable IDs grouped by their persistence scope.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VarExtConfig {
+    /// IDs registered by the GLOBAL_MAPS directive.
+    pub global_maps: Vec<String>,
+    /// IDs registered by the SAVE_MAPS directive.
+    pub save_maps: Vec<String>,
+    /// IDs registered by the STATIC_MAPS directive.
+    pub static_maps: Vec<String>,
+    /// IDs registered by the GLOBAL_XMLS directive.
+    pub global_xmls: Vec<String>,
+    /// IDs registered by the SAVE_XMLS directive.
+    pub save_xmls: Vec<String>,
+    /// IDs registered by the STATIC_XMLS directive.
+    pub static_xmls: Vec<String>,
+    /// IDs registered by the GLOBAL_DTS directive.
+    pub global_dts: Vec<String>,
+    /// IDs registered by the SAVE_DTS directive.
+    pub save_dts: Vec<String>,
+    /// IDs registered by the STATIC_DTS directive.
+    pub static_dts: Vec<String>,
+}
+
+impl VarExtConfig {
+    /// Checks whether the ID belongs to the global scope.
+    pub fn is_global_map(&self, id: &str) -> bool {
+        self.global_maps.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the save scope.
+    pub fn is_save_map(&self, id: &str) -> bool {
+        self.save_maps.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the static scope.
+    pub fn is_static_map(&self, id: &str) -> bool {
+        self.static_maps.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID survives a data reset.
+    pub fn is_persistent_map(&self, id: &str) -> bool {
+        self.is_global_map(id) || self.is_static_map(id)
+    }
+
+    /// Checks whether the ID belongs to the global scope.
+    pub fn is_global_xml(&self, id: &str) -> bool {
+        self.global_xmls.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the save scope.
+    pub fn is_save_xml(&self, id: &str) -> bool {
+        self.save_xmls.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the static scope.
+    pub fn is_static_xml(&self, id: &str) -> bool {
+        self.static_xmls.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID survives a data reset.
+    pub fn is_persistent_xml(&self, id: &str) -> bool {
+        self.is_global_xml(id) || self.is_static_xml(id)
+    }
+
+    /// Checks whether the ID belongs to the global scope.
+    pub fn is_global_dt(&self, id: &str) -> bool {
+        self.global_dts.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the save scope.
+    pub fn is_save_dt(&self, id: &str) -> bool {
+        self.save_dts.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID belongs to the static scope.
+    pub fn is_static_dt(&self, id: &str) -> bool {
+        self.static_dts.iter().any(|entry| entry == id.trim())
+    }
+
+    /// Checks whether the ID survives a data reset.
+    pub fn is_persistent_dt(&self, id: &str) -> bool {
+        self.is_global_dt(id) || self.is_static_dt(id)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConstantData {
     pub max_data_list: [usize; COUNT_CSV_STRING_ARRAY_1D],
@@ -149,6 +253,14 @@ pub struct ConstantData {
     pub relation_dic: HashMap<String, i64>,
     pub item_price: Vec<i64>,
     pub character_templates: Vec<CharacterTemplate>,
+    #[serde(default)]
+    pub erd: ErdStore,
+    /// キャラ番号 → character_templates の添字 (登録順)。CSV 系関数の線形探索を避けるための遅延索引。
+    #[serde(skip)]
+    pub template_index: TemplateIndexCache,
+    /// Configured persistence scopes for extension variables.
+    #[serde(default)]
+    pub var_ext: VarExtConfig,
 }
 
 impl ConstantData {
@@ -180,6 +292,9 @@ impl ConstantData {
         max_data_list[CsvNameTable::SaveStrName as usize] = 100;
         max_data_list[CsvNameTable::Global as usize] = 1000;
         max_data_list[CsvNameTable::Globals as usize] = 100;
+        max_data_list[CsvNameTable::Day as usize] = 1000;
+        max_data_list[CsvNameTable::Time as usize] = 1000;
+        max_data_list[CsvNameTable::Money as usize] = 1000;
 
         let mut variable_int_array_length = vec![1000usize; COUNT_INTEGER_ARRAY];
         variable_int_array_length[VariableCode::FLAG.slot_index()] = 10000;
@@ -215,6 +330,7 @@ impl ConstantData {
         let item_price = vec![0i64; max_data_list[CsvNameTable::Item as usize]];
 
         Self {
+            var_ext: VarExtConfig::default(),
             max_data_list,
             variable_int_array_length,
             variable_str_array_length,
@@ -231,6 +347,8 @@ impl ConstantData {
             relation_dic: HashMap::new(),
             item_price,
             character_templates: Vec::new(),
+            erd: ErdStore::default(),
+            template_index: TemplateIndexCache::default(),
         }
     }
 
@@ -275,6 +393,9 @@ impl ConstantData {
             ("SAVESTR.CSV", CsvNameTable::SaveStrName, false),
             ("GLOBAL.CSV", CsvNameTable::Global, false),
             ("GLOBALS.CSV", CsvNameTable::Globals, false),
+            ("DAY.CSV", CsvNameTable::Day, false),
+            ("TIME.CSV", CsvNameTable::Time, false),
+            ("MONEY.CSV", CsvNameTable::Money, false),
         ];
 
         for &(filename, table, load_price) in tables {
@@ -295,7 +416,27 @@ impl ConstantData {
             }
         }
 
+        for (filename, path) in discover_files(csv_dir, "als", None, false, true)? {
+            let stem = Path::new(&filename).file_stem();
+            if let Some(&(_, table, _)) = tables.iter().find(|&&(csv_name, table, _)| {
+                table != CsvNameTable::Str
+                    && stem.is_some_and(|stem| {
+                        stem.eq_ignore_ascii_case(Path::new(csv_name).file_stem().unwrap_or_default())
+                    })
+            }) {
+                let target = table as usize;
+                read_indexed_names(
+                    &path, data.names[target].len(), true, config, diag,
+                    |index, alias, _, _| {
+                        data.name_to_int_dics[target].entry(alias.to_string()).or_insert(index);
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+
         data.load_character_data(csv_dir, config, diag)?;
+        data.load_var_ext(csv_dir, config, diag)?;
 
         for tmpl in &data.character_templates {
             if let Some(n) = &tmpl.name
@@ -321,6 +462,90 @@ impl ConstantData {
         }
 
         Ok(data)
+    }
+
+    pub fn load_erd_data(
+        &mut self,
+        csv_dir: &Path,
+        erb_dir: &Path,
+        user_vars: &[(&str, &[usize], bool)],
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        self.erd = ErdStore {
+            ic_variable: config.ic_variable,
+            ..ErdStore::default()
+        };
+        if !config.use_erd {
+            return Ok(());
+        }
+
+        let mut erd = ErdStore {
+            ic_variable: config.ic_variable,
+            ..ErdStore::default()
+        };
+        let norm = |name: &str| normalize_erd(name, config.ic_variable);
+        let var_map: HashMap<_, _> = user_vars.iter()
+            .map(|&(name, lengths, _)| (norm(name), (name, lengths)))
+            .collect();
+        for (dir, extension) in [(csv_dir, "csv"), (erb_dir, "erd")] {
+            for (rel, path) in discover_files(dir, extension, None, config.search_subdirectory, true)? {
+                let Some(stem) = Path::new(&rel).file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                let (name, dim, qualified) = match stem.rsplit_once('@') {
+                    Some((name, suffix)) => match suffix.parse::<u8>() {
+                        Ok(dim @ 1..=3) => (name, dim, true),
+                        _ => (stem, 1, false),
+                    },
+                    None => (stem, 1, false),
+                };
+                let key = norm(name);
+                let Some(&(original, lengths)) = var_map.get(&key) else {
+                    continue;
+                };
+                if (qualified && lengths.len() < 2) || (!qualified && lengths.len() != 1) {
+                    continue;
+                }
+                let Some(&length) = lengths.get(usize::from(dim - 1)) else {
+                    continue;
+                };
+
+                let dim_map = erd.dims.entry((key, dim)).or_default();
+                read_indexed_names(&path, length, false, config, diag, |index, ident, pos, diag| {
+                    let ident_key = norm(ident);
+                    if dim_map.name_to_int.contains_key(&ident_key) {
+                        let message = format!("ERD変数{original}の識別子\"{ident}\"が重複定義されています");
+                        diag.warn(message.clone(), Some(pos.clone()), WarningLevel::Error);
+                        return Err(EmueraError::code_at(message, pos));
+                    }
+                    dim_map.name_to_int.insert(ident_key.clone(), index as i64);
+                    dim_map.int_to_name.entry(index).or_insert_with(|| ident.to_string());
+                    erd.all_identifiers.insert(ident_key);
+                    Ok(())
+                })?;
+            }
+        }
+        self.erd = erd;
+        Ok(())
+    }
+
+    pub fn is_erd_defined(&self, var_name: &str, key: &str) -> bool {
+        (1..=3).any(|dim| self.erd_keyword_to_int(var_name, dim, key).is_some())
+    }
+
+    pub fn erd_keyword_to_int(&self, var_name: &str, dim: u8, key: &str) -> Option<i64> {
+        let normalize = |name: &str| normalize_erd(name, self.erd.ic_variable);
+        self.erd.dims.get(&(normalize(var_name), dim))?.name_to_int.get(&normalize(key)).copied()
+    }
+
+    pub fn erd_int_to_name(&self, var_name: &str, dim: u8, index: usize) -> Option<&str> {
+        let key = (normalize_erd(var_name, self.erd.ic_variable), dim);
+        self.erd.dims.get(&key)?.int_to_name.get(&index).map(String::as_str)
+    }
+
+    pub fn is_any_erd_identifier(&self, ident: &str) -> bool {
+        self.erd.all_identifiers.contains(&normalize_erd(ident, self.erd.ic_variable))
     }
 
     pub fn csv_name_list(&self, table: CsvNameTable) -> &[Option<String>] {
@@ -745,6 +970,9 @@ impl ConstantData {
             (VariableCode::FLAG, VariableCode::FLAGNAME),
             (VariableCode::TFLAG, VariableCode::TFLAGNAME),
             (VariableCode::GLOBAL, VariableCode::GLOBALNAME),
+            (VariableCode::DAY, VariableCode::DAYNAME),
+            (VariableCode::TIME, VariableCode::TIMENAME),
+            (VariableCode::MONEY, VariableCode::MONEYNAME),
         ];
         for (main_c, name_c) in var_int_pairs {
             Self::sync_pair(
@@ -920,6 +1148,52 @@ impl ConstantData {
         Ok(())
     }
 
+    fn load_var_ext(
+        &mut self,
+        csv_dir: &Path,
+        config: &Config,
+        diag: &mut DiagnosticSink,
+    ) -> Result<(), EmueraError> {
+        let mut files = discover_files(csv_dir, "CSV", Some("VarExt"), false, true)?;
+        files.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
+        for (name, path) in files {
+            let mut reader = EraStreamReader::open(&path, Some(&name), config.use_language, false)?;
+            while let Some(line) = reader.read_line() {
+                let line = line.trim_start_matches('\u{feff}').trim();
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                let mut tokens = line.split(',').map(str::trim);
+                let directive = tokens.next().unwrap_or_default();
+                let ids = match directive.to_ascii_uppercase().as_str() {
+                    "GLOBAL_MAPS" => &mut self.var_ext.global_maps,
+                    "SAVE_MAPS" => &mut self.var_ext.save_maps,
+                    "STATIC_MAPS" => &mut self.var_ext.static_maps,
+                    "GLOBAL_XMLS" => &mut self.var_ext.global_xmls,
+                    "SAVE_XMLS" => &mut self.var_ext.save_xmls,
+                    "STATIC_XMLS" => &mut self.var_ext.static_xmls,
+                    "GLOBAL_DTS" => &mut self.var_ext.global_dts,
+                    "SAVE_DTS" => &mut self.var_ext.save_dts,
+                    "STATIC_DTS" => &mut self.var_ext.static_dts,
+                    _ => {
+                        diag.warn(
+                            format!("Unknown VarExt directive: {directive}"),
+                            Some(ScriptPosition::new(reader.filename(), reader.line_no())),
+                            WarningLevel::Warn,
+                        );
+                        continue;
+                    }
+                };
+                for id in tokens.filter(|id| !id.is_empty()) {
+                    if !ids.iter().any(|entry| entry == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn load_character_data(
         &mut self,
         csv_dir: &Path,
@@ -950,6 +1224,7 @@ impl ConstantData {
         for tmpl in &mut self.character_templates {
             tmpl.set_sp_flag();
         }
+        self.template_index = TemplateIndexCache::default();
 
         let mut normal_map: HashMap<i64, bool> = HashMap::new();
         let mut sp_map: HashMap<i64, bool> = HashMap::new();
@@ -1056,6 +1331,7 @@ impl ConstantData {
 
         if let Some(t) = tmpl {
             self.character_templates.push(t);
+            self.template_index = TemplateIndexCache::default();
         }
         Ok(())
     }
@@ -1378,6 +1654,9 @@ impl ConstantData {
     ) -> Result<(&HashMap<String, usize>, &'static str), EmueraError> {
         let (table, err_pos, allow_index): (CsvNameTable, &'static str, i32) = match code {
             VariableCode::ABL => (CsvNameTable::Abl, "abl.csv", 1),
+            VariableCode::DAY => (CsvNameTable::Day, "day.csv", 0),
+            VariableCode::TIME => (CsvNameTable::Time, "time.csv", 0),
+            VariableCode::MONEY => (CsvNameTable::Money, "money.csv", 0),
             VariableCode::EXP => (CsvNameTable::Exp, "exp.csv", 1),
             VariableCode::TALENT => (CsvNameTable::Talent, "talent.csv", 1),
             VariableCode::UP | VariableCode::DOWN => (CsvNameTable::Palam, "palam.csv", 0),
@@ -1459,9 +1738,19 @@ impl ConstantData {
         sp: bool,
         compati_sp_chara: bool,
     ) -> Option<&CharacterTemplate> {
-        self.character_templates.iter().find(|c| {
-            c.no == no && (!compati_sp_chara || c.is_sp_chara == sp)
-        })
+        // 以前は呼び出しのたびに全テンプレートを線形探索していた (CSVTALENT 等で数千件 × 数百万回)。
+        let index = self.template_index.0.get_or_init(|| {
+            let mut m: HashMap<i64, Vec<usize>> = HashMap::new();
+            for (i, c) in self.character_templates.iter().enumerate() {
+                m.entry(c.no).or_default().push(i);
+            }
+            m
+        });
+        index
+            .get(&no)?
+            .iter()
+            .map(|&i| &self.character_templates[i])
+            .find(|c| !compati_sp_chara || c.is_sp_chara == sp)
     }
 
     pub fn get_character_template_from_csv_no(&self, csv_no: i64) -> Option<&CharacterTemplate> {
@@ -1473,6 +1762,56 @@ impl Default for ConstantData {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn normalize_erd(name: &str, ic_variable: bool) -> String {
+    if ic_variable {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_string()
+    }
+}
+
+fn read_indexed_names(
+    path: &Path,
+    target_len: usize,
+    forbid_empty: bool,
+    config: &Config,
+    diag: &mut DiagnosticSink,
+    mut insert: impl FnMut(usize, &str, ScriptPosition, &mut DiagnosticSink) -> Result<(), EmueraError>,
+) -> Result<(), EmueraError> {
+    let mut reader = EraStreamReader::open(path, None, config.use_language, false)?;
+    let lex_opts = LexOptions {
+        system_allow_full_space: config.system_allow_full_space,
+        ..LexOptions::default()
+    };
+    while let Some(line) = reader.read_enabled_line(false, None, &lex_opts)? {
+        let pos = ScriptPosition::new(reader.filename(), reader.line_no());
+        let line = line.substring_from_current();
+        let mut tokens = line.split(',');
+        let index = tokens.next().unwrap_or_default();
+        let Some(name) = tokens.next() else {
+            diag.warn(r#"","が必要です"#, Some(pos), WarningLevel::Warn);
+            continue;
+        };
+        let Ok(index) = index.trim().parse::<i32>() else {
+            diag.warn("一つ目の値を整数値に変換できません", Some(pos), WarningLevel::Warn);
+            continue;
+        };
+        if forbid_empty && target_len == 0 {
+            diag.warn("禁止設定された名前配列です", Some(pos), WarningLevel::Warn);
+            break;
+        }
+        if index < 0 || index as usize >= target_len {
+            diag.warn(format!("{index}は配列の範囲外です"), Some(pos), WarningLevel::Warn);
+            continue;
+        }
+        let name = name.trim();
+        if !name.is_empty() {
+            insert(index as usize, name, pos, diag)?;
+        }
+    }
+    Ok(())
 }
 
 fn try_csv_int64(raw: &str) -> Option<i64> {
@@ -1493,4 +1832,56 @@ fn try_csv_int64(raw: &str) -> Option<i64> {
     LexicalAnalyzer::read_int64(&mut st, false)
         .ok()
         .map(|v| v.wrapping_mul(sign))
+}
+
+
+#[cfg(test)]
+mod var_ext_tests {
+    use super::*;
+
+    #[test]
+    fn loads_optional_sorted_varext_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("varext-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config::default();
+        let mut diagnostics = DiagnosticSink::default();
+        let constants = ConstantData::load_data(&root.join("missing"), &config, &mut diagnostics)
+            .unwrap();
+        assert_eq!(constants.var_ext, VarExtConfig::default());
+        std::fs::write(root.join("VarExtZ.csv"), "global_maps, Z, first, FIRST\n").unwrap();
+        std::fs::write(root.join("Other.csv"), "GLOBAL_MAPS, ignored\n").unwrap();
+        std::fs::write(
+            root.join("varextA.CSV"),
+            "\u{feff} ; comment\r\n\r\n global_maps, first, , second\n\
+             SAVE_MAPS, slot\nSTATIC_MAPS, cache\nGLOBAL_XMLS, xml\nSAVE_XMLS, slot\n\
+             STATIC_XMLS, cache\nGLOBAL_DTS, DT_TEST\nSAVE_DTS, slot\nSTATIC_DTS, cache\nUNKNOWN, ignored",
+        )
+        .unwrap();
+        let constants = ConstantData::load_data(&root, &config, &mut diagnostics).unwrap();
+        for name in ["VarExtZ.csv", "Other.csv", "varextA.CSV"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::remove_dir(&root).unwrap();
+        let cfg = constants.var_ext;
+        assert_eq!(cfg.global_maps, ["first", "second", "Z", "FIRST"]);
+        assert!(!cfg.is_global_map("First"));
+        assert!(cfg.is_global_map(" first "));
+        assert!(cfg.is_save_map("slot") && cfg.is_static_map("cache"));
+        assert!(cfg.is_global_xml("xml") && cfg.is_save_xml("slot") && cfg.is_static_xml("cache"));
+        assert!(cfg.is_global_dt("DT_TEST") && cfg.is_save_dt("slot") && cfg.is_static_dt("cache"));
+        assert_eq!(diagnostics.warnings().len(), 1);
+        assert!(diagnostics.warnings()[0].message.contains("UNKNOWN"));
+    }
+}
+
+/// [`ConstantData::template_index`] の中身。比較・複製では空として扱う (内容は character_templates から再構築できる)。
+#[derive(Debug, Default)]
+pub struct TemplateIndexCache(std::sync::OnceLock<HashMap<i64, Vec<usize>>>);
+
+impl Clone for TemplateIndexCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }

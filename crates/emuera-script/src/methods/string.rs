@@ -10,7 +10,7 @@ use emuera_core::{
     EmueraError, LexicalAnalyzer, StringStream, WarningLevel, strlen_lang, substring_lang,
     to_full_width, to_half_width, utf_index_from_lang,
 };
-use regex::Regex;
+use crate::regex_util;
 use std::borrow::Cow;
 
 pub fn check_args(
@@ -62,6 +62,7 @@ pub fn check_args(
             require_arg(name, args, 0, ValueType::Int)?;
             optional_arg(name, args, 1, ValueType::Str)
         }
+        BuiltinMethodId::HashXxh32 => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::EncodeToUni | BuiltinMethodId::CharAtU => {
             check_min_max(name, args, 1, 2)?;
             require_arg(name, args, 0, ValueType::Str)?;
@@ -130,8 +131,9 @@ pub fn eval(
             let hay = eval_str_arg(args, 0, ctx)?;
             let needle = eval_str_arg(args, 1, ctx)?;
             let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            // C# StrfindMethod: a start outside the string returns -1 (no error).
             if start < 0 {
-                return Err(EmueraError::code("STRFIND関数の3番目の引数に負の値が指定されました"));
+                return Ok(Value::Int(-1));
             }
             let total_cols = strlen_lang(&hay, ctx.config.use_language) as i64;
             if start > total_cols {
@@ -161,17 +163,22 @@ pub fn eval(
             let hay = eval_str_arg(args, 0, ctx)?;
             let needle = eval_str_arg(args, 1, ctx)?;
             let start = opt_int(args, 2, ctx)?.unwrap_or(0);
+            // C# StrfindMethod: a start outside the string returns -1 (no error).
             if start < 0 {
-                return Err(EmueraError::code("STRFINDU関数の3番目の引数に負の値が指定されました"));
+                return Ok(Value::Int(-1));
             }
             Ok(Value::Int(strfind_utf16(&hay, &needle, start as usize)))
         }
         BuiltinMethodId::StrCount => {
             let target = eval_str_arg(args, 0, ctx)?;
             let pattern = eval_str_arg(args, 1, ctx)?;
-            let re = Regex::new(&pattern)
-                .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
-            Ok(Value::Int(re.find_iter(&target).count() as i64))
+            let re = regex_util::compile(&pattern, "")?;
+            let mut count = 0i64;
+            for m in re.find_iter(&target) {
+                m.map_err(|e| regex_util::runtime_err("", e))?;
+                count += 1;
+            }
+            Ok(Value::Int(count))
         }
         BuiltinMethodId::ToStr => {
             let val = eval_int_arg(args, 0, ctx)?;
@@ -205,10 +212,12 @@ pub fn eval(
             let target = eval_str_arg(args, 0, ctx)?;
             let pattern = eval_str_arg(args, 1, ctx)?;
             let replacement = eval_str_arg(args, 2, ctx)?;
-            let re = Regex::new(&pattern)
-                .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+            let re = regex_util::compile(&pattern, "")?;
             let rust_rep = adapt_dotnet_replacement(&replacement);
-            Ok(Value::Str(re.replace_all(&target, rust_rep.as_ref()).into_owned()))
+            let replaced = re
+                .try_replacen(&target, 0, rust_rep.as_ref())
+                .map_err(|e| regex_util::runtime_err("", e))?;
+            Ok(Value::Str(replaced.into_owned()))
         }
         BuiltinMethodId::Unicode => {
             let code = eval_int_arg(args, 0, ctx)?;
@@ -287,6 +296,10 @@ pub fn eval(
         BuiltinMethodId::Escape => {
             let s = eval_str_arg(args, 0, ctx)?;
             Ok(Value::Str(regex_escape_dotnet(&s)))
+        }
+        BuiltinMethodId::HashXxh32 => {
+            let s = eval_str_arg(args, 0, ctx)?;
+            Ok(Value::Int(i64::from(xxh32(s.as_bytes(), 0))))
         }
         BuiltinMethodId::EncodeToUni => {
             let s = eval_str_arg(args, 0, ctx)?;
@@ -527,6 +540,11 @@ pub(crate) fn html_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Plain text a `HTML_PRINT` of `s` would show (tags removed, entities decoded).
+pub(crate) fn html_plain_text(s: &str) -> String {
+    html_to_plain_text(s)
 }
 
 fn html_to_plain_text(s: &str) -> String {
@@ -975,4 +993,62 @@ fn format_custom_dotnet(val: i64, fmt: &str) -> String {
     }
 
     out
+}
+
+/// xxHash32 (`System.IO.Hashing.XxHash32.HashToUInt32` と同じ結果)。
+fn xxh32(input: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+    let read = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let round = |acc: u32, lane: u32| acc.wrapping_add(lane.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+    let mut rest = input;
+    let mut h = if input.len() >= 16 {
+        let mut v = [
+            seed.wrapping_add(P1).wrapping_add(P2),
+            seed.wrapping_add(P2),
+            seed,
+            seed.wrapping_sub(P1),
+        ];
+        while rest.len() >= 16 {
+            for (i, acc) in v.iter_mut().enumerate() {
+                *acc = round(*acc, read(&rest[i * 4..]));
+            }
+            rest = &rest[16..];
+        }
+        v[0].rotate_left(1)
+            .wrapping_add(v[1].rotate_left(7))
+            .wrapping_add(v[2].rotate_left(12))
+            .wrapping_add(v[3].rotate_left(18))
+    } else {
+        seed.wrapping_add(P5)
+    };
+    h = h.wrapping_add(input.len() as u32);
+    while rest.len() >= 4 {
+        h = h.wrapping_add(read(rest).wrapping_mul(P3)).rotate_left(17).wrapping_mul(P4);
+        rest = &rest[4..];
+    }
+    for &b in rest {
+        h = h.wrapping_add(u32::from(b).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
+    }
+    h ^= h >> 15;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 16)
+}
+
+#[cfg(test)]
+mod xxh32_tests {
+    use super::xxh32;
+
+    #[test]
+    fn matches_reference_vectors() {
+        assert_eq!(xxh32(b"", 0), 0x02CC_5D05);
+        assert_eq!(xxh32(b"a", 0), 0x550D_7456);
+        assert_eq!(xxh32(b"abc", 0), 0x32D1_53FF);
+        assert_eq!(xxh32(b"Nobody inspects the spammish repetition", 0), 0xE229_3B2F);
+    }
 }

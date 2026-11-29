@@ -218,6 +218,10 @@ pub enum FunctionCode {
     ARRAYREMOVE,
     ARRAYSORT,
     ARRAYCOPY,
+    /// Emuera.NET (VVII): 言語の照合順で並べ替える ARRAYSORT。
+    ARRAYSORTLOCALE,
+    /// Emuera.NET (VVII): 一致する添字をすべて RESULT に書き出す。
+    MATCHALL,
     JUMP,
     CALL,
     TRYJUMP,
@@ -234,6 +238,25 @@ pub enum FunctionCode {
     CALLF,
     CALLFORMF,
     RESTART,
+    // EM+EE Phase 2
+    QUIT_AND_RESTART,
+    FORCE_QUIT,
+    FORCE_QUIT_AND_RESTART,
+    FORCE_BEGIN,
+    TRYCALLF,
+    TRYCALLFORMF,
+    VARI,
+    VARS,
+    UPDATECHECK,
+    CALLSHARP,
+    // EM+EE Phase 5
+    PLAYSOUND,
+    STOPSOUND,
+    PLAYBGM,
+    STOPBGM,
+    SETSOUNDVOLUME,
+    SETBGMVOLUME,
+    BITMAP_CACHE_ENABLE,
     GOTO,
     TRYGOTO,
     GOTOFORM,
@@ -275,6 +298,34 @@ pub enum FunctionCode {
     PRINTCPERLINE,
     SAVENOS,
     ENCODETOUNI,
+    LLM_CHAT,
+    LLM_STREAM,
+    LLM_JSON,
+    LLM_CANCEL,
+    LLM_MEM_ADD,
+    LLM_MEM_SEARCH,
+    DT_COLUMN_OPTIONS,
+    PRINTN,
+    PRINTVN,
+    PRINTSN,
+    PRINTFORMN,
+    PRINTFORMSN,
+    INPUTANY,
+    BINPUT,
+    BINPUTS,
+    ONEBINPUT,
+    ONEBINPUTS,
+    SKIPLOG,
+    HTML_PRINT_ISLAND,
+    HTML_PRINT_ISLAND_CLEAR,
+    TOOLTIP_SETFONT,
+    TOOLTIP_SETFONTSIZE,
+    TOOLTIP_CUSTOM,
+    TOOLTIP_FORMAT,
+    TOOLTIP_IMG,
+    SETBGIMAGE,
+    REMOVEBGIMAGE,
+    CLEARBGIMAGE,
 }
 
 /// Flag bitmask mirroring `FunctionIdentifier.cs` traits.
@@ -330,6 +381,8 @@ pub enum ArgKind {
     SpArrayShift,
     SpArrayRemove,
     SpArraySort,
+    SpArraySortLocale,
+    SpMatchAll,
     SpArrayCopy,
     SpSplit,
     SpHtmlTagSplit,
@@ -362,10 +415,18 @@ pub enum ArgKind {
     SpRefByName,
     SpAlignment,
     SpPrintRect,
+    /// EM+EE 拡張 `PRINT_IMG` (文字列 1～3 個 + 整数 0～3 個)。
+    SpPrintImg,
     SpVarSize,
     SpPower,
     SpSet,
     SpMethod,
+    /// EM+EE `OUTPUTLOG [file][, hideInfo]`.
+    SpOutputLog,
+    SpLlm,
+    SpDtColumnOptions,
+    SpSetBgImage,
+    SpRemoveBgImage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +438,19 @@ pub struct InstructionMeta {
 }
 
 impl FunctionCode {
+    pub(crate) const LLM_OPT_IN_CODES: [Self; 6] = [
+        Self::LLM_CHAT,
+        Self::LLM_STREAM,
+        Self::LLM_JSON,
+        Self::LLM_CANCEL,
+        Self::LLM_MEM_ADD,
+        Self::LLM_MEM_SEARCH,
+    ];
+
+    pub fn is_llm_opt_in(self) -> bool {
+        Self::LLM_OPT_IN_CODES.contains(&self)
+    }
+
     pub fn lookup(name_upper: &str) -> Option<Self> {
         lookup_instruction(name_upper)
     }
@@ -411,6 +485,11 @@ impl FunctionCode {
             Self::WAIT
                 | Self::INPUT
                 | Self::INPUTS
+                | Self::INPUTANY
+                | Self::BINPUT
+                | Self::BINPUTS
+                | Self::ONEBINPUT
+                | Self::ONEBINPUTS
                 | Self::TINPUT
                 | Self::TINPUTS
                 | Self::TONEINPUT
@@ -517,6 +596,8 @@ impl FunctionCode {
                 | Self::TRYCJUMPFORM
                 | Self::CALLF
                 | Self::CALLFORMF
+                | Self::TRYCALLF
+                | Self::TRYCALLFORMF
                 | Self::CALLEVENT
         )
     }
@@ -560,6 +641,27 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "PRINTFORM" => FunctionCode::PRINTFORM,
         "PRINTFORML" => FunctionCode::PRINTFORML,
         "PRINTFORMW" => FunctionCode::PRINTFORMW,
+        "PRINTN" => FunctionCode::PRINTN,
+        "PRINTVN" => FunctionCode::PRINTVN,
+        "PRINTSN" => FunctionCode::PRINTSN,
+        "PRINTFORMN" => FunctionCode::PRINTFORMN,
+        "PRINTFORMSN" => FunctionCode::PRINTFORMSN,
+        "INPUTANY" => FunctionCode::INPUTANY,
+        "BINPUT" => FunctionCode::BINPUT,
+        "BINPUTS" => FunctionCode::BINPUTS,
+        "ONEBINPUT" => FunctionCode::ONEBINPUT,
+        "ONEBINPUTS" => FunctionCode::ONEBINPUTS,
+        "SKIPLOG" => FunctionCode::SKIPLOG,
+        "HTML_PRINT_ISLAND" => FunctionCode::HTML_PRINT_ISLAND,
+        "HTML_PRINT_ISLAND_CLEAR" => FunctionCode::HTML_PRINT_ISLAND_CLEAR,
+        "TOOLTIP_SETFONT" => FunctionCode::TOOLTIP_SETFONT,
+        "TOOLTIP_SETFONTSIZE" => FunctionCode::TOOLTIP_SETFONTSIZE,
+        "TOOLTIP_CUSTOM" => FunctionCode::TOOLTIP_CUSTOM,
+        "TOOLTIP_FORMAT" => FunctionCode::TOOLTIP_FORMAT,
+        "TOOLTIP_IMG" => FunctionCode::TOOLTIP_IMG,
+        "SETBGIMAGE" => FunctionCode::SETBGIMAGE,
+        "REMOVEBGIMAGE" => FunctionCode::REMOVEBGIMAGE,
+        "CLEARBGIMAGE" => FunctionCode::CLEARBGIMAGE,
         "PRINTFORMS" => FunctionCode::PRINTFORMS,
         "PRINTFORMSL" => FunctionCode::PRINTFORMSL,
         "PRINTFORMSW" => FunctionCode::PRINTFORMSW,
@@ -756,6 +858,8 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "ARRAYREMOVE" => FunctionCode::ARRAYREMOVE,
         "ARRAYSORT" => FunctionCode::ARRAYSORT,
         "ARRAYCOPY" => FunctionCode::ARRAYCOPY,
+        "ARRAYSORTLOCALE" => FunctionCode::ARRAYSORTLOCALE,
+        "MATCHALL" => FunctionCode::MATCHALL,
         "JUMP" => FunctionCode::JUMP,
         "CALL" => FunctionCode::CALL,
         "TRYJUMP" => FunctionCode::TRYJUMP,
@@ -772,6 +876,23 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "CALLF" => FunctionCode::CALLF,
         "CALLFORMF" => FunctionCode::CALLFORMF,
         "RESTART" => FunctionCode::RESTART,
+        "QUIT_AND_RESTART" => FunctionCode::QUIT_AND_RESTART,
+        "FORCE_QUIT" => FunctionCode::FORCE_QUIT,
+        "FORCE_QUIT_AND_RESTART" => FunctionCode::FORCE_QUIT_AND_RESTART,
+        "FORCE_BEGIN" => FunctionCode::FORCE_BEGIN,
+        "TRYCALLF" => FunctionCode::TRYCALLF,
+        "TRYCALLFORMF" => FunctionCode::TRYCALLFORMF,
+        "VARI" => FunctionCode::VARI,
+        "VARS" => FunctionCode::VARS,
+        "UPDATECHECK" => FunctionCode::UPDATECHECK,
+        "CALLSHARP" => FunctionCode::CALLSHARP,
+        "PLAYSOUND" => FunctionCode::PLAYSOUND,
+        "STOPSOUND" => FunctionCode::STOPSOUND,
+        "PLAYBGM" => FunctionCode::PLAYBGM,
+        "STOPBGM" => FunctionCode::STOPBGM,
+        "SETSOUNDVOLUME" => FunctionCode::SETSOUNDVOLUME,
+        "SETBGMVOLUME" => FunctionCode::SETBGMVOLUME,
+        "BITMAP_CACHE_ENABLE" => FunctionCode::BITMAP_CACHE_ENABLE,
         "GOTO" => FunctionCode::GOTO,
         "TRYGOTO" => FunctionCode::TRYGOTO,
         "GOTOFORM" => FunctionCode::GOTOFORM,
@@ -813,6 +934,13 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "PRINTCPERLINE" => FunctionCode::PRINTCPERLINE,
         "SAVENOS" => FunctionCode::SAVENOS,
         "ENCODETOUNI" => FunctionCode::ENCODETOUNI,
+        "LLM_CHAT" => FunctionCode::LLM_CHAT,
+        "LLM_STREAM" => FunctionCode::LLM_STREAM,
+        "LLM_JSON" => FunctionCode::LLM_JSON,
+        "LLM_CANCEL" => FunctionCode::LLM_CANCEL,
+        "DT_COLUMN_OPTIONS" => FunctionCode::DT_COLUMN_OPTIONS,
+        "LLM_MEM_ADD" => FunctionCode::LLM_MEM_ADD,
+        "LLM_MEM_SEARCH" => FunctionCode::LLM_MEM_SEARCH,
         _ => return None,
     })
 }
@@ -872,6 +1000,27 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::PRINTFORM => m("PRINTFORM", MS, A::FormStr),
         C::PRINTFORML => m("PRINTFORML", MS, A::FormStr),
         C::PRINTFORMW => m("PRINTFORMW", F::NONE, A::FormStr),
+        C::PRINTN => m("PRINTN", EX, A::StrRaw),
+        C::PRINTVN => m("PRINTVN", EX, A::SpPrintV),
+        C::PRINTSN => m("PRINTSN", EX, A::StrExpression),
+        C::PRINTFORMN => m("PRINTFORMN", EX, A::FormStr),
+        C::PRINTFORMSN => m("PRINTFORMSN", EX, A::StrExpression),
+        C::INPUTANY => m("INPUTANY", EX, A::Void),
+        C::BINPUT => m("BINPUT", EX, A::SpInput),
+        C::BINPUTS => m("BINPUTS", EX, A::SpInputS),
+        C::ONEBINPUT => m("ONEBINPUT", EX, A::SpInput),
+        C::ONEBINPUTS => m("ONEBINPUTS", EX, A::SpInputS),
+        C::SKIPLOG => m("SKIPLOG", MS.or(EX), A::IntExpression),
+        C::HTML_PRINT_ISLAND => m("HTML_PRINT_ISLAND", MS.or(EX), A::SpHtmlPrint),
+        C::HTML_PRINT_ISLAND_CLEAR => m("HTML_PRINT_ISLAND_CLEAR", MS.or(EX), A::Void),
+        C::TOOLTIP_SETFONT => m("TOOLTIP_SETFONT", MS.or(EX), A::StrExpression),
+        C::TOOLTIP_SETFONTSIZE => m("TOOLTIP_SETFONTSIZE", MS.or(EX), A::IntExpression),
+        C::TOOLTIP_CUSTOM => m("TOOLTIP_CUSTOM", MS.or(EX), A::IntExpression),
+        C::TOOLTIP_FORMAT => m("TOOLTIP_FORMAT", MS.or(EX), A::IntExpression),
+        C::TOOLTIP_IMG => m("TOOLTIP_IMG", MS.or(EX), A::IntExpression),
+        C::SETBGIMAGE => m("SETBGIMAGE", MS.or(EX), A::SpSetBgImage),
+        C::REMOVEBGIMAGE => m("REMOVEBGIMAGE", MS.or(EX), A::SpRemoveBgImage),
+        C::CLEARBGIMAGE => m("CLEARBGIMAGE", MS.or(EX), A::Void),
         C::PRINTFORMS => m("PRINTFORMS", MS, A::StrExpression),
         C::PRINTFORMSL => m("PRINTFORMSL", MS, A::StrExpression),
         C::PRINTFORMSW => m("PRINTFORMSW", F::NONE, A::StrExpression),
@@ -987,7 +1136,7 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::DELCHARA => m("DELCHARA", MS, A::IntAny),
         C::PUTFORM => m("PUTFORM", MS, A::FormStrNullable),
         C::QUIT => m("QUIT", F::NONE, A::Void),
-        C::OUTPUTLOG => m("OUTPUTLOG", MS, A::Void),
+        C::OUTPUTLOG => m("OUTPUTLOG", MS, A::SpOutputLog),
         C::BEGIN => m("BEGIN", F::NONE, A::StrRaw),
         C::SAVEGAME => m("SAVEGAME", F::NONE, A::Void),
         C::LOADGAME => m("LOADGAME", F::NONE, A::Void),
@@ -1078,6 +1227,8 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::ARRAYSHIFT => m("ARRAYSHIFT", MS.or(EX), A::SpArrayShift),
         C::ARRAYREMOVE => m("ARRAYREMOVE", MS.or(EX), A::SpArrayRemove),
         C::ARRAYSORT => m("ARRAYSORT", MS.or(EX), A::SpArraySort),
+        C::ARRAYSORTLOCALE => m("ARRAYSORTLOCALE", MS.or(EX), A::SpArraySortLocale),
+        C::MATCHALL => m("MATCHALL", MS.or(EX), A::SpMatchAll),
         C::ARRAYCOPY => m("ARRAYCOPY", MS.or(EX), A::SpArrayCopy),
 
         C::JUMP => m("JUMP", FC.or(FSA), A::SpJump),
@@ -1096,6 +1247,26 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::CALLF => m("CALLF", MS.or(FC).or(EX).or(FSA), A::SpCallF),
         C::CALLFORMF => m("CALLFORMF", MS.or(FC).or(EX).or(FSA), A::SpCallFormF),
         C::RESTART => m("RESTART", MS.or(FC).or(FSA), A::Void),
+        C::QUIT_AND_RESTART => m("QUIT_AND_RESTART", EX, A::Void),
+        C::FORCE_QUIT => m("FORCE_QUIT", EX, A::Void),
+        C::FORCE_QUIT_AND_RESTART => m("FORCE_QUIT_AND_RESTART", EX, A::Void),
+        C::FORCE_BEGIN => m("FORCE_BEGIN", EX, A::StrRaw),
+        C::TRYCALLF => m("TRYCALLF", MS.or(FC).or(EX).or(FSA), A::SpCallF),
+        C::TRYCALLFORMF => m("TRYCALLFORMF", MS.or(FC).or(EX).or(FSA), A::SpCallFormF),
+        // VARI/VARS register a function-local DYNAMIC variable at load time (erb_loader); the
+        // statement itself does nothing at run time.
+        C::VARI => m("VARI", MS.or(EX), A::StrRaw),
+        C::VARS => m("VARS", MS.or(EX), A::StrRaw),
+        C::UPDATECHECK => m("UPDATECHECK", EX, A::Void),
+        C::CALLSHARP => m("CALLSHARP", EX, A::StrRaw),
+        C::PLAYSOUND => m("PLAYSOUND", MS.or(EX), A::SpOutputLog),
+        C::STOPSOUND => m("STOPSOUND", MS.or(EX), A::Void),
+        C::PLAYBGM => m("PLAYBGM", MS.or(EX), A::StrExpression),
+        C::STOPBGM => m("STOPBGM", MS.or(EX), A::Void),
+        C::SETSOUNDVOLUME => m("SETSOUNDVOLUME", MS.or(EX), A::IntExpression),
+        C::SETBGMVOLUME => m("SETBGMVOLUME", MS.or(EX), A::IntExpression),
+        // Text bitmap caching is a WinForms rendering detail; accepted and ignored.
+        C::BITMAP_CACHE_ENABLE => m("BITMAP_CACHE_ENABLE", MS.or(EX), A::IntExpression),
         C::GOTO => m("GOTO", MS.or(FC).or(FSA), A::SpGoto),
         C::TRYGOTO => m("TRYGOTO", MS.or(FC).or(EX).or(FSA), A::SpGoto),
         C::GOTOFORM => m("GOTOFORM", MS.or(FC).or(EX).or(FSA), A::SpGotoForm),
@@ -1125,7 +1296,7 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::REFBYNAME => m("REFBYNAME", MS.or(EX), A::SpRefByName),
         C::HTML_PRINT => m("HTML_PRINT", MS.or(EX), A::SpHtmlPrint),
         C::HTML_TAGSPLIT => m("HTML_TAGSPLIT", MS.or(EX), A::SpHtmlTagSplit),
-        C::PRINT_IMG => m("PRINT_IMG", MS.or(EX), A::StrExpression),
+        C::PRINT_IMG => m("PRINT_IMG", MS.or(EX), A::SpPrintImg),
         C::PRINT_RECT => m("PRINT_RECT", MS.or(EX), A::SpPrintRect),
         C::PRINT_SPACE => m("PRINT_SPACE", MS.or(EX), A::IntExpression),
         C::TOOLTIP_SETCOLOR => m("TOOLTIP_SETCOLOR", MS.or(EX), A::SpTooltipColor),
@@ -1137,6 +1308,15 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::POWER => m("POWER", MS.or(EX), A::SpPower),
         C::PRINTCPERLINE => m("PRINTCPERLINE", MS.or(EX), A::SpGetInt),
         C::SAVENOS => m("SAVENOS", MS.or(EX), A::SpGetInt),
-        C::ENCODETOUNI => m("ENCODETOUNI", MS.or(EX), A::StrExpression),
+        C::ENCODETOUNI => m("ENCODETOUNI", MS.or(EX), A::FormStrNullable),
+        C::LLM_CHAT => m("LLM_CHAT", EX, A::SpLlm),
+        C::LLM_STREAM => m("LLM_STREAM", EX, A::SpLlm),
+        C::LLM_JSON => m("LLM_JSON", EX, A::SpLlm),
+        C::LLM_CANCEL => m("LLM_CANCEL", EX, A::Void),
+        C::DT_COLUMN_OPTIONS => m("DT_COLUMN_OPTIONS", MS.or(EX), A::SpDtColumnOptions),
+        C::LLM_MEM_ADD => m("LLM_MEM_ADD", EX, A::SpLlm),
+        C::LLM_MEM_SEARCH => m("LLM_MEM_SEARCH", EX, A::SpLlm),
     }
 }
+
+pub use crate::argument::DtColumnOption;

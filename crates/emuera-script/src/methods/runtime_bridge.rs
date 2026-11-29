@@ -3,9 +3,10 @@ use crate::eval::{eval_int, eval_str};
 use crate::value::{ColorMatrix, GraphicsCall};
 use crate::var_eval;
 use crate::methods::id::BuiltinMethodId;
-use crate::methods::{check_fixed_types, check_min_max, require_arg};
+use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
 use crate::value::{EvalContext, Value, ValueType};
 use emuera_core::{EmueraError, ScriptPosition, WarningLevel};
+use emuera_data::{ConstantData, UserDefCharaArray, UserDefinedVarStorage, VariableCode, VariableData};
 
 pub fn check_args(
     id: BuiltinMethodId,
@@ -13,6 +14,31 @@ pub fn check_args(
     args: &[Option<Expr>],
 ) -> Result<(), EmueraError> {
     match id {
+        BuiltinMethodId::MouseB | BuiltinMethodId::GetTextBox => {
+            check_fixed_types(name, args, &[])
+        }
+        BuiltinMethodId::SetTextBox => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::FlowInput => {
+            check_min_max(name, args, 1, 4)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            (1..args.len()).try_for_each(|i| optional_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::FlowInputs => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            optional_arg(name, args, 1, ValueType::Str)
+        }
+        BuiltinMethodId::LlmReady | BuiltinMethodId::LlmLastError => {
+            check_fixed_types(name, args, &[])
+        }
+        BuiltinMethodId::LlmCharaBrief => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::LlmEscapeHtml => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonStr | BuiltinMethodId::LlmJsonBool => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            optional_arg(name, args, 1, id.return_type())
+        }
+
         BuiltinMethodId::IsSkip
         | BuiltinMethodId::MouseSkip
         | BuiltinMethodId::MesSkip
@@ -104,8 +130,40 @@ pub fn check_args(
             check_fixed_types(name, args, &[ValueType::Int, ValueType::Int, ValueType::Int])
         }
         BuiltinMethodId::GSetFont => {
-            check_fixed_types(name, args, &[ValueType::Int, ValueType::Str, ValueType::Int])
+            check_arg_counts(name, args, &[3, 4])?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            (2..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
         }
+        BuiltinMethodId::GDrawText => {
+            check_arg_counts(name, args, &[2, 4])?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            (2..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::GDrawLine => check_fixed_types(name, args, &[ValueType::Int; 5]),
+        BuiltinMethodId::GDashStyle => check_fixed_types(name, args, &[ValueType::Int; 3]),
+        BuiltinMethodId::GDrawGWithRotate => {
+            check_arg_counts(name, args, &[3, 5])?;
+            (0..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::GGetFont
+        | BuiltinMethodId::GGetFontSize
+        | BuiltinMethodId::GGetFontStyle
+        | BuiltinMethodId::GGetPen
+        | BuiltinMethodId::GGetPenWidth
+        | BuiltinMethodId::GGetBrush => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::GGetTextSize => {
+            check_arg_counts(name, args, &[3, 4])?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            require_arg(name, args, 1, ValueType::Str)?;
+            (2..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::SpriteDisposeAll => {
+            check_arg_counts(name, args, &[0, 1])?;
+            (0..args.len()).try_for_each(|i| require_arg(name, args, i, ValueType::Int))
+        }
+        BuiltinMethodId::ExistSound => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::GDrawSprite => {
             check_arg_counts(name, args, &[2, 4, 6, 7])?;
             require_arg(name, args, 0, ValueType::Int)?;
@@ -366,7 +424,33 @@ fn build_graphics_call(
         M::GSetColor => G::GSetColor { id: i!(0), argb: i!(1), x: i!(2), y: i!(3) },
         M::GGetColor => G::GGetColor { id: i!(0), x: i!(1), y: i!(2) },
         M::GSetBrush => G::GSetBrush { id: i!(0), argb: i!(1) },
-        M::GSetFont => G::GSetFont { id: i!(0), name: s!(1), size: i!(2) },
+        M::GSetFont => G::GSetFont {
+            id: i!(0),
+            name: s!(1),
+            size: i!(2),
+            style: if args.len() > 3 { i!(3) } else { 0 },
+        },
+        M::GDrawText => G::GDrawText {
+            id: i!(0),
+            text: s!(1),
+            x: if args.len() > 2 { i!(2) } else { 0 },
+            y: if args.len() > 3 { i!(3) } else { 0 },
+        },
+        M::GDrawLine => G::GDrawLine { id: i!(0), x0: i!(1), y0: i!(2), x1: i!(3), y1: i!(4) },
+        M::GDashStyle => G::GDashStyle { id: i!(0), style: i!(1), cap: i!(2) },
+        M::GDrawGWithRotate => G::GDrawGWithRotate {
+            id: i!(0),
+            src_id: i!(1),
+            angle: i!(2),
+            x: if args.len() > 3 { Some(i!(3)) } else { None },
+            y: if args.len() > 4 { Some(i!(4)) } else { None },
+        },
+        M::GGetFontSize => G::GGetFontSize { id: i!(0) },
+        M::GGetFontStyle => G::GGetFontStyle { id: i!(0) },
+        M::GGetPen => G::GGetPen { id: i!(0) },
+        M::GGetPenWidth => G::GGetPenWidth { id: i!(0) },
+        M::GGetBrush => G::GGetBrush { id: i!(0) },
+        M::SpriteDisposeAll => G::SpriteDisposeAll { include_csv: args.first().is_some_and(Option::is_some) && i!(0) != 0 },
         M::GSetPen => G::GSetPen { id: i!(0), argb: i!(1), width: i!(2) },
         M::GDrawSprite => {
             let gid = i!(0);
@@ -447,12 +531,122 @@ fn build_graphics_call(
     })
 }
 
+pub fn format_chara_brief(constant: &ConstantData, vars: &VariableData, chara_id: i64) -> String {
+    let Some(exposure) = &vars.llm_chara_exposure else { return String::new() };
+    let Ok(index) = usize::try_from(chara_id) else { return String::new() };
+    let norm_var = |name: &str| crate::ident::normalize_key(name, exposure.ignore_case);
+    let Some(chara) = vars.characters.get(index) else { return String::new() };
+    let mut brief: String = if chara.callname().is_empty() { chara.name() } else { chara.callname() }
+        .chars().take(800).collect();
+    for (table, name) in &exposure.allowed_vars {
+        if brief.chars().count() == 800 {
+            break;
+        }
+        let Some(code) = VariableCode::from_name(table, true) else { continue };
+        let value = if matches!(code, VariableCode::NAME | VariableCode::CALLNAME) {
+            continue;
+        } else if let Some(i) = constant.try_keyword_to_int(code, name, -1)
+            .or_else(|| name.parse().ok()).and_then(|i| usize::try_from(i).ok())
+        {
+            let slot = code.slot_index();
+            match (code.is_chara(), code.is_str()) {
+                (true, false) => chara.data_integer_array.get(slot).and_then(|v| v.get(i)).map(i64::to_string),
+                (true, true) => chara.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| s.as_deref().unwrap_or("").to_owned()),
+                (false, false) => vars.data_integer_array.get(slot).and_then(|v| v.get(i)).map(i64::to_string),
+                (false, true) => vars.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| s.as_deref().unwrap_or("").to_owned()),
+            }
+        } else {
+            match (code, vars.user_def_storage.get(&norm_var(name))) {
+                (VariableCode::GLOBAL, Some(UserDefinedVarStorage::Int1D(v))) => v.first().map(i64::to_string),
+                (VariableCode::GLOBALS, Some(UserDefinedVarStorage::Str1D(v))) => v.first().map(|s| s.as_deref().unwrap_or("").to_owned()),
+                (VariableCode::CFLAG | VariableCode::CSTR, _) => vars.user_def_chara_defs.iter()
+                    .position(|def| norm_var(&def.name) == norm_var(name) && def.is_str == code.is_str())
+                    .and_then(|slot| chara.user_def_vars.get(slot))
+                    .and_then(|storage| match storage {
+                        UserDefCharaArray::Int1D(v) => v.first().map(i64::to_string),
+                        UserDefCharaArray::Str1D(v) => v.first().map(|s| s.as_deref().unwrap_or("").to_owned()),
+                        UserDefCharaArray::Int2D(v) => v.get(0, 0).map(i64::to_string),
+                        UserDefCharaArray::Str2D(v) => v.get(0, 0).map(|s| s.as_deref().unwrap_or("").to_owned()),
+                    }),
+                _ => None,
+            }
+        };
+        if let Some(value) = value {
+            let remaining = 800 - brief.chars().count();
+            brief.extend(" ".chars().chain(name.chars()).chain("=".chars()).chain(value.chars()).take(remaining));
+        }
+    }
+    brief
+}
+
 pub fn eval(
     id: BuiltinMethodId,
     args: &[Option<Expr>],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EmueraError> {
     match id {
+        BuiltinMethodId::MouseB => Ok(Value::Str(ctx.console.mouse_b())),
+        BuiltinMethodId::GetTextBox => Ok(Value::Str(ctx.console.get_text_box())),
+        BuiltinMethodId::SetTextBox => {
+            let text = arg_str(args, 0, ctx)?;
+            ctx.console.set_text_box(&text);
+            Ok(Value::Int(1))
+        }
+        BuiltinMethodId::FlowInput => {
+            let default = arg_int(args, 0, ctx)?;
+            let mut optional_bool = |i: usize| {
+                args.get(i)
+                    .and_then(Option::as_ref)
+                    .map(|expr| eval_int(expr, ctx).map(|value| value != 0))
+                    .transpose()
+            };
+            let mouse = optional_bool(1)?;
+            let can_skip = optional_bool(2)?;
+            let force_skip = optional_bool(3)?;
+            ctx.console.set_flow_input(default, mouse, can_skip, force_skip);
+            Ok(Value::Int(0))
+        }
+        BuiltinMethodId::FlowInputs => {
+            let enable = arg_int(args, 0, ctx)? != 0;
+            let default = args.get(1)
+                .and_then(Option::as_ref)
+                .map(|expr| eval_str(expr, ctx))
+                .transpose()?;
+            ctx.console.set_flow_inputs(enable, default.as_deref());
+            Ok(Value::Int(0))
+        }
+        BuiltinMethodId::LlmReady => Ok(Value::Int(ctx.console.llm_ready())),
+        BuiltinMethodId::LlmLastError => Ok(Value::Str(ctx.console.llm_last_error())),
+        BuiltinMethodId::LlmCharaBrief => {
+            let chara_id = arg_int(args, 0, ctx)?;
+            Ok(Value::Str(format_chara_brief(ctx.constant, ctx.vars, chara_id)))
+        }
+        BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonBool => {
+            let field = arg_str(args, 0, ctx)?;
+            let default = match args.get(1).and_then(Option::as_ref) {
+                Some(expr) => eval_int(expr, ctx)?,
+                None => 0,
+            };
+            let value = if id == BuiltinMethodId::LlmJsonInt {
+                ctx.console.llm_json_int(&field, default)
+            } else {
+                ctx.console.llm_json_bool(&field, default)
+            };
+            Ok(Value::Int(value))
+        }
+        BuiltinMethodId::LlmJsonStr => {
+            let field = arg_str(args, 0, ctx)?;
+            let default = match args.get(1).and_then(Option::as_ref) {
+                Some(expr) => eval_str(expr, ctx)?,
+                None => String::new(),
+            };
+            Ok(Value::Str(ctx.console.llm_json_str(&field, &default)))
+        }
+        BuiltinMethodId::LlmEscapeHtml => {
+            let text = arg_str(args, 0, ctx)?;
+            let escaped = super::string::html_escape(&text);
+            Ok(Value::Str(escaped.replace("&apos;", "&#39;")))
+        }
         BuiltinMethodId::ChkFont => {
             let font = eval_str(args[0].as_ref().unwrap(), ctx)?;
             Ok(Value::Int(ctx.console.chk_font(&font)))
@@ -541,6 +735,32 @@ pub fn eval(
             Ok(Value::Int(1))
         }
 
+        BuiltinMethodId::GGetFont => {
+            let gid = arg_int(args, 0, ctx)?;
+            Ok(Value::Str(ctx.user_methods.as_deref().map(|u| u.graphics_font_name(gid)).unwrap_or_default()))
+        }
+        BuiltinMethodId::GGetTextSize => {
+            // Width is the return value (RESULT); the height goes to RESULT:1.
+            let text = arg_str(args, 0, ctx)?;
+            let font = arg_str(args, 1, ctx)?;
+            let size = arg_int(args, 2, ctx)?;
+            let style = if args.len() > 3 { arg_int(args, 3, ctx)? } else { 0 };
+            let (invoker, mut env) = ctx.split_user();
+            let Some(invoker) = invoker else {
+                return Err(not_impl_bridge(id, &env.position));
+            };
+            let mk = |height| GraphicsCall::GTextSize { text: text.clone(), font: font.clone(), size, style, height };
+            let width = invoker.call_graphics(mk(false), &mut env)?;
+            let height = invoker.call_graphics(mk(true), &mut env)?;
+            ctx.vars.set_result_x(&[width, height]);
+            Ok(Value::Int(width))
+        }
+        BuiltinMethodId::ExistSound => {
+            let file = arg_str(args, 0, ctx)?;
+            let exists = crate::methods::reflect::game_relative_path(ctx, &format!("sound/{file}"))
+                .is_some_and(|p| p.is_file());
+            Ok(Value::Int(i64::from(exists)))
+        }
         _ => {
             let call = build_graphics_call(id, args, ctx)?;
             let (invoker, mut env) = ctx.split_user();

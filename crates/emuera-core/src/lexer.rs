@@ -487,6 +487,7 @@ impl LexicalAnalyzer {
                 ';' => {
                     if (st.current_equal_to(";#;") && opts.debug_mode)
                         || st.current_equal_to(";!;")
+                        || st.current_equal_to(";^;")
                     {
                         st.jump(3);
                         continue;
@@ -1173,6 +1174,7 @@ impl LexicalAnalyzer {
                 ';' => {
                     if (st.current_equal_to(";#;") && opts.debug_mode)
                         || st.current_equal_to(";!;")
+                        || st.current_equal_to(";^;")
                     {
                         st.jump(3);
                         continue;

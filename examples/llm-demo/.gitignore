@@ -1,0 +1,6 @@
+# プレイ時に作られるセーブデータ・ログ
+*.sav
+*.llm_mem.json
+sav/
+dat/
+emuera.log

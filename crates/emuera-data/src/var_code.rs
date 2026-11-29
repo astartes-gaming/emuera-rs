@@ -48,7 +48,7 @@ pub const COUNT_SAVE_CHARACTER_STRING_ARRAY: usize = 0x00;
 pub const COUNT_CHARACTER_INTEGER_ARRAY_2D: usize = 0x01;
 pub const COUNT_CHARACTER_STRING_ARRAY_2D: usize = 0x00;
 
-pub const COUNT_CSV_STRING_ARRAY_1D: usize = 0x1A;
+pub const COUNT_CSV_STRING_ARRAY_1D: usize = 0x1D;
 
 /// Built-in variable codes mirroring `MinorShift.Emuera.GameData.Variable.VariableCode`.
 #[allow(non_camel_case_types)]
@@ -214,6 +214,9 @@ pub enum VariableCode {
     SAVESTRNAME,
     GLOBALNAME,
     GLOBALSNAME,
+    DAYNAME,
+    TIMENAME,
+    MONEYNAME,
 
     // Calc string 0D
     GAMEBASE_AUTHER,
@@ -221,6 +224,8 @@ pub enum VariableCode {
     GAMEBASE_INFO,
     GAMEBASE_YEAR,
     GAMEBASE_TITLE,
+    GAMEBASE_VERSIONNAME,
+    GAMEBASE_URL,
     WINDOW_TITLE,
     __FILE__,
     __FUNCTION__,
@@ -294,7 +299,7 @@ const META_TABLE: &[VarMeta] = &[
     VarMeta { code: VariableCode::EJAC, name: "EJAC", slot: 0x08, flags: F_I1D_CF },
     VarMeta { code: VariableCode::DOWN, name: "DOWN", slot: 0x09, flags: F_I1D_CF },
     VarMeta { code: VariableCode::RESULT, name: "RESULT", slot: 0x0A, flags: F_I1D },
-    VarMeta { code: VariableCode::COUNT, name: "COUNT", slot: 0x0B, flags: F_I1D },
+    VarMeta { code: VariableCode::COUNT, name: "COUNT", slot: 0x0B, flags: F_I1D_CF },
     VarMeta { code: VariableCode::TARGET, name: "TARGET", slot: 0x0C, flags: F_I1D },
     VarMeta { code: VariableCode::ASSI, name: "ASSI", slot: 0x0D, flags: F_I1D_CF },
     VarMeta { code: VariableCode::MASTER, name: "MASTER", slot: 0x0E, flags: F_I1D_CF },
@@ -534,11 +539,16 @@ const META_TABLE: &[VarMeta] = &[
     VarMeta { code: VariableCode::SAVESTRNAME, name: "SAVESTRNAME", slot: 0x17, flags: F_CSV_NAME_EXT },
     VarMeta { code: VariableCode::GLOBALNAME, name: "GLOBALNAME", slot: 0x18, flags: F_CSV_NAME_EXT },
     VarMeta { code: VariableCode::GLOBALSNAME, name: "GLOBALSNAME", slot: 0x19, flags: F_CSV_NAME_EXT },
+    VarMeta { code: VariableCode::DAYNAME, name: "DAYNAME", slot: 0x1A, flags: F_CSV_NAME_EXT },
+    VarMeta { code: VariableCode::TIMENAME, name: "TIMENAME", slot: 0x1B, flags: F_CSV_NAME_EXT },
+    VarMeta { code: VariableCode::MONEYNAME, name: "MONEYNAME", slot: 0x1C, flags: F_CSV_NAME_EXT },
     VarMeta { code: VariableCode::GAMEBASE_AUTHER, name: "GAMEBASE_AUTHER", slot: 0x04, flags: F_CALC_STR },
     VarMeta { code: VariableCode::GAMEBASE_AUTHOR, name: "GAMEBASE_AUTHOR", slot: 0x00, flags: F_CALC_STR },
     VarMeta { code: VariableCode::GAMEBASE_INFO, name: "GAMEBASE_INFO", slot: 0x01, flags: F_CALC_STR },
     VarMeta { code: VariableCode::GAMEBASE_YEAR, name: "GAMEBASE_YEAR", slot: 0x02, flags: F_CALC_STR },
     VarMeta { code: VariableCode::GAMEBASE_TITLE, name: "GAMEBASE_TITLE", slot: 0x03, flags: F_CALC_STR },
+    VarMeta { code: VariableCode::GAMEBASE_VERSIONNAME, name: "GAMEBASE_VERSIONNAME", slot: 0x0B, flags: F_CALC_STR },
+    VarMeta { code: VariableCode::GAMEBASE_URL, name: "GAMEBASE_URL", slot: 0x0C, flags: F_CALC_STR },
     VarMeta {
         code: VariableCode::WINDOW_TITLE,
         name: "WINDOW_TITLE",

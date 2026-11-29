@@ -9,7 +9,6 @@ use emuera_core::{
     WarningLevel, Word, WordCollection,
 };
 use emuera_data::{ConstantData, UserDefinedVarDef, VariableCode};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgsEndWith {
@@ -40,7 +39,7 @@ pub struct ParseContext<'a> {
     pub constant: &'a ConstantData,
     pub idents: &'a IdentifierDictionary,
     pub diag: &'a mut DiagnosticSink,
-    pub allow_private_vars: Option<&'a HashMap<String, UserDefinedVarDef>>,
+    pub allow_private_vars: Option<&'a rustc_hash::FxHashMap<String, UserDefinedVarDef>>,
     pub position: Option<ScriptPosition>,
 }
 
@@ -313,12 +312,26 @@ pub fn parse_str_form_word(
     })
 }
 
+#[derive(Clone, Copy)]
+enum VarArgParent<'a> {
+    Builtin(VariableCode),
+    Erd { var_name: &'a str },
+}
+
 pub fn reduce_variable_argument(
     wc: &mut WordCollection,
     var_code: Option<VariableCode>,
     ctx: &mut ParseContext<'_>,
 ) -> Result<Expr, EmueraError> {
-    reduce_term(wc, false, TermEndWith::EOL, var_code, true, ctx)?
+    reduce_subscript(wc, var_code.map(VarArgParent::Builtin), ctx)
+}
+
+fn reduce_subscript(
+    wc: &mut WordCollection,
+    parent: Option<VarArgParent<'_>>,
+    ctx: &mut ParseContext<'_>,
+) -> Result<Expr, EmueraError> {
+    reduce_term(wc, false, TermEndWith::EOL, parent, true, ctx)?
         .ok_or_else(|| EmueraError::code("変数の:の後に引数がありません"))
 }
 
@@ -368,7 +381,7 @@ fn reduce_case_expression(
 fn reduce_identifier(
     wc: &mut WordCollection,
     id_str: &str,
-    var_code: Option<VariableCode>,
+    parent: Option<VarArgParent<'_>>,
     is_var_arg: bool,
     ctx: &mut ParseContext<'_>,
 ) -> Result<Expr, EmueraError> {
@@ -414,9 +427,12 @@ fn reduce_identifier(
         return Ok(Expr::Var(vref));
     }
 
-    if let Some(code) = var_code
-        && ctx.constant.is_defined(code, id_str)
-    {
+    let is_keyword = match parent {
+        Some(VarArgParent::Builtin(code)) => ctx.constant.is_defined(code, id_str),
+        Some(VarArgParent::Erd { var_name }) => ctx.constant.is_erd_defined(var_name, id_str),
+        None => false,
+    };
+    if is_keyword {
         return Ok(Expr::Str(id_str.to_string()));
     }
 
@@ -466,8 +482,15 @@ fn parse_variable_subscripts(
     wc: &mut WordCollection,
     ctx: &mut ParseContext<'_>,
 ) -> Result<VariableRef, EmueraError> {
-    let var_code = match &resolved {
-        ResolvedVariable::Builtin(c) | ResolvedVariable::Local(c) => Some(*c),
+    let parent = match &resolved {
+        ResolvedVariable::Builtin(code) | ResolvedVariable::Local(code) => {
+            Some(VarArgParent::Builtin(*code))
+        }
+        ResolvedVariable::UserGlobal(def) | ResolvedVariable::UserChara { def, .. }
+            if ctx.config.use_erd && !def.lengths.is_empty() =>
+        {
+            Some(VarArgParent::Erd { var_name: &def.name })
+        }
         _ => None,
     };
     let mut raw_args = Vec::new();
@@ -478,7 +501,7 @@ fn parse_variable_subscripts(
             )));
         }
         wc.shift_next();
-        raw_args.push(reduce_variable_argument(wc, var_code, ctx)?);
+        raw_args.push(reduce_subscript(wc, parent, ctx)?);
     }
     build_variable_ref(raw_name, resolved, sub_key, raw_args, ctx)
 }
@@ -725,6 +748,21 @@ fn build_variable_ref(
                     arg_index: idx as i32,
                     str_expr: Box::new(inner),
                 };
+            } else if ctx.config.use_erd
+                && let VarTarget::UserGlobal(var_name) | VarTarget::UserChara { name: var_name, .. } = &target
+            {
+                if is_chara && idx == 0 {
+                    return Err(EmueraError::code(format!(
+                        "キャラクタ変数{name}の登録番号を文字列で指定することはできません"
+                    )));
+                }
+                let dim = if is_chara { idx } else { idx + 1 } as u8;
+                let inner = std::mem::replace(arg, Expr::Null);
+                *arg = Expr::ErdStrArg {
+                    var_name: var_name.clone(),
+                    dim,
+                    str_expr: Box::new(inner),
+                };
             } else {
                 return Err(EmueraError::code(format!(
                     "変数{name}の要素を文字列で指定することはできません"
@@ -751,7 +789,7 @@ fn reduce_term(
     wc: &mut WordCollection,
     allow_keyword_to: bool,
     end_with: TermEndWith,
-    var_code: Option<VariableCode>,
+    parent: Option<VarArgParent<'_>>,
     var_arg: bool,
     ctx: &mut ParseContext<'_>,
 ) -> Result<Option<Expr>, EmueraError> {
@@ -779,7 +817,7 @@ fn reduce_term(
                 if eq_var_name(&id_str, "IS", ctx.config) {
                     return Err(EmueraError::code("ISキーワードはここでは使用できません"));
                 }
-                let expr = reduce_identifier(wc, &id_str, var_code, var_arg, ctx)?;
+                let expr = reduce_identifier(wc, &id_str, parent, var_arg, ctx)?;
                 stack.push_expr(expr)?;
                 if var_arg {
                     break;

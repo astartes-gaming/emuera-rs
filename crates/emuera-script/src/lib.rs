@@ -11,6 +11,7 @@ pub mod instruction;
 pub mod methods;
 pub mod parser;
 pub mod program;
+pub mod regex_util;
 pub mod value;
 pub mod var_eval;
 
@@ -34,6 +35,7 @@ pub use ident::{
     DefinedNameType, IdentifierDictionary, ResolvedVariable, UserMethodParam, UserMethodSignature,
 };
 pub use instruction::{ArgKind, FunctionCode, InstructionFlags, InstructionMeta};
+pub use methods::runtime_bridge::format_chara_brief;
 pub use methods::id::{BUILTIN_METHODS, BuiltinMethodId, BuiltinMethodMeta};
 pub use parser::{
     ArgsEndWith, ParseContext, TermEndWith, make_binary_expr, make_ternary_expr,

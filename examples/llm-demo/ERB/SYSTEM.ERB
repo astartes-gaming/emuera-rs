@@ -1,0 +1,82 @@
+﻿;=====================================================================
+; ゲームの進行（タイトル → 開店 → メニュー）
+;=====================================================================
+@EVENTFIRST
+; キャラ0（あなた）は起動時に自動で登録される
+ADDCHARA 1
+TARGET = 灯
+CFLAG:灯:好感度 = 0
+CFLAG:灯:来店日数 = 1
+CSTR:灯:気分 = calm
+CSTR:灯:関係 = 初めて来た客
+DAY = 1
+今日の記録 =
+思い出番号 = 0
+CALL OPENING
+BEGIN SHOP
+
+@EVENTLOAD
+PRINTFORML カウベルが鳴った。%CALLNAME:灯%「あ、いらっしゃいませ。……また来てくれたんですね」
+PRINTL
+
+;---------------------------------------------------------------------
+; オープニング：LLM_STREAM で情景描写をストリーミング表示する
+;---------------------------------------------------------------------
+@OPENING
+#DIMS 指示
+DRAWLINE
+PRINTL 商店街のはずれ、古い木の扉を押すと、カウベルが小さく鳴った。
+PRINTL
+IF LLM_READY()
+	指示 '= "雨上がりの夕方、商店街のはずれにある小さな喫茶店『ひだまり』に、初めての客が入ってきた。店内の様子を、三人称で2文だけ描写して。人物の台詞は書かないこと。"
+	SETCOLOR 0xB0C4DE
+	LLM_STREAM 指示, ナレーター設定(), 200
+	RESETCOLOR
+	SIF RESULT != 0
+		CALL AI失敗表示(RESULT)
+ELSE
+	SETCOLOR 0xB0C4DE
+	PRINTL 焙煎した豆の香りと、古いレコードの音。窓際では茶トラの猫が丸くなって眠っている。
+	RESETCOLOR
+ENDIF
+PRINTL
+CALL 灯の台詞("いらっしゃいませ。……あ、初めての方ですよね？　どうぞ、お好きな席へ", "shy")
+PRINTL
+PRINTL （ヒント：[105] で LLM の接続状態を確認できます）
+WAIT
+
+;---------------------------------------------------------------------
+; メニュー
+;---------------------------------------------------------------------
+@SHOW_SHOP
+DRAWLINE
+PRINTFORML {DAY}日目　喫茶ひだまり　　%CALLNAME:灯%　好感度：{CFLAG:灯:好感度}　気分：%気分名(CSTR:灯:気分)%　関係：%CSTR:灯:関係%
+PRINTFORML AI：\@ LLM_READY() ? 接続中（灯は LLM で会話します） # オフライン（定型文で動作します） \@
+DRAWLINE
+PRINTL [101] 話しかける（自由入力）　　　…… LLM_JSON で返答と好感度変化を生成
+PRINTL [102] 話題をふる　　　　　　　　　…… LLM_STREAM で返答をストリーミング表示
+PRINTL [103] 思い出話をする　　　　　　　…… LLM_MEM_SEARCH ＋ LLM_CHAT
+PRINTL [104] 灯のことを知る　　　　　　　…… LLM_CHARA_BRIEF ＋ #LLM_EXPOSE
+PRINTL [105] AI 接続状態
+PRINTL [106] 店を出る（一日を終える）　　…… LLM_STREAM で灯の日記を生成
+PRINTL [108] セーブ　　[109] ロード　　（思い出もセーブデータと一緒に保存されます）
+
+@USERSHOP
+SELECTCASE RESULT
+	CASE 101
+		CALL 自由会話
+	CASE 102
+		CALL 話題会話
+	CASE 103
+		CALL 思い出話
+	CASE 104
+		CALL 灯のプロフィール
+	CASE 105
+		CALL AI状態
+	CASE 106
+		CALL 一日の終わり
+	CASE 108
+		SAVEGAME
+	CASE 109
+		LOADGAME
+ENDSELECT

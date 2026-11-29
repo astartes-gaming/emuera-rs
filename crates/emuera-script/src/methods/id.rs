@@ -71,6 +71,21 @@ macro_rules! define_builtin_methods {
 
 use ValueType::{Int, Str};
 
+impl BuiltinMethodId {
+    pub fn is_llm_opt_in(self) -> bool {
+        matches!(
+            self,
+            Self::LlmReady
+                | Self::LlmLastError
+                | Self::LlmCharaBrief
+                | Self::LlmJsonInt
+                | Self::LlmJsonStr
+                | Self::LlmJsonBool
+                | Self::LlmEscapeHtml
+        )
+    }
+}
+
 define_builtin_methods! {
     // Character data & CSV queries
     (GetChara, "GETCHARA", Int, false, false),
@@ -92,6 +107,11 @@ define_builtin_methods! {
     (FindChara, "FINDCHARA", Int, false, false),
     (FindLastChara, "FINDLASTCHARA", Int, false, false),
     (ExistCsv, "EXISTCSV", Int, true, false),
+    // Emuera.NET: 名前からキャラ番号を引く (該当なしは -1)
+    (GetCsvNoByName, "GETCSVNOBYNAME", Int, true, false),
+    (GetCsvNoByCallName, "GETCSVNOBYCALLNAME", Int, true, false),
+    (GetCsvNoByNickName, "GETCSVNOBYNICKNAME", Int, true, false),
+    (GetCsvNoByMasterName, "GETCSVNOBYMASTERNAME", Int, true, false),
 
     // General / console / save queries
     (VarSize, "VARSIZE", Int, true, true),
@@ -153,6 +173,7 @@ define_builtin_methods! {
     (MinCArray, "MINCARRAY", Int, false, false),
     (GetBit, "GETBIT", Int, true, false),
     (GetNum, "GETNUM", Int, true, true),
+    (ErdName, "ERDNAME", Str, true, true),
     (GetPalamLv, "GETPALAMLV", Int, false, false),
     (GetExpLv, "GETEXPLV", Int, false, false),
     (FindElement, "FINDELEMENT", Int, true, true),
@@ -160,7 +181,7 @@ define_builtin_methods! {
     (InRange, "INRANGE", Int, true, false),
     (InRangeArray, "INRANGEARRAY", Int, false, false),
     (InRangeCArray, "INRANGECARRAY", Int, false, false),
-    (GetNumB, "GETNUMB", Int, true, false),
+    (GetNumB, "GETNUMB", Int, true, true),
     (ArrayMSort, "ARRAYMSORT", Int, false, true),
 
     // Strings & config
@@ -185,6 +206,8 @@ define_builtin_methods! {
     (IsNumeric, "ISNUMERIC", Int, true, false),
     (Escape, "ESCAPE", Str, true, false),
     (EncodeToUni, "ENCODETOUNI", Int, true, false),
+    // Emuera.NET: UTF-8 バイト列の xxHash32 (seed 0)
+    (HashXxh32, "HASH_XXH32", Int, false, false),
     (CharAtU, "CHARATU", Str, true, false),
     (GetLineStr, "GETLINESTR", Str, true, false),
     (StrForm, "STRFORM", Str, true, true),
@@ -215,6 +238,52 @@ define_builtin_methods! {
     (IsActive, "ISACTIVE", Int, false, false),
     (SaveText, "SAVETEXT", Int, false, false),
     (LoadText, "LOADTEXT", Str, false, false),
+    // EM+EE Phase 5 (methods/runtime_bridge.rs)
+    (GDrawText, "GDRAWTEXT", Int, false, false),
+    (GDrawLine, "GDRAWLINE", Int, false, false),
+    (GDashStyle, "GDASHSTYLE", Int, false, false),
+    (GDrawGWithRotate, "GDRAWGWITHROTATE", Int, false, false),
+    (GGetFont, "GGETFONT", Str, false, false),
+    (GGetFontSize, "GGETFONTSIZE", Int, false, false),
+    (GGetFontStyle, "GGETFONTSTYLE", Int, false, false),
+    (GGetTextSize, "GGETTEXTSIZE", Int, false, false),
+    (GGetPen, "GGETPEN", Int, false, false),
+    (GGetPenWidth, "GGETPENWIDTH", Int, false, false),
+    (GGetBrush, "GGETBRUSH", Int, false, false),
+    (SpriteDisposeAll, "SPRITEDISPOSEALL", Int, false, false),
+    (ExistSound, "EXISTSOUND", Int, false, false),
+    (MoveTextBox, "MOVETEXTBOX", Int, false, false),
+    (ResumeTextBox, "RESUMETEXTBOX", Int, false, false),
+    // EM+EE Phase 2 (methods/reflect.rs)
+    (ExistFunction, "EXISTFUNCTION", Int, false, false),
+    (ExistMeth, "EXISTMETH", Int, false, false),
+    (GetMeth, "GETMETH", Int, false, false),
+    (GetMethS, "GETMETHS", Str, false, false),
+    (ExistVar, "EXISTVAR", Int, false, false),
+    (EnumFuncBeginsWith, "ENUMFUNCBEGINSWITH", Int, false, false),
+    (EnumFuncEndsWith, "ENUMFUNCENDSWITH", Int, false, false),
+    (EnumFuncWith, "ENUMFUNCWITH", Int, false, false),
+    (EnumVarBeginsWith, "ENUMVARBEGINSWITH", Int, false, false),
+    (EnumVarEndsWith, "ENUMVARENDSWITH", Int, false, false),
+    (EnumVarWith, "ENUMVARWITH", Int, false, false),
+    (EnumMacroBeginsWith, "ENUMMACROBEGINSWITH", Int, false, false),
+    (EnumMacroEndsWith, "ENUMMACROENDSWITH", Int, false, false),
+    (EnumMacroWith, "ENUMMACROWITH", Int, false, false),
+    (IsDefined, "ISDEFINED", Int, false, false),
+    (GetVar, "GETVAR", Int, false, false),
+    (GetVarS, "GETVARS", Str, false, false),
+    (SetVar, "SETVAR", Int, false, false),
+    (VarSetEx, "VARSETEX", Int, false, false),
+    (RegExpMatch, "REGEXPMATCH", Int, false, false),
+    (EnumFiles, "ENUMFILES", Int, false, false),
+    (ExistFile, "EXISTFILE", Int, false, false),
+    (GetMemoryUsage, "GETMEMORYUSAGE", Int, false, false),
+    (ClearMemory, "CLEARMEMORY", Int, false, false),
+    (GetDoingFunction, "GETDOINGFUNCTION", Str, false, false),
+    (GetDisplayLine, "GETDISPLAYLINE", Str, false, false),
+    (HtmlStringLen, "HTML_STRINGLEN", Int, false, false),
+    (HtmlStringLines, "HTML_STRINGLINES", Int, false, false),
+    (HtmlSubString, "HTML_SUBSTRING", Str, false, false),
     (GCreated, "GCREATED", Int, false, false),
     (GWidth, "GWIDTH", Int, false, false),
     (GHeight, "GHEIGHT", Int, false, false),
@@ -247,6 +316,72 @@ define_builtin_methods! {
     (SpriteAnimeCreate, "SPRITEANIMECREATE", Int, false, false),
     (SpriteAnimeAddFrame, "SPRITEANIMEADDFRAME", Int, false, false),
     (SetAnimeTimer, "SETANIMETIMER", Int, false, false),
+
+    // Opt-in LLM queries
+    (LlmReady, "LLM_READY", Int, false, false),
+    (LlmLastError, "LLM_LAST_ERROR", Str, false, false),
+    (LlmCharaBrief, "LLM_CHARA_BRIEF", Str, false, false),
+    (LlmJsonInt, "LLM_JSON_INT", Int, false, false),
+    (LlmJsonStr, "LLM_JSON_STR", Str, false, false),
+    (LlmJsonBool, "LLM_JSON_BOOL", Int, false, false),
+    (LlmEscapeHtml, "LLM_ESCAPE_HTML", Str, false, false),
+    (ArrayMSortEx, "ARRAYMSORTEX", Int, false, true),
+    (XmlDocument, "XML_DOCUMENT", Int, false, true),
+    (XmlRelease, "XML_RELEASE", Int, false, true),
+    (XmlExist, "XML_EXIST", Int, false, true),
+    (XmlToStr, "XML_TOSTR", Str, false, true),
+    (XmlGet, "XML_GET", Int, false, true),
+    (XmlGetByName, "XML_GET_BYNAME", Int, false, true),
+    (XmlSet, "XML_SET", Int, false, true),
+    (XmlSetByName, "XML_SET_BYNAME", Int, false, true),
+    (XmlAddNode, "XML_ADDNODE", Int, false, true),
+    (XmlAddNodeByName, "XML_ADDNODE_BYNAME", Int, false, true),
+    (XmlRemoveNode, "XML_REMOVENODE", Int, false, true),
+    (XmlRemoveNodeByName, "XML_REMOVENODE_BYNAME", Int, false, true),
+    (XmlReplace, "XML_REPLACE", Int, false, true),
+    (XmlReplaceByName, "XML_REPLACE_BYNAME", Int, false, true),
+    (XmlAddAttribute, "XML_ADDATTRIBUTE", Int, false, true),
+    (XmlAddAttributeByName, "XML_ADDATTRIBUTE_BYNAME", Int, false, true),
+    (XmlRemoveAttribute, "XML_REMOVEATTRIBUTE", Int, false, true),
+    (XmlRemoveAttributeByName, "XML_REMOVEATTRIBUTE_BYNAME", Int, false, true),
+    (MapCreate, "MAP_CREATE", Int, false, true),
+    (MapExist, "MAP_EXIST", Int, false, true),
+    (MapRelease, "MAP_RELEASE", Int, false, true),
+    (MapGet, "MAP_GET", Str, false, true),
+    (MapHas, "MAP_HAS", Int, false, true),
+    (MapSet, "MAP_SET", Int, false, true),
+    (MapRemove, "MAP_REMOVE", Int, false, true),
+    (MapSize, "MAP_SIZE", Int, false, true),
+    (MapClear, "MAP_CLEAR", Int, false, true),
+    (MapGetKeys, "MAP_GETKEYS", Str, false, true),
+    (MapToXml, "MAP_TOXML", Str, false, true),
+    (MapFromXml, "MAP_FROMXML", Int, false, true),
+    (DtCreate, "DT_CREATE", Int, false, true),
+    (DtExist, "DT_EXIST", Int, false, true),
+    (DtRelease, "DT_RELEASE", Int, false, true),
+    (DtClear, "DT_CLEAR", Int, false, true),
+    (DtNoCase, "DT_NOCASE", Int, false, true),
+    (DtColumnAdd, "DT_COLUMN_ADD", Int, false, true),
+    (DtColumnExist, "DT_COLUMN_EXIST", Int, false, true),
+    (DtColumnRemove, "DT_COLUMN_REMOVE", Int, false, true),
+    (DtColumnLength, "DT_COLUMN_LENGTH", Int, false, true),
+    (DtColumnNames, "DT_COLUMN_NAMES", Int, false, true),
+    (DtRowAdd, "DT_ROW_ADD", Int, false, true),
+    (DtRowSet, "DT_ROW_SET", Int, false, true),
+    (DtRowRemove, "DT_ROW_REMOVE", Int, false, true),
+    (DtRowLength, "DT_ROW_LENGTH", Int, false, true),
+    (DtCellGet, "DT_CELL_GET", Int, false, true),
+    (DtCellGetS, "DT_CELL_GETS", Str, false, true),
+    (DtCellIsNull, "DT_CELL_ISNULL", Int, false, true),
+    (DtCellSet, "DT_CELL_SET", Int, false, true),
+    (DtSelect, "DT_SELECT", Int, false, true),
+    (DtToXml, "DT_TOXML", Str, false, true),
+    (DtFromXml, "DT_FROMXML", Int, false, true),
+    (MouseB, "MOUSEB", Str, false, false),
+    (GetTextBox, "GETTEXTBOX", Str, false, false),
+    (SetTextBox, "SETTEXTBOX", Int, false, false),
+    (FlowInput, "FLOWINPUT", Int, false, false),
+    (FlowInputs, "FLOWINPUTS", Int, false, false),
 }
 
 #[cfg(test)]
@@ -258,6 +393,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 160);
+        assert_eq!(BUILTIN_METHODS.len(), 274);
     }
 }

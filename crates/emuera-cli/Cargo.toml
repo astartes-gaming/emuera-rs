@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mimalloc = { workspace = true }
 emuera-content = { path = "../emuera-content" }
 emuera-core = { path = "../emuera-core" }
 emuera-data = { path = "../emuera-data" }
@@ -12,3 +13,5 @@ emuera-script = { path = "../emuera-script" }
 emuera-runtime = { path = "../emuera-runtime" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+emuera-llm = { path = "../emuera-llm" }
+tokio.workspace = true

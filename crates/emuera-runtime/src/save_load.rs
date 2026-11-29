@@ -20,6 +20,8 @@
 use emuera_core::{
     Config, EmueraError, ReplaceConfig, UseLanguage, decode_era_bytes, encode_era_str,
 };
+use emuera_data::constant::VarExtConfig;
+use emuera_data::em_ext::{EmDataTable, EmExtData, EmMap, EmXmlDoc};
 use emuera_data::var_code::{
     COUNT_SAVE_CHARACTER_INTEGER, COUNT_SAVE_CHARACTER_INTEGER_ARRAY, COUNT_SAVE_CHARACTER_STRING,
     COUNT_SAVE_CHARACTER_STRING_ARRAY, COUNT_SAVE_INTEGER, COUNT_SAVE_INTEGER_ARRAY,
@@ -31,7 +33,9 @@ use emuera_data::{
 };
 use emuera_script::{IdentifierDictionary, ResolvedVariable};
 use serde::{Deserialize, Serialize};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Validity of a save slot (`EraDataState`).
@@ -121,7 +125,7 @@ fn slot_file_name(slot: i64) -> Result<String, EmueraError> {
     Ok(format!("save{slot:02}.sav"))
 }
 
-fn sav_path(base_dir: &Path, config: &Config, slot: i64) -> Result<PathBuf, EmueraError> {
+pub fn save_file_path(base_dir: &Path, config: &Config, slot: i64) -> Result<PathBuf, EmueraError> {
     Ok(resolve_sav_dir(base_dir, config).join(slot_file_name(slot)?))
 }
 
@@ -145,6 +149,11 @@ fn ensure_dir(dir: &Path) -> Result<(), EmueraError> {
 // binary format constants
 // ---------------------------------------------------------------------------------------------
 
+const BD_HEADER_ZIP: u64 = 0x0A50_495A_4152_4589;
+const MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
+const T_EM_MAP: u8 = 0x20;
+const T_EM_XML: u8 = 0x21;
+const T_EM_DT: u8 = 0x22;
 const BD_HEADER: u64 = 0x0A1A_0A0D_4152_4589;
 const BD_VERSION_1808: u32 = 1808;
 
@@ -287,6 +296,17 @@ impl BinWriter {
         self.buf.extend_from_slice(&BD_HEADER.to_le_bytes());
         self.buf.extend_from_slice(&BD_VERSION_1808.to_le_bytes());
         self.buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    fn finish(self, config: &Config) -> Result<Vec<u8>, EmueraError> {
+        if !(config.system_save_in_binary && config.zip_save_data) {
+            return Ok(self.buf);
+        }
+        let mut header = self.buf[..16].to_vec();
+        header[..8].copy_from_slice(&BD_HEADER_ZIP.to_le_bytes());
+        let mut encoder = GzEncoder::new(header, Compression::default());
+        encoder.write_all(&self.buf[16..])?;
+        Ok(encoder.finish()?)
     }
 
     fn file_type(&mut self, t: EraSaveFileType) {
@@ -1872,7 +1892,125 @@ fn text_read_vars_ext(r: &mut TextReader, vars: &mut VariableData) -> Result<(),
 // whole-file encoders / decoders
 // ---------------------------------------------------------------------------------------------
 
-fn encode_normal_binary(vars: &VariableData, text: &str) -> Vec<u8> {
+fn binary_reader<'a>(
+    bytes: &'a [u8],
+    decompressed: &'a mut Vec<u8>,
+) -> Result<Option<BinReader<'a>>, EmueraError> {
+    if !bytes.starts_with(&BD_HEADER_ZIP.to_le_bytes()) {
+        return Ok(BinReader::create(bytes));
+    }
+    let mut header = BinReader { buf: bytes, pos: 8 };
+    if header.u32()? != BD_VERSION_1808 || header.u32()? != 0 {
+        return Err(file_err(MSG_BROKEN));
+    }
+    GzDecoder::new(&bytes[header.pos..])
+        .take((MAX_DECOMPRESSED + 1) as u64)
+        .read_to_end(decompressed)?;
+    if decompressed.len() > MAX_DECOMPRESSED {
+        return Err(file_err("Compressed save exceeds 256 MiB"));
+    }
+    Ok(Some(BinReader { buf: decompressed, pos: 0 }))
+}
+
+fn write_em_section(
+    w: &mut BinWriter,
+    cfg: &VarExtConfig,
+    ext: &EmExtData,
+    global: bool,
+) -> Result<(), EmueraError> {
+    let (maps, xmls, tables) = if global {
+        (&cfg.global_maps, &cfg.global_xmls, &cfg.global_dts)
+    } else {
+        (&cfg.save_maps, &cfg.save_xmls, &cfg.save_dts)
+    };
+    let start = w.buf.len();
+    for id in maps {
+        if let Some(map) = ext.maps.get(id) {
+            w.u8(T_EM_MAP);
+            w.string(id);
+            w.i32(i32::try_from(map.len()).map_err(|_| file_err("EM map has too many entries"))?);
+            for key in map.keys() {
+                w.string(&key);
+                w.string(map.get(&key).expect("existing map key"));
+            }
+        }
+    }
+    for id in xmls {
+        if let Some(doc) = ext.xmls.get(id) {
+            w.u8(T_EM_XML);
+            w.string(id);
+            w.string(&doc.outer_xml((0, None)));
+        }
+    }
+    for id in tables {
+        if let Some(table) = ext.data_tables.get(id) {
+            let (schema, data) = table.to_xml_pair();
+            w.u8(T_EM_DT);
+            w.string(id);
+            w.string(&schema);
+            w.string(&data);
+        }
+    }
+    if w.buf.len() != start {
+        w.u8(T_EOF);
+    }
+    Ok(())
+}
+
+fn read_em_section(
+    r: &mut BinReader<'_>,
+    cfg: &VarExtConfig,
+    ext: &mut EmExtData,
+    global: bool,
+) -> Result<(), EmueraError> {
+    while r.remaining() > 0 {
+        match r.u8()? {
+            T_EOF => break,
+            T_EM_MAP => {
+                let id = r.string()?;
+                let count = usize::try_from(r.i32()?).map_err(|_| file_err(MSG_BROKEN))?;
+                if count > r.remaining() / 2 {
+                    return Err(file_err(MSG_BROKEN));
+                }
+                // Grow only as records are decoded, without preallocating from the file count.
+                let mut map = EmMap::new();
+                for _ in 0..count {
+                    map.set(r.string()?, r.string()?);
+                }
+                if if global { cfg.is_global_map(&id) } else { cfg.is_save_map(&id) } {
+                    ext.maps.insert(id, map);
+                }
+            }
+            T_EM_XML => {
+                let id = r.string()?;
+                let xml = r.string()?;
+                if if global { cfg.is_global_xml(&id) } else { cfg.is_save_xml(&id) } {
+                    let doc = EmXmlDoc::parse(&xml).map_err(|e| file_err(e.to_string()))?;
+                    ext.xmls.insert(id, doc);
+                }
+            }
+            T_EM_DT => {
+                let id = r.string()?;
+                let schema = r.string()?;
+                let data = r.string()?;
+                if if global { cfg.is_global_dt(&id) } else { cfg.is_save_dt(&id) } {
+                    let table = EmDataTable::from_xml_pair(&id, &schema, &data)
+                        .map_err(|e| file_err(e.to_string()))?;
+                    ext.data_tables.insert(id, table);
+                }
+            }
+            _ => return Err(file_err(MSG_BROKEN)),
+        }
+    }
+    Ok(())
+}
+
+fn encode_normal_binary(
+    vars: &VariableData,
+    text: &str,
+    config: &Config,
+    constant: &ConstantData,
+) -> Result<Vec<u8>, EmueraError> {
     let gb = &vars.game_base;
     let mut w = BinWriter::new();
     w.header();
@@ -1888,7 +2026,8 @@ fn encode_normal_binary(vars: &VariableData, text: &str) -> Vec<u8> {
         w.with_key(&key, &v);
     }
     w.u8(T_EOF);
-    w.buf
+    write_em_section(&mut w, &constant.var_ext, &vars.em_ext, false)?;
+    w.finish(config)
 }
 
 fn encode_normal_text(vars: &VariableData, text: &str, config: &Config) -> Vec<u8> {
@@ -1950,6 +2089,7 @@ fn decode_normal_binary(
     idents: &IdentifierDictionary,
     vars: &mut VariableData,
 ) -> Result<(), EmueraError> {
+    vars.em_ext.prepare_for_load_save(&constant.var_ext);
     if r.file_type()? != EraSaveFileType::Normal {
         return Err(file_err(MSG_BROKEN));
     }
@@ -1969,7 +2109,7 @@ fn decode_normal_binary(
         vars.characters.push(ch);
     }
     while load_variable_binary(r, idents, vars)? {}
-    Ok(())
+    read_em_section(r, &constant.var_ext, &mut vars.em_ext, false)
 }
 
 fn decode_normal_text(
@@ -2032,7 +2172,8 @@ fn check_file(
         return result(EraDataState::InvalidFile, MSG_READ_ERROR);
     };
     let outcome: Result<EraDataResult, EmueraError> = (|| {
-        if let Some(mut r) = BinReader::create(&bytes) {
+        let mut decompressed = Vec::new();
+        if let Some(mut r) = binary_reader(&bytes, &mut decompressed)? {
             if r.file_type()? != kind {
                 return Ok(result(EraDataState::InvalidFile, MSG_BROKEN));
             }
@@ -2063,7 +2204,7 @@ fn check_file(
 
 /// `CheckData`: inspects save slot `slot` under `base_dir`.
 pub fn check_data(base_dir: &Path, slot: i64, config: &Config, vars: &VariableData) -> EraDataResult {
-    match sav_path(base_dir, config, slot) {
+    match save_file_path(base_dir, config, slot) {
         Ok(path) => check_file(&path, EraSaveFileType::Normal, config, &vars.game_base),
         Err(_) => EraDataResult {
             state: EraDataState::FileNotFound,
@@ -2098,12 +2239,12 @@ pub fn save_to(
     slot: i64,
     message: &str,
     config: &Config,
-    _constant: &ConstantData,
+    constant: &ConstantData,
     vars: &VariableData,
 ) -> Result<(), EmueraError> {
-    let path = sav_path(base_dir, config, slot)?;
+    let path = save_file_path(base_dir, config, slot)?;
     let bytes = if config.system_save_in_binary {
-        encode_normal_binary(vars, message)
+        encode_normal_binary(vars, message, config, constant)?
     } else {
         encode_normal_text(vars, message, config)
     };
@@ -2122,13 +2263,14 @@ pub fn load_from(
     idents: &IdentifierDictionary,
     vars: &mut VariableData,
 ) -> Result<(), EmueraError> {
-    let path = sav_path(base_dir, config, slot)?;
+    let path = save_file_path(base_dir, config, slot)?;
     if !path.is_file() {
         return Err(EmueraError::exe("存在しないパスを呼び出した"));
     }
     let bytes = std::fs::read(&path)?;
     let mut staging = vars.clone();
-    if let Some(mut r) = BinReader::create(&bytes) {
+    let mut decompressed = Vec::new();
+    if let Some(mut r) = binary_reader(&bytes, &mut decompressed)? {
         decode_normal_binary(&mut r, replace, constant, idents, &mut staging)?;
     } else {
         let mut r = TextReader::new(&bytes, config);
@@ -2140,7 +2282,7 @@ pub fn load_from(
 }
 
 pub fn del_data(base_dir: &Path, slot: i64, config: &Config) -> Result<(), EmueraError> {
-    let path = sav_path(base_dir, config, slot)?;
+    let path = save_file_path(base_dir, config, slot)?;
     if !path.is_file() {
         return Ok(());
     }
@@ -2158,6 +2300,7 @@ pub fn del_data(base_dir: &Path, slot: i64, config: &Config) -> Result<(), Emuer
 pub fn save_global(
     base_dir: &Path,
     config: &Config,
+    constant: &ConstantData,
     vars: &VariableData,
 ) -> Result<(), EmueraError> {
     let gb = &vars.game_base;
@@ -2172,7 +2315,8 @@ pub fn save_global(
             w.with_key(&key, &v);
         }
         w.u8(T_EOF);
-        w.buf
+        write_em_section(&mut w, &constant.var_ext, &vars.em_ext, true)?;
+        w.finish(config)?
     } else {
         let mut w = TextWriter::new();
         w.int(gb.unique_code);
@@ -2194,6 +2338,7 @@ pub fn save_global(
 pub fn load_global(
     base_dir: &Path,
     config: &Config,
+    constant: &ConstantData,
     idents: &IdentifierDictionary,
     vars: &mut VariableData,
 ) -> Result<bool, EmueraError> {
@@ -2206,7 +2351,8 @@ pub fn load_global(
     };
     let mut staging = vars.clone();
     let outcome: Result<bool, EmueraError> = (|| {
-        if let Some(mut r) = BinReader::create(&bytes) {
+        let mut decompressed = Vec::new();
+        if let Some(mut r) = binary_reader(&bytes, &mut decompressed)? {
             if r.file_type()? != EraSaveFileType::Global {
                 return Ok(false);
             }
@@ -2219,7 +2365,9 @@ pub fn load_global(
                 return Ok(false);
             }
             r.string()?;
+            staging.em_ext.clear_global_before_load(&constant.var_ext);
             while load_variable_binary(&mut r, idents, &mut staging)? {}
+            read_em_section(&mut r, &constant.var_ext, &mut staging.em_ext, true)?;
         } else {
             let mut r = TextReader::new(&bytes, config);
             let unique = r.read_i64()?;
@@ -2250,7 +2398,7 @@ pub fn save_chara(
     file: &str,
     desc: &str,
     charas: &[usize],
-    _config: &Config,
+    config: &Config,
     vars: &VariableData,
 ) -> Result<(), EmueraError> {
     let path = chara_path(base_dir, file)?;
@@ -2272,7 +2420,7 @@ pub fn save_chara(
     w.u8(T_EOF);
     ensure_dir(&resolve_dat_dir(base_dir))
         .map_err(|_| EmueraError::code("datフォルダーの作成に失敗しました"))?;
-    std::fs::write(path, w.buf)?;
+    std::fs::write(path, w.finish(config)?)?;
     Ok(())
 }
 
@@ -2291,7 +2439,8 @@ pub fn load_chara(
         return Ok(false);
     }
     let bytes = std::fs::read(&path)?;
-    let Some(mut r) = BinReader::create(&bytes) else {
+    let mut decompressed = Vec::new();
+    let Some(mut r) = binary_reader(&bytes, &mut decompressed)? else {
         return Ok(false);
     };
     if r.file_type()? != EraSaveFileType::Chara {
@@ -2429,6 +2578,109 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn zipped_binary_roundtrip_and_header() {
+        for zip in [false, true] {
+            let dir = TempDir::new("zip");
+            let mut w = make_world(true, true);
+            fill(&mut w);
+            w.config.zip_save_data = zip;
+            w.constant.var_ext.save_maps.push("saved".into());
+            w.constant.var_ext.global_maps.push("global".into());
+            for id in ["saved", "global", "ignored"] {
+                w.vars.em_ext.maps.entry(id.into()).or_default().set("key".into(), id.into());
+            }
+            save_to(&dir.0, 0, "memo", &w.config, &w.constant, &w.vars).unwrap();
+            save_global(&dir.0, &w.config, &w.constant, &w.vars).unwrap();
+            save_chara(&dir.0, "party", "party", &[0], &w.config, &w.vars).unwrap();
+            let path = save_file_path(&dir.0, &w.config, 0).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            if zip {
+                assert_eq!(&bytes[..18], b"\x89ERAZIP\n\x10\x07\0\0\0\0\0\0\x1f\x8b");
+            } else {
+                assert_eq!(&bytes[..8], &BD_HEADER.to_le_bytes());
+            }
+            assert_eq!(check_data(&dir.0, 0, &w.config, &w.vars).state, EraDataState::Ok);
+            let mut target = make_world(true, true);
+            target.constant.var_ext = w.constant.var_ext.clone();
+            assert_eq!(check_chara_data(&dir.0, "party", &target.config, &target.vars).state, EraDataState::Ok);
+            assert!(load_chara(&dir.0, "party", &target.config, &target.constant, &target.idents, &mut target.vars).unwrap());
+            load_from(&dir.0, 0, &target.config, &target.replace, &target.constant, &target.idents, &mut target.vars).unwrap();
+            assert_same_core(&w.vars, &target.vars, true);
+            assert_eq!(target.vars.em_ext.maps.len(), 1);
+            assert_eq!(target.vars.em_ext.maps["saved"].get("key"), Some("saved"));
+            assert!(load_global(&dir.0, &target.config, &target.constant, &target.idents, &mut target.vars).unwrap());
+            assert_eq!(target.vars.em_ext.maps.len(), 2);
+            assert_eq!(target.vars.em_ext.maps["global"].get("key"), Some("global"));
+        }
+    }
+
+    #[test]
+    fn em_section_order_filter_and_invalid_counts() {
+        let mut cfg = VarExtConfig {
+            save_maps: vec!["ignored".into(), "kept".into(), "absent".into()],
+            save_xmls: vec!["xml".into()],
+            save_dts: vec!["table".into()],
+            ..VarExtConfig::default()
+        };
+        let mut ext = EmExtData::default();
+        ext.maps.entry("ignored".into()).or_default();
+        ext.maps.entry("kept".into()).or_default().set("キー".into(), "値".into());
+        ext.maps.entry("unregistered".into()).or_default();
+        ext.xmls.insert("xml".into(), EmXmlDoc::parse("<r><x/></r>").unwrap());
+        use emuera_data::em_ext::datatable::{DtCell, DtColumnType};
+        let mut table = EmDataTable::new("table");
+        table.add_column("number", DtColumnType::Int16).unwrap();
+        table.add_column("text", DtColumnType::Str).unwrap();
+        table.add_row(&[
+            ("number".into(), Some(DtCell::Int(42))),
+            ("text".into(), Some(DtCell::Str("<&>".into()))),
+        ]).unwrap();
+        ext.data_tables.insert("table".into(), table);
+
+        let mut w = BinWriter::new();
+        w.u8(T_EOF);
+        write_em_section(&mut w, &cfg, &EmExtData::default(), false).unwrap();
+        assert_eq!(w.buf, [T_EOF]);
+        write_em_section(&mut w, &cfg, &ext, false).unwrap();
+        assert_eq!(w.buf[1], T_EM_MAP);
+        cfg.save_maps.remove(0);
+        let mut restored = EmExtData::default();
+        let mut reader = BinReader { buf: &w.buf, pos: 1 };
+        read_em_section(&mut reader, &cfg, &mut restored, false).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(restored.maps.len(), 1);
+        assert_eq!(restored.maps["kept"], ext.maps["kept"]);
+        assert_eq!(restored.xmls["xml"].outer_xml((0, None)), ext.xmls["xml"].outer_xml((0, None)));
+        assert_eq!(restored.data_tables["table"].to_xml_pair(), ext.data_tables["table"].to_xml_pair());
+
+        for count in [-1, i32::MAX] {
+            let mut w = BinWriter::new();
+            w.u8(T_EM_MAP);
+            w.string("kept");
+            w.i32(count);
+            assert!(read_em_section(&mut BinReader { buf: &w.buf, pos: 0 }, &cfg, &mut restored, false).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_and_oversized_gzip_are_rejected() {
+        let mut w = BinWriter::new();
+        w.header();
+        w.u8(T_EOF);
+        let config = Config { system_save_in_binary: true, zip_save_data: true, ..Config::default() };
+        let valid = w.finish(&config).unwrap();
+        let mut corrupt = valid.clone();
+        corrupt[18] = 0;
+        assert!(binary_reader(&corrupt, &mut Vec::new()).is_err());
+        assert!(binary_reader(&valid[..valid.len() - 1], &mut Vec::new()).is_err());
+
+        let mut encoder = GzEncoder::new(valid[..16].to_vec(), Compression::fast());
+        std::io::copy(&mut std::io::repeat(0).take((MAX_DECOMPRESSED + 1) as u64), &mut encoder).unwrap();
+        let oversized = encoder.finish().unwrap();
+        assert!(binary_reader(&oversized, &mut Vec::new()).is_err());
     }
 
     struct World {
@@ -2610,10 +2862,10 @@ mod tests {
         );
 
         // global
-        save_global(&dir.0, &w.config, &w.vars).unwrap();
+        save_global(&dir.0, &w.config, &w.constant, &w.vars).unwrap();
         assert!(dir.0.join("sav").join("global.sav").is_file());
         let mut g = make_world(binary, utf8);
-        assert!(load_global(&dir.0, &g.config, &g.idents, &mut g.vars).unwrap());
+        assert!(load_global(&dir.0, &g.config, &g.constant, &g.idents, &mut g.vars).unwrap());
         assert_eq!(g.vars.int_1d(VariableCode::GLOBAL), w.vars.int_1d(VariableCode::GLOBAL));
         assert_eq!(g.vars.str_1d(VariableCode::GLOBALS), w.vars.str_1d(VariableCode::GLOBALS));
         assert_eq!(g.vars.user_def_storage.get("UGLOBAL"), w.vars.user_def_storage.get("UGLOBAL"));
@@ -2982,7 +3234,7 @@ mod tests {
             };
             *cells.last_mut().unwrap() = Some("日本語♥".to_owned());
         }
-        let bytes = encode_normal_binary(&source.vars, "");
+        let bytes = encode_normal_binary(&source.vars, "", &source.config, &source.constant).unwrap();
         let mut r = BinReader::create(&bytes).unwrap();
         decode_normal_binary(&mut r, &target.replace, &target.constant, &target.idents, &mut target.vars)
             .unwrap();

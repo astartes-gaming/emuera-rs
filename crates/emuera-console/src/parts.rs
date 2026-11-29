@@ -4,6 +4,7 @@
 //! for the BMP).
 
 use crate::measure::StringMeasure;
+use crate::style::{DivDisplayMode, MixedNum, StyledBoxModel};
 use crate::style::{ConsoleConfig, DisplayLineAlignment, StringStyle, TooltipSettings};
 use emuera_core::{RgbColor, ScriptPosition};
 use serde::{Deserialize, Serialize};
@@ -104,7 +105,7 @@ impl StyledStringPart {
         self.width = measure.measure_text(
             &self.text,
             self.style.effective_font_name(cfg),
-            cfg.font_size,
+            self.style.effective_font_size(cfg),
             self.style.font_style,
         );
         self.x_subpixel = sub_pixel;
@@ -119,6 +120,8 @@ impl StyledStringPart {
 pub struct ImagePart {
     pub resource_name: String,
     pub button_resource_name: Option<String>,
+    #[serde(default)]
+    pub srcm: Option<String>,
     pub raw_height: i32,
     pub raw_width: i32,
     pub raw_ypos: i32,
@@ -168,6 +171,7 @@ impl ImagePart {
         Self {
             resource_name: resource_name.to_string(),
             button_resource_name: button_resource_name.map(ToString::to_string),
+            srcm: None,
             raw_height,
             raw_width,
             raw_ypos,
@@ -203,48 +207,71 @@ impl ImagePart {
         src_height: i32,
         cfg: &ConsoleConfig,
     ) -> Self {
+        Self::with_mixed_dims(
+            resource_name, button_resource_name, None,
+            [raw_height, raw_width, raw_ypos].map(|num| MixedNum { num, is_px: false }),
+            Some((src_width, src_height)), cfg,
+        )
+    }
+
+    pub(crate) fn with_mixed_dims(
+        resource_name: &str,
+        button_resource_name: Option<&str>,
+        srcm: Option<String>,
+        [raw_height, raw_width, raw_ypos]: [MixedNum; 3],
+        source_size: Option<(i32, i32)>,
+        cfg: &ConsoleConfig,
+    ) -> Self {
         let mut p = Self::new(
-            resource_name,
-            button_resource_name,
-            raw_height,
-            raw_width,
-            raw_ypos,
-            cfg,
+            resource_name, button_resource_name, raw_height.num, raw_width.num, raw_ypos.num, cfg,
         );
-        if src_height <= 0 {
-            return p;
+        if srcm.is_some() || [raw_height, raw_width, raw_ypos].iter().any(|n| n.is_px) {
+            let mut alt = format!("<img src='{}'", crate::html::escape(resource_name));
+            for (key, value) in [("srcb", button_resource_name), ("srcm", srcm.as_deref())] {
+                if let Some(value) = value {
+                    alt.push_str(&format!(" {key}='{}'", crate::html::escape(value)));
+                }
+            }
+            for (key, value) in [("height", raw_height), ("width", raw_width), ("ypos", raw_ypos)] {
+                if value.num != 0 || value.is_px {
+                    alt.push_str(&format!(" {key}='{value}'"));
+                }
+            }
+            alt.push('>');
+            p.alt_text = alt;
         }
-        let fs = cfg.font_size;
-        let mut height = if raw_height == 0 {
-            fs
-        } else {
-            fs * raw_height / 100
+        p.srcm = srcm;
+        let Some((src_width, src_height)) = source_size.filter(|(_, h)| *h > 0) else {
+            return p;
         };
-        let (mut width, sub) = if raw_width == 0 {
-            let w = src_width * height / src_height;
+        let fs = cfg.font_size;
+        let mut height = if raw_height == MixedNum::default() { fs } else { raw_height.resolve_px(fs) };
+        let (mut width, sub) = if raw_width == MixedNum::default() {
+            let w = (i64::from(src_width) * i64::from(height) / i64::from(src_height))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             (w, (src_width as f32 * height as f32) / src_height as f32 - w as f32)
         } else {
-            let w = fs * raw_width / 100;
-            (w, (fs as f32 * raw_width as f32 / 100.0) - w as f32)
+            let w = raw_width.resolve_px(fs);
+            (w, raw_width.resolve_px_f32(fs) - w as f32)
         };
-        let top = raw_ypos * fs / 100;
+        let top = raw_ypos.resolve_px(fs);
         p.dest_x = 0;
         p.dest_y = top;
         p.dest_w = width;
         p.dest_h = height;
         if width < 0 {
-            p.dest_x = -width;
-            width = -width;
+            width = width.saturating_abs();
+            p.dest_x = width;
         }
         if height < 0 {
-            p.dest_y -= height;
-            height = -height;
+            p.dest_y = p.dest_y.saturating_sub(height);
+            height = height.saturating_abs();
         }
         p.missing = false;
         p.width = width;
         p.x_subpixel = sub;
         p.top = top;
-        p.bottom = top + height;
+        p.bottom = top.saturating_add(height);
         p
     }
 
@@ -301,6 +328,18 @@ impl ShapePart {
         color_changed: bool,
         cfg: &ConsoleConfig,
     ) -> Self {
+        let params: Vec<_> = params.iter().map(|&num| MixedNum { num, is_px: false }).collect();
+        Self::create_mixed(shape_type, &params, color, button_color, color_changed, cfg)
+    }
+
+    pub(crate) fn create_mixed(
+        shape_type: &str,
+        params: &[MixedNum],
+        color: RgbColor,
+        button_color: RgbColor,
+        color_changed: bool,
+        cfg: &ConsoleConfig,
+    ) -> Self {
         let ty = shape_type.to_lowercase();
         let color_changed = color_changed || color != cfg.fore_color;
         let list: Vec<String> = params.iter().map(ToString::to_string).collect();
@@ -316,12 +355,12 @@ impl ShapePart {
         let line_height = cfg.font_size;
         let px: Vec<f32> = params
             .iter()
-            .map(|p| (*p as f32 * line_height as f32) / 100.0)
+            .map(|p| p.resolve_px_f32(line_height))
             .collect();
 
         let mut part = Self {
             kind: ShapeKind::Error,
-            params: params.to_vec(),
+            params: params.iter().map(|p| p.num).collect(),
             color,
             button_color,
             color_changed,
@@ -364,7 +403,7 @@ impl ShapePart {
             self.rect_h = 1;
         }
         self.top = self.rect_y.min(0);
-        self.bottom = cfg.font_size.max(self.rect_y + self.rect_h);
+        self.bottom = cfg.font_size.max(self.rect_y.saturating_add(self.rect_h));
     }
 
     pub fn set_width(&mut self, measure: &dyn StringMeasure, cfg: &ConsoleConfig, sub_pixel: f32) {
@@ -380,7 +419,7 @@ impl ShapePart {
                 self.x_subpixel = w - self.width as f32;
                 self.rect_x = (sub_pixel + self.orig_x) as i32;
                 self.rect_w = self.width - self.rect_x;
-                self.rect_x += cfg.drawing_param_shape_position_shift;
+                self.rect_x = self.rect_x.saturating_add(cfg.drawing_param_shape_position_shift);
                 self.visible = self.rect_x >= 0 && self.rect_w > 0;
             }
             ShapeKind::Error => {
@@ -397,16 +436,35 @@ impl ShapePart {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DivPart {
+    pub xpos: i32,
+    pub ypos: i32,
+    pub width: i32,
+    pub height: i32,
+    pub depth: i32,
+    pub display: DivDisplayMode,
+    pub box_model: StyledBoxModel,
+    pub children: Vec<DisplayLine>,
+    #[serde(default)]
+    pub point_x: i32,
+    /// VVII 版 Emuera.NET の `<div>` (中身をはみ出しても切り取らない)。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vvii: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DisplayPart {
     Text(StyledStringPart),
     Image(ImagePart),
     Shape(ShapePart),
+    Div(DivPart),
 }
 
 impl DisplayPart {
     /// `Str.Length` of the C# part.
     pub fn str_len(&self) -> usize {
         match self {
+            Self::Div(_) => 0,
             Self::Text(t) => char_len(&t.text),
             Self::Image(i) => {
                 if i.missing {
@@ -434,6 +492,7 @@ impl DisplayPart {
             Self::Text(t) => t.point_x,
             Self::Image(i) => i.point_x,
             Self::Shape(s) => s.point_x,
+            Self::Div(d) => d.point_x,
         }
     }
 
@@ -442,6 +501,7 @@ impl DisplayPart {
             Self::Text(t) => t.point_x = x,
             Self::Image(i) => i.point_x = x,
             Self::Shape(s) => s.point_x = x,
+            Self::Div(d) => d.point_x = x,
         }
     }
 
@@ -450,6 +510,7 @@ impl DisplayPart {
             Self::Text(t) => t.width,
             Self::Image(i) => i.width,
             Self::Shape(s) => s.width,
+            Self::Div(_) => 0,
         }
     }
 
@@ -458,6 +519,7 @@ impl DisplayPart {
             Self::Text(t) => t.x_subpixel,
             Self::Image(i) => i.x_subpixel,
             Self::Shape(s) => s.x_subpixel,
+            Self::Div(_) => 0.0,
         }
     }
 
@@ -466,6 +528,7 @@ impl DisplayPart {
             Self::Text(t) => t.set_width(measure, cfg, sub_pixel),
             Self::Image(i) => i.set_width(measure, cfg, sub_pixel),
             Self::Shape(s) => s.set_width(measure, cfg, sub_pixel),
+            Self::Div(_) => {},
         }
     }
 
@@ -474,6 +537,7 @@ impl DisplayPart {
             Self::Text(_) => 0,
             Self::Image(i) => i.top,
             Self::Shape(s) => s.top,
+            Self::Div(_) => 0,
         }
     }
 
@@ -482,6 +546,7 @@ impl DisplayPart {
             Self::Text(_) => cfg.font_size,
             Self::Image(i) => i.bottom,
             Self::Shape(s) => s.bottom,
+            Self::Div(_) => cfg.font_size,
         }
     }
 
@@ -495,6 +560,7 @@ impl DisplayPart {
             Self::Text(t) => t.text.clone(),
             Self::Image(i) => i.alt_text.clone(),
             Self::Shape(s) => s.alt_text.clone(),
+            Self::Div(d) => d.children.iter().map(DisplayLine::to_plain_text).collect(),
         }
     }
 
@@ -503,6 +569,7 @@ impl DisplayPart {
             Self::Text(t) => &t.text,
             Self::Image(i) => &i.alt_text,
             Self::Shape(s) => &s.alt_text,
+            Self::Div(_) => "",
         }
     }
 }
@@ -609,6 +676,9 @@ impl DisplayButton {
         if !self.parts.is_empty() {
             self.width = 0;
             for p in &mut self.parts {
+                if matches!(p, DisplayPart::Div(_)) {
+                    continue;
+                }
                 if p.width() <= 0 {
                     p.set_width(measure, cfg, sub);
                 }
@@ -733,6 +803,9 @@ impl DisplayButton {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayLine {
     pub line_no: i32,
+    /// Source HTML for the first physical line of an HTML_PRINT logical line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_html: Option<String>,
     /// First display line of a logical line (wrapped continuations are `false`).
     pub is_logical_line: bool,
     pub is_temporary: bool,
@@ -745,6 +818,7 @@ impl DisplayLine {
     pub fn new(buttons: Vec<DisplayButton>, is_logical_line: bool, is_temporary: bool) -> Self {
         Self {
             line_no: -1,
+            raw_html: None,
             is_logical_line,
             is_temporary,
             align: DisplayLineAlignment::Left,
@@ -834,7 +908,23 @@ pub struct CbgViewSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundImageLayer {
+    pub sprite_name: String,
+    pub depth: i64,
+    pub opacity: f32,
+}
+
+pub use emuera_core::SoundCommand;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrontendEvent {
+    Sound(SoundCommand),
+    /// EM+EE MOVETEXTBOX `[x, y, width]` (bottom-left origin) or RESUMETEXTBOX (`None`).
+    MoveTextBox(Option<[i64; 3]>),
+    SetTextBox(String),
+    UpdateBgImages(Vec<BackgroundImageLayer>),
+    UpdateHtmlIsland(Vec<DisplayLine>),
+    PendingLine(Option<DisplayLine>),
     PrintLines(Vec<DisplayLine>),
     ClearLines(usize),
     ClearDisplay,

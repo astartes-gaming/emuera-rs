@@ -86,6 +86,11 @@ pub enum InstructionArg {
     OptStr(Option<Expr>),
     StrForm(StrFormExpr),
     RawStr(String),
+    /// `[str][, int]` (EM+EE `OUTPUTLOG [file][, hideInfo]`, `PLAYSOUND file[, count]`).
+    StrOptInt { text: Option<Expr>, int: Option<Expr> },
+    /// EM+EE `PRINT_IMG src[, srcb[, srcm]][, width, height, ypos]` (`<img>` タグ相当)。
+    /// `srcs` は 1～3 個の文字列式 (src, srcb, srcm)、`dims` は 0～3 個の整数式 (width, height, ypos)。
+    PrintImg { srcs: Vec<Expr>, dims: Vec<Expr> },
     MethodExpr(Expr),
     Set {
         lhs: VariableRef,
@@ -159,6 +164,18 @@ pub enum InstructionArg {
         order: SortOrder,
         start: Option<Expr>,
         count: Option<Expr>,
+        /// ARRAYSORTLOCALE の言語名 ("ja-JP" など)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<Expr>,
+    },
+    /// Emuera.NET (VVII) MATCHALL: `var(, 要素番号), 値(, 開始, 終了)`。
+    MatchAll {
+        var: VariableRef,
+        /// 1 次元キャラクタ変数の要素番号 (キャラ番号を走査する)。
+        index: Option<i64>,
+        value: Expr,
+        start: Option<Expr>,
+        end: Option<Expr>,
     },
     ArrayCopy {
         src: Expr,
@@ -198,6 +215,8 @@ pub enum InstructionArg {
     ReturnF(Option<Expr>),
     Input {
         default_val: Option<Expr>,
+        mouse: Option<Expr>,
+        can_skip: Option<Expr>,
         is_str: bool,
     },
     TInput {
@@ -205,6 +224,8 @@ pub enum InstructionArg {
         default_val: Expr,
         disp_time: Expr,
         timeout_msg: Option<Expr>,
+        mouse: Option<Expr>,
+        can_skip: Option<Expr>,
         is_str: bool,
     },
     TWait {
@@ -242,6 +263,33 @@ pub enum InstructionArg {
         dst: VariableRef,
         base: Expr,
         exp: Expr,
+    },
+    LlmRequest {
+        prompt: Expr,
+        schema: Option<Expr>,
+        system: Option<Expr>,
+        max_tokens: Option<Expr>,
+        profile: Option<Expr>,
+    },
+    LlmMemAdd {
+        key: Expr,
+        text: Expr,
+        importance: Option<Expr>,
+    },
+    LlmMemSearch {
+        query: Expr,
+        top_k: Option<Expr>,
+        scope: Option<Expr>,
+    },
+    DtColumnOptions {
+        dt: Expr,
+        column: Expr,
+        options: Vec<(DtColumnOption, Expr)>,
+    },
+    BgImage {
+        sprite: Expr,
+        depth: Option<Expr>,
+        opacity: Option<Expr>,
     },
 }
 
@@ -282,11 +330,10 @@ pub fn match_ref_type(
             arg_var.name, arg_var.dimensions
         )));
     }
-    let is_whole_var = arg_var.is_no_arg
-        || (expected_dims == 1
-            && !expected_is_chara
-            && matches!(arg_var.args.as_slice(), [Expr::Int(0)]));
-    if expected_dims > 0 && !is_whole_var {
+    // C# ReferenceToken.MatchType は変数トークン同士しか比較せず、添字は無視して配列全体を参照させる
+    // (eraTW: `TRYCALL F(2, iRand:1)` が `#DIM REF pRand` に iRand 全体を渡す)。
+    // キャラ変数だけは添字がキャラ番号の束縛に使われるため従来どおり検査する。
+    if expected_dims > 0 && expected_is_chara && !arg_var.is_no_arg {
         return Err(EmueraError::code(format!(
             "参照型引数に渡す配列変数{}の引数を指定することはできません",
             arg_var.name
@@ -459,4 +506,9 @@ pub fn convert_user_method_args(
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DtColumnOption {
+    Default,
 }

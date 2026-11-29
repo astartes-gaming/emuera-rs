@@ -1,0 +1,730 @@
+//! Async HTTP client for OpenAI-compatible `/models` and `/chat/completions`.
+
+use std::{borrow::Cow, time::{Duration, Instant}};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{CancelToken, ResponseFormat, SendDecision, StreamChunk, evaluate_send_policy, scheduler::cancellable};
+use crate::config::{LlmConfig, ReasoningEffort};
+
+const DEFAULT_TEST_PROMPT: &str = "日本語で一言だけ「接続OK」と返答してください。";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum LlmError {
+    #[error("リクエストがキャンセルされました")]
+    Cancelled,
+    #[error("優先度の高いリクエストに処理を譲りました")]
+    Preempted,
+    #[error("ポリシーにより送信がブロックされました: {0}")]
+    PolicyBlocked(String),
+    #[error("構造化出力の検証に失敗しました: {0}")]
+    ValidationFailed(String),
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error("HTTP通信エラー: {0}")]
+    Http(String),
+    #[error("APIエラー (HTTP {status}): {message}")]
+    Api { status: u16, message: String },
+    #[error("レスポンス解析エラー: {0}")]
+    Parse(String),
+    #[error("I/Oエラー: {0}")]
+    Io(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::System,
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::User,
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatRequest {
+    pub response_format: Option<ResponseFormat>,
+    pub profile: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl ChatRequest {
+    pub fn new(messages: Vec<ChatMessage>) -> Self {
+        Self {
+            messages,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUsage {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+    #[serde(default)]
+    pub total_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResponse {
+    pub model: String,
+    pub content: String,
+    pub reasoning_content: Option<String>,
+    pub finish_reason: Option<String>,
+    pub usage: Option<ChatUsage>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    #[serde(default)]
+    pub owned_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub endpoint: String,
+    pub model: String,
+    pub reply: String,
+    pub reasoning_content: Option<String>,
+    pub usage: Option<ChatUsage>,
+    pub models_count: Option<usize>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct LlmClient {
+    remote_confirmed: bool,
+    config: LlmConfig,
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl LlmClient {
+    pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
+        config.validate()?;
+        let base_url = config.normalized_base_url()?;
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(config.timeout_secs))
+            .connect_timeout(Duration::from_secs(config.timeout_secs.min(10)));
+        if config.is_loopback() {
+            builder = builder.no_proxy();
+        }
+        let http = builder
+            .build()
+            .map_err(|e| LlmError::Http(e.to_string()))?;
+        Ok(Self {
+            remote_confirmed: false,
+            config,
+            base_url,
+            http,
+        })
+    }
+
+    /// Returns a client authorized to send to its configured remote endpoint.
+    pub fn with_remote_confirmation(mut self) -> Self {
+        self.remote_confirmed = true;
+        self
+    }
+
+    pub(crate) fn resolve_client(&self, profile: Option<&str>) -> Result<Cow<'_, Self>, LlmError> {
+        if profile.is_some_and(|name| self.config.profiles.contains_key(name)) {
+            let mut resolved = Self::new(self.config.resolve_profile(profile))?;
+            resolved.remote_confirmed = self.remote_confirmed && resolved.base_url == self.base_url;
+            Ok(Cow::Owned(resolved))
+        } else {
+            Ok(Cow::Borrowed(self))
+        }
+    }
+
+    fn check_send_policy(&self) -> Result<(), LlmError> {
+        match evaluate_send_policy(&self.config, self.remote_confirmed, "") {
+            SendDecision::Allowed => Ok(()),
+            SendDecision::BlockedRemote { endpoint } | SendDecision::NeedsConfirmation { endpoint, .. } => {
+                Err(LlmError::PolicyBlocked(endpoint))
+            }
+        }
+    }
+
+    pub fn config(&self) -> &LlmConfig {
+        &self.config
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let key = self.config.api_key.trim();
+        if key.is_empty() {
+            req
+        } else {
+            req.bearer_auth(key)
+        }
+    }
+
+    fn sanitize_text(&self, raw: &str) -> String {
+        let key = self.config.api_key.trim();
+        if key.is_empty() {
+            raw.to_owned()
+        } else {
+            raw.replace(key, "<redacted>")
+        }
+    }
+
+    fn parse_api_error(&self, status: u16, body: &str) -> LlmError {
+        if let Ok(parsed) = serde_json::from_str::<ApiErrorEnvelope>(body)
+            && let Some(msg) = parsed.error.and_then(|e| e.message)
+            && !msg.trim().is_empty()
+        {
+            return LlmError::Api {
+                status,
+                message: self.sanitize_text(msg.trim()),
+            };
+        }
+        let snippet: String = body.trim().chars().take(512).collect();
+        let message = if snippet.is_empty() {
+            format!("HTTPステータス {status}")
+        } else {
+            self.sanitize_text(&snippet)
+        };
+        LlmError::Api { status, message }
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        self.check_send_policy()?;
+        let url = format!("{}/models", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| LlmError::Http(self.sanitize_text(&e.to_string())))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| LlmError::Http(self.sanitize_text(&e.to_string())))?;
+        if !status.is_success() {
+            return Err(self.parse_api_error(status.as_u16(), &body));
+        }
+        let parsed: ApiModelsResponse = serde_json::from_str(&body)
+            .map_err(|e| LlmError::Parse(format!("/models のJSON解析に失敗しました: {e}")))?;
+        let mut models = parsed.data;
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(models)
+    }
+
+    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
+        self.chat_cancellable(request, None).await
+    }
+
+    pub async fn chat_cancellable(&self, request: ChatRequest, cancel: Option<&CancelToken>) -> Result<ChatResponse, LlmError> {
+        cancellable(cancel, async {
+            self.resolve_client(request.profile.as_deref())?
+                .chat_inner(request, None::<&mut fn(StreamChunk)>, cancel).await
+        }).await
+    }
+
+    pub async fn chat_stream<F>(&self, request: ChatRequest, cancel: Option<&CancelToken>, mut on_chunk: F) -> Result<ChatResponse, LlmError>
+    where F: FnMut(StreamChunk) {
+        cancellable(cancel, async {
+            self.resolve_client(request.profile.as_deref())?
+                .chat_inner(request, Some(&mut on_chunk), cancel).await
+        }).await
+    }
+
+    async fn chat_inner(&self, request: ChatRequest, on_chunk: Option<&mut impl FnMut(StreamChunk)>, cancel: Option<&CancelToken>) -> Result<ChatResponse, LlmError> {
+        let model = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let configured = self.config.model.trim();
+                (!configured.is_empty()).then_some(configured)
+            })
+            .ok_or_else(|| LlmError::InvalidConfig("モデル名が指定されていません".into()))?
+            .to_owned();
+
+        let mut messages = request.messages;
+        if !self.config.system_prompt.trim().is_empty()
+            && !messages.iter().any(|m| m.role == ChatRole::System)
+        {
+            messages.insert(0, ChatMessage::system(self.config.system_prompt.clone()));
+        }
+        if messages.is_empty() {
+            return Err(LlmError::InvalidConfig(
+                "送信メッセージが空です".into(),
+            ));
+        }
+
+        let payload = ApiChatRequest {
+            model: &model,
+            messages: &messages,
+            stream: on_chunk.is_some(),
+            response_format: request.response_format.as_ref(),
+            temperature: request.temperature.or(self.config.temperature),
+            max_tokens: request.max_tokens.or(self.config.max_tokens),
+            reasoning_effort: request.reasoning_effort.or(self.config.reasoning_effort),
+        };
+
+        let started = Instant::now();
+        let resp = self.post_json("/chat/completions", &payload).await?;
+        let is_json = resp.headers().get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json"));
+        if !is_json && let Some(on_chunk) = on_chunk {
+            return crate::stream::read_stream(self, resp, model, started, cancel, on_chunk).await;
+        }
+        let body = resp.text().await.map_err(|e| self.http_error(e))?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        let parsed: ApiChatResponse = serde_json::from_str(&body)
+            .map_err(|e| LlmError::Parse(format!("/chat/completions のJSON解析に失敗しました: {e}")))?;
+        let choice = parsed.choices.into_iter().next().ok_or_else(|| {
+            LlmError::Parse("レスポンスに choices[0] が含まれていません".into())
+        })?;
+        let msg = choice.message.unwrap_or_default();
+        let response = ChatResponse {
+            model: parsed
+                .model
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(model),
+            content: extract_content(&msg.content),
+            reasoning_content: msg.reasoning_content,
+            finish_reason: choice.finish_reason,
+            usage: parsed.usage,
+            elapsed_ms,
+        };
+        if let Some(on_chunk) = on_chunk {
+            on_chunk(StreamChunk {
+                delta_content: response.content.clone(),
+                delta_reasoning: response.reasoning_content.clone(),
+                finish_reason: response.finish_reason.clone(),
+            });
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn http_error(&self, error: reqwest::Error) -> LlmError {
+        LlmError::Http(self.sanitize_text(&error.to_string()))
+    }
+
+    pub(crate) async fn post_json(&self, path: &str, payload: &impl Serialize) -> Result<reqwest::Response, LlmError> {
+        self.check_send_policy()?;
+        let url = format!("{}{path}", self.base_url);
+        let resp = self.apply_auth(self.http.post(url)).json(payload).send().await
+            .map_err(|e| self.http_error(e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.map_err(|e| self.http_error(e))?;
+            return Err(self.parse_api_error(status.as_u16(), &body));
+        }
+        Ok(resp)
+    }
+
+    pub async fn test_connection(&self, prompt: Option<&str>) -> ConnectionTestResult {
+        let model = self.config.model.trim().to_owned();
+        if model.is_empty() {
+            return ConnectionTestResult {
+                ok: false,
+                endpoint: self.base_url.clone(),
+                model,
+                reply: String::new(),
+                reasoning_content: None,
+                usage: None,
+                models_count: None,
+                elapsed_ms: 0,
+                error: Some(
+                    "モデル名を指定してください（未指定のまま接続すると意図しないモデルがロードされる場合があります）"
+                        .into(),
+                ),
+            };
+        }
+
+        let started = Instant::now();
+        let models_count = self.list_models().await.ok().map(|models| models.len());
+        let user_prompt = prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TEST_PROMPT);
+
+        let mut req = ChatRequest::new(vec![ChatMessage::user(user_prompt)]);
+        req.max_tokens = Some(64);
+        match self.chat(req).await {
+            Ok(res) => ConnectionTestResult {
+                ok: true,
+                endpoint: self.base_url.clone(),
+                model: res.model,
+                reply: res.content,
+                reasoning_content: res.reasoning_content,
+                usage: res.usage,
+                models_count,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: None,
+            },
+            Err(err) => ConnectionTestResult {
+                ok: false,
+                endpoint: self.base_url.clone(),
+                model,
+                reply: String::new(),
+                reasoning_content: None,
+                usage: None,
+                models_count,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ApiChatRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Deserialize)]
+struct ApiModelsResponse {
+    #[serde(default)]
+    data: Vec<ModelInfo>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorEnvelope {
+    #[serde(default)]
+    error: Option<ApiErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorDetail {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiChatResponse {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<ApiChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+}
+
+#[derive(Deserialize)]
+struct ApiChoice {
+    #[serde(default)]
+    message: Option<ApiChoiceMessage>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ApiChoiceMessage {
+    #[serde(default)]
+    content: serde_json::Value,
+    #[serde(default, alias = "reasoning")]
+    reasoning_content: Option<String>,
+}
+
+pub(crate) fn extract_content(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                if item
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .is_none_or(|t| t == "text" || t == "output_text")
+                    && let Some(text) = item.get("text").and_then(|t| t.as_str())
+                {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        auth: Option<String>,
+        body: String,
+    }
+
+    async fn spawn_mock_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            for (status_line, json_body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos);
+                    }
+                };
+                let header_end = header_end.unwrap();
+                let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let mut lines = header_str.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut content_len = 0usize;
+                let mut auth = None;
+                for h in lines {
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                let body_start = header_end + 4;
+                while buf.len() < body_start + content_len {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(
+                    &buf[body_start..body_start + content_len.min(buf.len() - body_start)],
+                )
+                .into_owned();
+                recorded_bg.lock().unwrap().push(RecordedRequest {
+                    method,
+                    path,
+                    auth,
+                    body,
+                });
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json_body.len(),
+                    json_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{addr}/v1"), recorded)
+    }
+
+    #[tokio::test]
+    async fn list_models_sends_optional_bearer_and_sorts() {
+        let body = serde_json::json!({
+            "data": [
+                { "id": "z-model", "owned_by": "local" },
+                { "id": "a-model" }
+            ]
+        })
+        .to_string();
+        let (base_url, reqs) = spawn_mock_server(vec![("200 OK", body.clone()), ("200 OK", body)]).await;
+
+        let no_auth = LlmClient::new(LlmConfig {
+            base_url: base_url.clone(),
+            ..LlmConfig::default()
+        })
+        .unwrap();
+        let models = no_auth.list_models().await.unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a-model", "z-model"]);
+
+        let with_auth = LlmClient::new(LlmConfig {
+            base_url,
+            api_key: "sk-local-test".into(),
+            ..LlmConfig::default()
+        })
+        .unwrap();
+        let _ = with_auth.list_models().await.unwrap();
+
+        let log = reqs.lock().unwrap();
+        assert_eq!(log[0].method, "GET");
+        assert_eq!(log[0].path, "/v1/models");
+        assert_eq!(log[0].auth, None);
+        assert_eq!(log[1].auth.as_deref(), Some("Bearer sk-local-test"));
+    }
+
+    #[tokio::test]
+    async fn chat_serializes_openai_payload_and_parses_content_variants() {
+        let resp1 = serde_json::json!({
+            "model": "gemma4-12b",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "接続OK",
+                    "reasoning_content": "thought"
+                }
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16 }
+        })
+        .to_string();
+        let resp2 = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "hello " },
+                        { "type": "text", "text": "world" }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (base_url, reqs) = spawn_mock_server(vec![("200 OK", resp1), ("200 OK", resp2)]).await;
+
+        let client = LlmClient::new(LlmConfig {
+            base_url,
+            model: "gemma4-12b".into(),
+            reasoning_effort: Some(ReasoningEffort::None),
+            temperature: Some(0.5),
+            max_tokens: Some(128),
+            system_prompt: "sys".into(),
+            ..LlmConfig::default()
+        })
+        .unwrap();
+
+        let out = client
+            .chat(ChatRequest::new(vec![ChatMessage::user("hi")]))
+            .await
+            .unwrap();
+        assert_eq!(out.content, "接続OK");
+        assert_eq!(out.reasoning_content.as_deref(), Some("thought"));
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            out.usage,
+            Some(ChatUsage {
+                prompt_tokens: 12,
+                completion_tokens: 4,
+                total_tokens: 16
+            })
+        );
+
+        let out2 = client
+            .chat(ChatRequest::new(vec![ChatMessage::user("parts")]))
+            .await
+            .unwrap();
+        assert_eq!(out2.content, "hello world");
+
+        let sent: serde_json::Value = serde_json::from_str(&reqs.lock().unwrap()[0].body).unwrap();
+        assert_eq!(sent["model"], "gemma4-12b");
+        assert_eq!(sent["stream"], false);
+        assert_eq!(sent["reasoning_effort"], "none");
+        assert_eq!(sent["max_tokens"], 128);
+        assert_eq!(sent["messages"][0]["role"], "system");
+        assert_eq!(sent["messages"][1]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn api_errors_redact_key_and_test_connection_handles_edge_cases() {
+        let empty_model = LlmClient::new(LlmConfig::default()).unwrap();
+        let fail_empty = empty_model.test_connection(None).await;
+        assert!(!fail_empty.ok);
+        assert!(fail_empty.error.unwrap().contains("モデル名"));
+
+        let err_json = r#"{"error":{"message":"bad key sk-secret-99"}}"#;
+        let ok_chat = serde_json::json!({
+            "model": "test-m",
+            "choices": [{ "message": { "content": "接続OK" } }]
+        })
+        .to_string();
+        let (base_url, _) = spawn_mock_server(vec![
+            ("401 Unauthorized", err_json.to_owned()),
+            ("404 Not Found", "not found".to_owned()),
+            ("200 OK", ok_chat),
+        ])
+        .await;
+
+        let client = LlmClient::new(LlmConfig {
+            base_url,
+            api_key: "sk-secret-99".into(),
+            model: "test-m".into(),
+            ..LlmConfig::default()
+        })
+        .unwrap();
+
+        let err = client.list_models().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("401"));
+        assert!(!msg.contains("sk-secret-99"));
+        assert!(msg.contains("<redacted>"));
+
+        // Second & third requests: /models returns 404, /chat/completions returns 200 -> still ok
+        let test_res = client.test_connection(None).await;
+        assert!(test_res.ok, "{:?}", test_res.error);
+        assert_eq!(test_res.models_count, None);
+        assert_eq!(test_res.reply, "接続OK");
+    }
+}

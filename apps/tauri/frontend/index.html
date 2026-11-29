@@ -6,60 +6,124 @@
   <title>Emuera</title>
   <link rel="stylesheet" href="styles.css">
 </head>
-<body data-wait="none">
-  <nav id="menubar" class="menubar" role="menubar">
-    <div class="menu">
-      <button type="button" class="menu-title">ファイル</button>
-      <div class="menu-list">
-        <button type="button" data-action="open">ゲームを開く</button>
-        <button type="button" data-action="title">タイトルへ戻る</button>
-        <button type="button" data-action="reload">ERB再読込</button>
-        <button type="button" data-action="reboot">再起動</button>
-        <hr>
-        <button type="button" data-action="savelog">ログ保存</button>
-        <button type="button" data-action="cliplog">ログをクリップボードにコピー</button>
-      </div>
-    </div>
-    <div class="menu">
-      <button type="button" class="menu-title">設定</button>
-      <div class="menu-list">
-        <button type="button" data-action="config">コンフィグ</button>
-        <button type="button" data-action="macro">キーボードマクロ</button>
-        <hr>
-        <div id="macro-group-menu" class="submenu"></div>
-      </div>
-    </div>
-    <div id="menu-debug" class="menu hidden">
-      <button type="button" class="menu-title">デバッグ</button>
-      <div class="menu-list">
-        <button type="button" data-action="debug">デバッグウィンドウ</button>
-      </div>
-    </div>
-  </nav>
-
+<body data-wait="none" data-loaded="0">
+  <!-- The menu bar is native (see src-tauri/src/lib.rs); menu items arrive as "menu-action" events. -->
   <main id="viewport" class="viewport">
-    <div id="cbg-bg" class="cbg cbg-bg" aria-hidden="true"></div>
-    <div id="console-viewport" class="console-viewport" tabindex="-1">
-      <div id="lines" class="lines"></div>
-    </div>
-    <div id="cbg-fg" class="cbg cbg-fg" aria-hidden="true"></div>
-
-    <section id="empty-state" class="empty-state">
-      <h1>Emuera</h1>
-      <p id="empty-msg">ゲームフォルダを開いてください。</p>
-      <button type="button" id="open-btn" class="primary">ゲームフォルダを開く</button>
-      <div class="manual">
-        <input type="text" id="path-input" placeholder="ゲームフォルダのパスを直接入力" autocomplete="off" spellcheck="false">
-        <button type="button" id="load-btn">読み込む</button>
+    <!-- Frame adds vertical breathing room in the game's background colour so text never
+         touches the native menu bar or input bar; #stage inside keeps exact game pixels and zoom. -->
+    <div id="stage-frame" class="stage-frame">
+      <div id="stage" class="stage">
+        <div id="bg-images" class="bg-images" aria-hidden="true"></div>
+        <div id="cbg-bg" class="cbg cbg-bg" aria-hidden="true"></div>
+        <div id="console-viewport" class="console-viewport" tabindex="-1">
+          <div id="lines" class="lines"></div>
+        </div>
+        <div id="cbg-fg" class="cbg cbg-fg" aria-hidden="true"></div>
+        <div id="html-island" class="html-island" hidden></div>
       </div>
-    </section>
-    <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+    </div>
+
+    <div id="searchbar" class="searchbar chrome-float hidden" role="search">
+      <button type="button" id="search-mode-exact" aria-pressed="true">通常</button>
+      <button type="button" id="search-mode-ai" aria-pressed="false">AI 意味</button>
+      <input type="search" id="search-input" placeholder="ログを検索" autocomplete="off" spellcheck="false" aria-label="ログを検索">
+      <button type="button" id="search-run-ai" hidden>検索</button>
+      <span id="search-count" class="search-count" aria-live="polite"></span>
+      <button type="button" id="search-prev" class="icon" title="前の一致 (Enter)" aria-label="前の一致">↑</button>
+      <button type="button" id="search-next" class="icon" title="次の一致 (Shift+Enter)" aria-label="次の一致">↓</button>
+      <button type="button" id="search-close" class="icon" title="閉じる (Esc)" aria-label="検索を閉じる">×</button>
+      <div id="search-ai-results" class="search-ai-results ai-details" aria-live="polite" hidden></div>
+    </div>
+
+    <button type="button" id="jump-latest" class="jump-latest chrome-float hidden" title="最新の行へ (Ctrl+End)">最新へ ↓<span class="new-dot" aria-hidden="true"></span></button>
+    <div id="zoom-indicator" class="zoom-indicator chrome-float hidden" aria-live="polite"></div>
   </main>
 
+  <section id="launcher" class="launcher" aria-label="ゲームを開く">
+    <div class="launcher-inner">
+      <header class="launcher-head">
+        <div>
+          <h1 class="brand">Emuera</h1>
+          <p id="empty-msg" class="launcher-msg">ゲームフォルダを選んでください。</p>
+        </div>
+        <button type="button" id="launcher-close" class="icon hidden" title="閉じる (Esc)" aria-label="閉じる">×</button>
+      </header>
+      <div class="launcher-actions">
+        <button type="button" id="open-btn" class="primary">ゲームフォルダを開く…</button>
+        <div class="manual">
+          <input type="text" id="path-input" placeholder="フォルダのパスを直接入力" autocomplete="off" spellcheck="false" aria-label="ゲームフォルダのパス">
+          <button type="button" id="load-btn">開く</button>
+        </div>
+      </div>
+      <p class="launcher-hint">ゲームフォルダ（または Emuera.exe）をこのウィンドウにドラッグ＆ドロップしても開けます。</p>
+      <h2 class="section-title">最近遊んだゲーム</h2>
+      <p id="ai-launcher-bookmark" class="ai-result hidden"></p>
+      <ul id="recent-list" class="recent-list"></ul>
+      <p id="recent-empty" class="recent-empty">まだありません。開いたゲームはここに並びます。</p>
+    </div>
+  </section>
+
+  <aside id="ai-drawer" class="ai-drawer hidden" aria-label="AI アシスト">
+    <header class="diag-head">
+      <strong>AI アシスト</strong>
+      <span id="ai-status" role="status">待機中</span>
+      <button id="ai-cancel" type="button" disabled>中断</button>
+      <button id="ai-close" type="button" class="icon" aria-label="AI アシストを閉じる">×</button>
+    </header>
+    <nav class="ai-tabs" aria-label="AI 機能">
+      <button type="button" data-ai-tab="term">解説</button>
+      <button type="button" data-ai-tab="subtitle">字幕</button>
+      <button type="button" data-ai-tab="story">しおり</button>
+      <button type="button" data-ai-tab="choices">選択肢</button>
+    </nav>
+    <section id="ai-term" class="ai-pane">
+      <p id="ai-term-source">ゲーム画面で文字を選択してください。</p>
+      <button id="ai-explain" type="button" disabled>解説</button>
+      <button id="ai-translate" type="button" disabled>翻訳</button>
+      <pre id="ai-term-result" class="ai-result"></pre>
+    </section>
+    <section id="ai-subtitle" class="ai-pane" hidden>
+      <button id="ai-subtitle-toggle" type="button" aria-pressed="false">リアルタイム字幕 OFF</button>
+      <pre id="ai-subtitle-result" class="ai-result"></pre>
+    </section>
+    <section id="ai-story" class="ai-pane" hidden>
+      <pre id="ai-story-summary" class="ai-result"></pre>
+      <ul id="ai-story-slots"></ul>
+      <button id="ai-story-update" type="button">あらすじを更新</button>
+    </section>
+    <section id="ai-choices" class="ai-pane" hidden>
+      <div class="ai-prompt">
+        <input id="ai-choice-goal" type="text" placeholder="探したい選択肢" aria-label="探したい選択肢">
+        <button id="ai-choice-filter" type="button" disabled>絞り込む</button>
+      </div>
+      <p id="ai-choice-status" role="status"></p>
+      <div id="ai-choice-results" class="ai-details" aria-live="polite"></div>
+    </section>
+  </aside>
+  <button id="ai-selection-chip" type="button" tabindex="-1" class="ai-selection-chip hidden">AIで解説 / 翻訳</button>
+
+  <aside id="diag-panel" class="diag-panel hidden" aria-label="警告・エラー">
+    <header class="diag-head">
+      <span id="diag-title" class="diag-title">警告・エラー</span>
+      <div class="diag-actions">
+        <button type="button" id="diag-copy">コピー</button>
+        <button type="button" id="diag-clear">クリア</button>
+        <button type="button" id="diag-close" class="icon" title="閉じる (Esc)" aria-label="閉じる">×</button>
+      </div>
+    </header>
+    <ul id="diag-list" class="diag-list"></ul>
+    <p id="diag-empty" class="diag-empty">警告やエラーはありません。</p>
+  </aside>
+
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true"><div class="drop-card">ドロップしてゲームを開く</div></div>
+  <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+
   <footer class="inputbar">
-    <input type="text" id="input" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="">
+    <span id="wait-chip" class="wait-chip hidden" aria-live="polite"></span>
+    <input type="text" id="input" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="" aria-label="入力">
     <span id="countdown" class="countdown hidden"></span>
-    <span id="status" class="status"></span>
+    <span id="status" class="status" aria-live="polite"></span>
+    <button type="button" id="diag-badge" class="diag-badge hidden"></button>
   </footer>
 
   <script type="module" src="app.mjs"></script>

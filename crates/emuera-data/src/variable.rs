@@ -1,5 +1,6 @@
 use crate::character::CharacterData;
 use crate::constant::{ConstantData, CsvNameTable};
+use crate::em_ext::EmExtData;
 use crate::game_base::GameBase;
 use crate::var_code::{
     COUNT_INTEGER, COUNT_INTEGER_ARRAY, COUNT_INTEGER_ARRAY_2D, COUNT_INTEGER_ARRAY_3D,
@@ -7,7 +8,6 @@ use crate::var_code::{
 };
 use emuera_core::{EmueraError, ReplaceConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Array2D<T> {
@@ -143,6 +143,12 @@ impl UserDefinedVarStorage {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LlmCharaExposure {
+    pub ignore_case: bool,
+    pub allowed_vars: Vec<(String, String)>,
+}
+
 /// Complete game variable state (`VariableData.cs`) without global static references.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariableData {
@@ -157,17 +163,23 @@ pub struct VariableData {
     pub data_string_array_3d: Vec<Array3D<Option<String>>>,
 
     /// Function-scoped `LOCAL` / `LOCALS` / `ARG` / `ARGS` storage keyed by `(VariableCode, function_sub_key)`.
-    pub local_ints: HashMap<(VariableCode, String), Vec<i64>>,
-    pub local_strs: HashMap<(VariableCode, String), Vec<Option<String>>>,
+    pub local_ints: rustc_hash::FxHashMap<(VariableCode, String), Vec<i64>>,
+    pub local_strs: rustc_hash::FxHashMap<(VariableCode, String), Vec<Option<String>>>,
 
     pub user_def_defs: Vec<UserDefinedVarDef>,
-    pub user_def_storage: HashMap<String, UserDefinedVarStorage>,
+    pub user_def_storage: rustc_hash::FxHashMap<String, UserDefinedVarStorage>,
     pub user_def_chara_defs: Vec<UserDefinedVarDef>,
 
     pub characters: Vec<CharacterData>,
     pub last_load_version: i64,
     pub last_load_no: i64,
     pub last_load_text: String,
+    /// Exposure declared by the loaded script header.
+    #[serde(skip)]
+    pub llm_chara_exposure: Option<LlmCharaExposure>,
+    /// Runtime storage for extension variables.
+    #[serde(default)]
+    pub em_ext: EmExtData,
 }
 
 impl VariableData {
@@ -203,6 +215,7 @@ impl VariableData {
         }
 
         let mut data = Self {
+            em_ext: EmExtData::default(),
             game_base,
             data_integer,
             data_string,
@@ -212,15 +225,16 @@ impl VariableData {
             data_string_array_2d,
             data_integer_array_3d,
             data_string_array_3d,
-            local_ints: HashMap::new(),
-            local_strs: HashMap::new(),
+            local_ints: Default::default(),
+            local_strs: Default::default(),
             user_def_defs: Vec::new(),
-            user_def_storage: HashMap::new(),
+            user_def_storage: Default::default(),
             user_def_chara_defs: Vec::new(),
             characters: Vec::new(),
             last_load_version: -1,
             last_load_no: -1,
             last_load_text: String::new(),
+            llm_chara_exposure: None,
         };
         data.reset_to_default(constant, replace);
         data
@@ -296,6 +310,12 @@ impl VariableData {
         self.last_load_version = -1;
         self.last_load_no = -1;
         self.last_load_text.clear();
+    }
+
+    /// Resets global variables and removes persistent extension variables.
+    pub fn reset_global_with_ext(&mut self, constant: &ConstantData) {
+        self.reset_global();
+        self.em_ext.remove_global_and_static(&constant.var_ext);
     }
 
     pub fn reset_global(&mut self) {
@@ -421,6 +441,14 @@ impl VariableData {
             .first()
             .and_then(|s| s.as_deref())
             .unwrap_or("")
+    }
+
+    /// Writes `values` into `RESULTS:0..`, stopping at the array end (EM+EE ENUM* / REGEXPMATCH).
+    pub fn set_results_x(&mut self, values: &[String]) {
+        let arr = &mut self.data_string_array[VariableCode::RESULTS.slot_index()];
+        for (dst, src) in arr.iter_mut().zip(values) {
+            *dst = Some(src.clone());
+        }
     }
 
     pub fn set_results(&mut self, s: impl Into<String>) {
@@ -685,6 +713,7 @@ impl VariableData {
 impl VariableData {
     /// `ResetData`: local vars, defaults (except GLOBAL), and the character list.
     pub fn reset_data(&mut self, constant: &ConstantData, replace: &ReplaceConfig) {
+        self.em_ext.remove_non_persistent_on_reset_data(&constant.var_ext);
         self.reset_local();
         self.reset_to_default(constant, replace);
         self.characters.clear();

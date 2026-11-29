@@ -105,6 +105,15 @@ impl PrintStringBuffer {
         }
     }
 
+    /// `HTML_PRINT str, <non-zero>` (EM+EE `Html2ButtonList` → `AppendButton`, VVII
+    /// `lineEnd == false`): HTML buttons join the pending line instead of ending it.
+    /// `None` entries are `<br>` line breaks, like `AppendButton(null)`.
+    pub fn append_buttons(&mut self, buttons: Vec<Option<DisplayButton>>, generation: i64) {
+        self.pending_generation = generation;
+        self.flush_parts_to_buttons(generation);
+        self.buttons.extend(buttons);
+    }
+
     pub fn append_button_int(
         &mut self,
         text: &str,
@@ -251,7 +260,7 @@ fn part_str(part: &DisplayPart) -> &str {
         DisplayPart::Text(text) => &text.text,
         DisplayPart::Image(image) if image.missing => &image.alt_text,
         DisplayPart::Shape(shape) if shape.kind == ShapeKind::Error => &shape.alt_text,
-        DisplayPart::Image(_) | DisplayPart::Shape(_) => "",
+        DisplayPart::Image(_) | DisplayPart::Shape(_) | DisplayPart::Div(_) => "",
     }
 }
 
@@ -354,7 +363,7 @@ fn divide_index(
                 if measure.measure_text(
                     &text.text[..byte],
                     text.style.effective_font_name(cfg),
-                    cfg.font_size,
+                    text.style.effective_font_size(cfg),
                     text.style.font_style,
                 ) > limit - part.point_x() {
                     break;

@@ -8,6 +8,7 @@ license.workspace = true
 tauri-build = "2"
 
 [dependencies]
+mimalloc = { workspace = true }
 tauri = "2"
 tauri-plugin-dialog = "2"
 serde.workspace = true
@@ -16,3 +17,6 @@ emuera-core = { path = "../../../crates/emuera-core" }
 emuera-content = { path = "../../../crates/emuera-content" }
 emuera-console = { path = "../../../crates/emuera-console" }
 emuera-runtime = { path = "../../../crates/emuera-runtime" }
+emuera-llm = { path = "../../../crates/emuera-llm" }
+tokio.workspace = true
+emuera-data = { path = "../../../crates/emuera-data" }

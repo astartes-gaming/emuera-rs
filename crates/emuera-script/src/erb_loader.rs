@@ -267,7 +267,7 @@ fn strip_line_comment_respecting_quotes(line: &str, debug_mode: bool) -> String 
         }
         if c == ';' && !in_double {
             let rest: String = chars[i..].iter().collect();
-            if (debug_mode && rest.starts_with(";#;")) || rest.starts_with(";!;") {
+            if (debug_mode && rest.starts_with(";#;")) || rest.starts_with(";!;") || rest.starts_with(";^;") {
                 i += 3;
                 continue;
             }
@@ -285,24 +285,11 @@ impl ErbLoader {
     pub fn collect_erb_paths(
         erb_dir: &Path,
         search_subdirectory: bool,
-        sort_with_filename: bool,
+        _sort_with_filename: bool,
     ) -> Result<Vec<PathBuf>, EmueraError> {
         let mut files = Vec::new();
         collect_dir(erb_dir, search_subdirectory, &mut files)?;
-        if sort_with_filename {
-            files.sort_by(|a, b| {
-                let sa = a.to_string_lossy().to_ascii_lowercase();
-                let sb = b.to_string_lossy().to_ascii_lowercase();
-                sa.cmp(&sb)
-            });
-        } else {
-            // Keep deterministic order even when Config.SortWithFilename is false
-            files.sort_by(|a, b| {
-                let sa = a.to_string_lossy().to_ascii_lowercase();
-                let sb = b.to_string_lossy().to_ascii_lowercase();
-                sa.cmp(&sb)
-            });
-        }
+        files.sort_by(|a, b| emuera_core::compare_erb_paths_hash_priority(a, b, erb_dir));
         Ok(files)
     }
 
@@ -459,6 +446,7 @@ fn load_single_source(
     let use_rename = config.use_rename_file && !rename.is_empty();
     let rename_ref = if use_rename { Some(rename) } else { None };
     let mut reader = EraStreamReader::from_str(&src.content, &src.filename, use_rename);
+    reader.set_replace_continuation_br(config.replace_continuation_br.clone());
     let mut pp = PPState::default();
     let mut cur_label: Option<LabelId> = None;
     let mut rng = Sfmt19937::from_seed(0);
@@ -602,6 +590,7 @@ fn load_single_source(
                         diag,
                         &pos,
                         idents,
+                        config.check_duplicate_identifier.then_some(constant),
                     ),
                     Err(e) => {
                         diag.warn(e.to_string(), Some(pos), WarningLevel::Error);
@@ -616,6 +605,51 @@ fn load_single_source(
                         WarningLevel::Error,
                     );
                     continue;
+                };
+                let (code, raw_arg) = if matches!(code, FunctionCode::VARI | FunctionCode::VARS) {
+                    // Emuera.NET (VVII) の関数ローカル変数: `#DIM(S) DYNAMIC` として登録し、
+                    // スカラーなら初期値の代入行に置き換える (初期値は実行のたびに評価される)。
+                    let decl = parse_vari(code == FunctionCode::VARS, &raw_arg);
+                    let key = idents.norm_var(&decl.name);
+                    // 同じ関数内の再宣言はエラーにせず、最初に登録した変数を使い回す (Emuera.NET と同じ)。
+                    if !program.get_label(label_id).private_vars.contains_key(&key) {
+                        let parsed = {
+                            let fl = program.get_label(label_id);
+                            let mut eval_ctx = EvalContext {
+                                config,
+                                replace,
+                                constant,
+                                vars,
+                                rng: &mut rng,
+                                idents,
+                                diag,
+                                console: &mut console,
+                                user_methods: None,
+                                current_function_key: Some(fl.key.clone()),
+                                private_var_defs: Some(&fl.private_vars),
+                                game_dir: None,
+                                position: Some(pos.clone()),
+                            };
+                            parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
+                        };
+                        match parsed {
+                            Ok(dir) => apply_sharp_directive(
+                                program.get_label_mut(label_id),
+                                dir,
+                                diag,
+                                &pos,
+                                idents,
+                                config.check_duplicate_identifier.then_some(constant),
+                            ),
+                            Err(e) => diag.warn(e.to_string(), Some(pos.clone()), WarningLevel::Error),
+                        }
+                    }
+                    match decl.assign {
+                        Some(assign) => (FunctionCode::Set, assign),
+                        None => (code, raw_arg),
+                    }
+                } else {
+                    (code, raw_arg)
                 };
                 program.get_label_mut(label_id).lines.push(LogicalLine {
                     position: pos,
@@ -649,6 +683,7 @@ fn apply_sharp_directive(
     diag: &mut DiagnosticSink,
     pos: &ScriptPosition,
     idents: &mut IdentifierDictionary,
+    check_erd_duplicates: Option<&ConstantData>,
 ) {
     match dir {
         SharpDirective::Pri => {
@@ -821,8 +856,68 @@ fn apply_sharp_directive(
                 );
                 return;
             }
+            if let Some(constant) = check_erd_duplicates {
+                warn_erd_identifier_duplicate(&def.name, constant, diag, pos);
+            }
             fl.private_vars.insert(key, def);
         }
+    }
+}
+
+/// `VARI` / `VARS` の宣言 (Emuera.NET `LogicalLineParser` の VARI/VARS 分岐に合わせた解釈)。
+struct VariDecl {
+    name: String,
+    /// 変数登録用の `DIM(S) DYNAMIC ...`。
+    dim: String,
+    /// スカラー変数の初期値代入 (`SET` 行の引数)。配列は実行時に何もしない。
+    assign: Option<String>,
+}
+
+/// `VARI X = 式` / `VARI X, 3` / `VARI X, 3, 5` / `VARS X = "文字列"` を解釈する。
+/// - 配列サイズは指定した値そのまま (`VARI GID, 3` は GID:0〜2)。
+/// - `VARI` の初期値は実行のたびに評価される整数式。省略時は 0。
+/// - `VARS` の初期値は最初と最後の `"` に挟まれた文字列をそのまま使う。省略時は空文字列。
+fn parse_vari(is_str: bool, raw_arg: &str) -> VariDecl {
+    let stmt = raw_arg.split(';').next().unwrap_or_default();
+    let (left, right) = match stmt.split_once('=') {
+        Some((l, r)) => (l, r),
+        None => (stmt, ""),
+    };
+    let mut parts = left.split(',');
+    let name = parts.next().unwrap_or_default().trim().to_string();
+    let lengths: Vec<&str> = parts.map(str::trim).collect();
+    let kw = if is_str { "DIMS" } else { "DIM" };
+    if !lengths.is_empty() {
+        return VariDecl { dim: format!("{kw} DYNAMIC {name}, {}", lengths.join(", ")), name, assign: None };
+    }
+    let right = right.trim();
+    let assign = if is_str {
+        let value = match (right.find('"'), right.rfind('"')) {
+            (Some(start), Some(end)) if end > start => &right[start + 1..end],
+            _ => "",
+        };
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{name} '= \"{escaped}\"")
+    } else if right.is_empty() {
+        format!("{name} = 0")
+    } else {
+        format!("{name} = {right}")
+    };
+    VariDecl { dim: format!("{kw} DYNAMIC {name}"), name, assign: Some(assign) }
+}
+
+fn warn_erd_identifier_duplicate(
+    name: &str,
+    constant: &ConstantData,
+    diag: &mut DiagnosticSink,
+    pos: &ScriptPosition,
+) {
+    if constant.is_any_erd_identifier(name) {
+        diag.warn(
+            format!("ローカル変数\"{name}\"がERDで定義された識別子と重複しています"),
+            Some(pos.clone()),
+            WarningLevel::Warn,
+        );
     }
 }
 
@@ -1100,6 +1195,10 @@ fn set_labels_arg(
                 fl.mark_error(msg);
                 failed = true;
                 break;
+            }
+
+            if config.check_duplicate_identifier {
+                warn_erd_identifier_duplicate(&var.name, constant, diag, &fl.position);
             }
 
             // Track ARG/ARGS required minimum length (`LabelDictionary.SortLabels`)
@@ -1409,6 +1508,13 @@ fn check_script(
                             | FunctionCode::TRYJUMPLIST
                     ) {
                         use_call_form = true;
+                    }
+                    if node.code == FunctionCode::REPEAT && idents.is_forbidden_var(VariableCode::COUNT) {
+                        diag.warn(
+                            "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります",
+                            Some(line_pos.clone()),
+                            WarningLevel::Warn,
+                        );
                     }
                     if node.code.is_debug() && !opts.debug_mode {
                         None
@@ -2333,7 +2439,9 @@ fn collect_expr_user_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_expr_user_calls(then_expr, out);
             collect_expr_user_calls(else_expr, out);
         }
-        Expr::VarStrArg { str_expr, .. } => collect_expr_user_calls(str_expr, out),
+        Expr::VarStrArg { str_expr, .. } | Expr::ErdStrArg { str_expr, .. } => {
+            collect_expr_user_calls(str_expr, out);
+        }
         Expr::Int(_) | Expr::Str(_) | Expr::Null => {}
     }
 }
@@ -2352,10 +2460,18 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
         InstructionArg::OptInt(Some(e))
         | InstructionArg::OptStr(Some(e))
         | InstructionArg::ReturnF(Some(e)) => collect_expr_user_calls(e, out),
+        InstructionArg::StrOptInt { text: file, int: hide_info } => {
+            file.iter().chain(hide_info.iter()).for_each(|e| collect_expr_user_calls(e, out));
+        }
         InstructionArg::OptInt(None)
         | InstructionArg::OptionalVar(_)
         | InstructionArg::OptStr(None)
         | InstructionArg::ReturnF(None) => {}
+        InstructionArg::PrintImg { srcs, dims } => {
+            for e in srcs.iter().chain(dims) {
+                collect_expr_user_calls(e, out);
+            }
+        }
         InstructionArg::IntVec(v) | InstructionArg::Return(v) => {
             for e in v {
                 collect_expr_user_calls(e, out);
@@ -2477,13 +2593,17 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
             collect_expr_user_calls(count, out);
         }
         InstructionArg::ArraySort {
-            var, start, count, ..
+            var, start, count, locale, ..
         } => {
             collect_var_user_calls(var, out);
-            if let Some(e) = start {
+            for e in [start, count, locale].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
-            if let Some(e) = count {
+        }
+        InstructionArg::MatchAll { var, value, start, end, .. } => {
+            collect_var_user_calls(var, out);
+            collect_expr_user_calls(value, out);
+            for e in [start, end].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }
@@ -2551,25 +2671,31 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 }
             }
         }
-        InstructionArg::Input {
-            default_val: Some(e),
-            ..
-        } => collect_expr_user_calls(e, out),
-        InstructionArg::Input {
-            default_val: None, ..
-        } => {}
+        InstructionArg::Input { default_val, mouse, can_skip, .. } => {
+            for expr in [default_val, mouse, can_skip].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
         InstructionArg::TInput {
             timeout,
             default_val,
             disp_time,
             timeout_msg,
+            mouse,
+            can_skip,
             ..
         } => {
             collect_expr_user_calls(timeout, out);
             collect_expr_user_calls(default_val, out);
             collect_expr_user_calls(disp_time, out);
-            if let Some(m) = timeout_msg {
-                collect_expr_user_calls(m, out);
+            for expr in [timeout_msg, mouse, can_skip].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::BgImage { sprite, depth, opacity } => {
+            collect_expr_user_calls(sprite, out);
+            for expr in [depth, opacity].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
             }
         }
         InstructionArg::TWait { time, force } => {
@@ -2622,6 +2748,46 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
             collect_var_user_calls(dst, out);
             collect_expr_user_calls(base, out);
             collect_expr_user_calls(exp, out);
+        }
+        InstructionArg::LlmRequest {
+            prompt,
+            schema,
+            system,
+            max_tokens,
+            profile,
+        } => {
+            collect_expr_user_calls(prompt, out);
+            for expr in [schema, system, max_tokens, profile].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::DtColumnOptions { dt, column, options } => {
+            collect_expr_user_calls(dt, out);
+            collect_expr_user_calls(column, out);
+            for (_, expr) in options {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::LlmMemAdd {
+            key,
+            text,
+            importance,
+        } => {
+            collect_expr_user_calls(key, out);
+            collect_expr_user_calls(text, out);
+            if let Some(expr) = importance {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::LlmMemSearch {
+            query,
+            top_k,
+            scope,
+        } => {
+            collect_expr_user_calls(query, out);
+            for expr in [top_k, scope].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
         }
     }
 }

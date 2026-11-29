@@ -231,7 +231,7 @@ fn host_input_origin_and_primitive_response() {
     // Bottom-left inside client height 321: top-left (12, 300) -> MOUSEY = 300 - 321 = -21, live hit test on bmap bottom-left = 0x7B (123)
     let host = app.update_host_input(HostInput {
         mouse_x: Some(12), mouse_y: Some(300), client_width: Some(640), client_height: Some(321), is_active: Some(true),
-        vk: Some(65), key_down: Some(true), mes_skip: Some(false),
+        vk: Some(65), key_down: Some(true), mes_skip: Some(false), ..Default::default()
     });
     assert_eq!(host.cbg_hit, 0x7B);
     let p = app.process_mut().unwrap();
@@ -272,4 +272,777 @@ fn timeout_only_resumes_the_matching_request() {
     assert_eq!(stale.pending_input, Some(pending.clone()));
     assert!(app.submit_timeout(pending.id).quit);
     assert!(app.get_plain_log().contains('4'));
+}
+
+#[test]
+fn default_config_without_emuera_config_sets_window_geometry_and_clears_stale_client_size() {
+    let game = fixture("WAIT");
+    fs::write(
+        game.0.join("csv/_default.config"),
+        "ウィンドウ幅:940\r\nウィンドウ高さ:620\r\nフォントサイズ:17\r\n一行の高さ:17\r\n起動時のウィンドウ位置を指定する:YES\r\nウィンドウ位置X:120\r\nウィンドウ位置Y:80\r\nウィンドウの高さを可変にする:NO\r\nメニューを使用する:YES\r\n",
+    )
+    .unwrap();
+    let mut app = AppSession::new();
+    app.update_host_input(HostInput {
+        client_width: Some(800),
+        client_height: Some(600),
+        ..Default::default()
+    });
+    let snap = app.load_game(game.0.clone(), None, false);
+    assert_loaded(&snap);
+    assert_eq!(snap.window_x, 940);
+    assert_eq!(snap.window_y, 620);
+    assert_eq!(snap.font_size, 17);
+    assert_eq!(snap.line_height, 17);
+    assert!(snap.set_window_pos);
+    assert_eq!(snap.window_pos_x, 120);
+    assert_eq!(snap.window_pos_y, 80);
+    assert!(!snap.sizable_window);
+    assert_eq!(
+        app.window_geometry(),
+        Some(emuera_tauri::session::WindowGeometry {
+            title: "Emuera".into(),
+            inner_width: 957,
+            // 620 + (input bar 46 - line height 17) + stage vertical padding 16; the native menu bar is non-client.
+            inner_height: 665,
+            sizable_window: false,
+            set_window_pos: true,
+            window_pos_x: 120,
+            window_pos_y: 80,
+            window_maximized: false,
+        })
+    );
+    let cfg = app.get_config().config;
+    assert_eq!(app.process_mut().unwrap().console().client_width(&cfg), 940);
+}
+
+#[test]
+fn config_state_carries_defaults_and_batches_do_not_resend_snapshot_warnings() {
+    let game = fixture("WAIT");
+    let mut app = AppSession::new();
+    let snap = app.load_game(game.0.clone(), None, false);
+    assert_loaded(&snap);
+    let state = app.get_config();
+    assert_eq!(
+        serde_json::to_value(&state.defaults).unwrap(),
+        serde_json::to_value(emuera_core::Config::default()).unwrap()
+    );
+    let _ = app.get_session_state();
+    assert!(app.continue_run().warnings.is_empty(), "warnings already in the snapshot are not sent again");
+}
+
+#[test]
+fn player_context_only_includes_buttons_from_current_wait() {
+    let game = fixture("PRINTBUTTON \"古い選択肢\", 1\nINPUT\nPRINTBUTTON \"現在の選択肢\", 2\nINPUT");
+    let mut session = AppSession::new();
+    assert_loaded(&session.load_game(game.0.clone(), None, false));
+    let before = session.snapshot_player_context(20, 1000);
+    assert_eq!(before.buttons.iter().map(|button| button.value.as_str()).collect::<Vec<_>>(), ["1"]);
+    let after_input = session.submit_text_input("1".into(), false, false);
+    assert!(after_input.pending_input.is_some());
+    let after = session.snapshot_player_context(20, 1000);
+    assert!(after.plain_tail.contains("古い選択肢"));
+    assert_eq!(after.buttons.iter().map(|button| button.value.as_str()).collect::<Vec<_>>(), ["2"]);
+}
+
+#[test]
+fn ai_snapshots_and_readonly_debug_validation() {
+    use emuera_core::ScriptPosition;
+    use emuera_tauri::session::validate_readonly_debug_expr;
+
+    let root = TempDir::new();
+    fs::create_dir_all(root.0.join("game/erb")).unwrap();
+    fs::create_dir(root.0.join("game/csv")).unwrap();
+    root.write("secret.txt", "private");
+    root.write("game/secret.json", "private");
+    root.write("game/notes.TXT", "visible");
+    root.write("game/erb/test.erh", "#DEFINE WATCH_MACRO FLAG:0");
+    root.write("game/erb/test.erb", "@SYSTEM_TITLE\nPRINTL visible\nINPUT\nQUIT\n@WATCH_METHOD\n#FUNCTION\nRETURNF 1");
+    let mut session = AppSession::new();
+    assert_loaded(&session.load_game(root.0.join("game"), None, true));
+    let epoch = session.session_epoch();
+    let snapshot = session.snapshot_diagnostic_context(Some(&ScriptPosition::new("test.erb", 2)), 1);
+    assert_eq!(snapshot.source_excerpt, "1: @SYSTEM_TITLE\n2: PRINTL visible\n3: INPUT");
+    assert_eq!(snapshot.epoch, epoch);
+    let rejected = session.snapshot_diagnostic_context(Some(&ScriptPosition::new("../secret.txt", 1)), 1);
+    assert!(rejected.resolved_file.is_none() && rejected.source_excerpt.is_empty());
+    assert!(session.snapshot_diagnostic_context(Some(&ScriptPosition::new("secret.json", 1)), 0).resolved_file.is_none());
+    assert_eq!(session.snapshot_diagnostic_context(Some(&ScriptPosition::new("notes.TXT", 1)), 0).source_excerpt, "1: visible");
+    assert!(session.snapshot_player_context(2, 3).plain_tail.chars().count() <= 3);
+    let turn = session.snapshot_turn_delta(0);
+    assert!(turn.new_lines_text.contains("visible"));
+    assert_eq!(session.snapshot_turn_delta(usize::MAX).since_line, turn.total_lines);
+    let expressions = ["FLAG:0 == 0", "FLAG:0 = 1", "LOCAL++", "MONEY += 10", ";", "RAND:100",
+        "WATCH_MACRO + 1", "WATCH_METHOD", "WATCH_METHOD()"]
+        .map(str::to_owned);
+    assert!(validate_readonly_debug_expr(&expressions[0]).is_ok());
+    assert!(validate_readonly_debug_expr(r#""a=b" == "a=b""#).is_ok());
+    let results = session.dry_run_debug_expressions(&expressions);
+    assert!(results[0].safe && results[0].ok, "{results:?}");
+    assert_eq!(results[0].value_or_error, "1");
+    assert!(results[1..].iter().all(|result| !result.safe && !result.ok));
+    assert_eq!(session.session_epoch(), epoch);
+    session.continue_run();
+    assert_eq!(session.session_epoch(), epoch);
+    session.submit_text_input("0".into(), false, false);
+    assert!(session.session_epoch() > epoch);
+}
+
+mod ai_http {
+    use super::*;
+    use emuera_llm::{LlmConfig, RemotePolicy};
+    use emuera_tauri::{
+        ai::{AiHub, AiRequest, RemoteApproval},
+        commands::{BookmarkRequest, SessionHost, update_bookmark},
+        sidecar,
+    };
+    use serde_json::{Value, json};
+    use std::{sync::Mutex, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        time::timeout,
+    };
+
+    async fn mock() -> (TcpListener, LlmConfig) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LlmConfig {
+            enabled: true, base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "mock".into(), timeout_secs: 3, ..Default::default()
+        };
+        (listener, config)
+    }
+
+    async fn receive(listener: &TcpListener) -> (TcpStream, Value) {
+        timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            let length = headers.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+            }).unwrap();
+            let mut bytes = vec![0; length];
+            socket.read_exact(&mut bytes).await.unwrap();
+            (socket, serde_json::from_slice(&bytes).unwrap())
+        }).await.unwrap()
+    }
+
+    async fn reply(mut socket: TcpStream, content_type: &str, body: &str) {
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn stream_reply(socket: TcpStream, content: &str) {
+        let chunk = json!({"model":"mock", "choices":[{"delta":{"content":content,"reasoning_content":"why"}}]});
+        reply(socket, "text/event-stream", &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+    }
+
+
+    fn script_host(script: &str) -> (TempDir, SessionHost, SessionSnapshot) {
+        let game = fixture(script);
+        game.write("erb/llm.erh", "#LLM_ENABLE\n");
+        let host = SessionHost::new(StartupArgs::default());
+        let dir = game.0.clone();
+        let snapshot = host.call(move |session| {
+            session.set_llm_enabled(true);
+            Ok(session.load_game(dir, None, false))
+        }).unwrap();
+        assert_loaded(&snapshot);
+        (game, host, snapshot)
+    }
+
+    async fn chat_reply(socket: TcpStream, content: &str) {
+        let body = json!({"model":"mock", "choices":[{"message":{"content":content}}]});
+        reply(socket, "application/json", &body.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn script_chat_and_json_resume_with_profile_and_repair() {
+        let (_game, host, snapshot) = script_host(r#"
+PRINTFORML ready={LLM_READY()}
+LLM_CHAT "こんにちは", "指示", 42, "script"
+PRINTFORML chat={RESULT}:%RESULTS%
+LLM_JSON "pick", "score:int(0..10);text:str(2)"
+PRINTFORML json={RESULT}:{LLM_JSON_INT("score")}:%LLM_JSON_STR("text")%
+WAIT"#);
+        let hub = AiHub::default();
+        let (listener, mut config) = mock().await;
+        config.profiles.entry("script".into()).or_default().model = Some("profile-model".into());
+        let server = tokio::spawn(async move {
+            let (socket, body) = receive(&listener).await;
+            assert_eq!(body["model"], "profile-model");
+            assert_eq!(body["messages"][0]["content"], "指示");
+            assert_eq!(body["messages"][1]["content"], "こんにちは");
+            assert_eq!(body["max_tokens"], 42);
+            chat_reply(socket, "お返事").await;
+            let (socket, body) = receive(&listener).await;
+            assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+            assert_eq!(body["response_format"]["json_schema"]["schema"]["additionalProperties"], false);
+            chat_reply(socket, r#"{"score":"wrong","text":"長い"}"#).await;
+            let (socket, body) = receive(&listener).await;
+            assert_eq!(body["messages"][1]["role"], "assistant");
+            assert!(body["messages"][2]["content"].as_str().unwrap().contains("score"));
+            chat_reply(socket, r#"{"score":99,"text":"長い文章"}"#).await;
+        });
+        let pending = snapshot.pending_async.unwrap();
+        assert_eq!(pending.kind, "chat");
+        assert_eq!(pending.prompt_preview, "こんにちは");
+        let batch = resolve_script(&host, &hub, config.clone(), pending.request_id, None)
+            .await.data.unwrap();
+        let pending = batch.pending_async.unwrap();
+        assert_eq!(pending.kind, "json");
+        let batch = resolve_script(&host, &hub, config, pending.request_id, None).await.data.unwrap();
+        assert!(batch.pending_input.is_some() && batch.error.is_none());
+        let log = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log.contains("ready=1") && log.contains("chat=0:お返事") && log.contains("json=0:10:長い"), "{log}");
+        server.await.unwrap();
+    }
+
+    async fn resolve_script(
+        host: &SessionHost, hub: &AiHub, config: LlmConfig, id: u64, allow_remote: Option<bool>,
+    ) -> emuera_tauri::ai::AiCallOutcome<emuera_tauri::session::StepBatch> {
+        emuera_tauri::commands::resolve_async_llm_with_config(host, hub, Ok(config), id, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: None }, |_| {})
+            .await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn script_confirmation_and_blocking_leave_no_network_request() {
+        let (_game, host, snapshot) = script_host(r#"
+LLM_CHAT "confirm"
+PRINTFORML first={RESULT}:%LLM_LAST_ERROR()%
+LLM_CHAT "block"
+PRINTFORML second={RESULT}
+WAIT"#);
+        let hub = AiHub::default();
+        let mut config = LlmConfig {
+            enabled: true, model: "mock".into(), base_url: "https://example.invalid/v1".into(),
+            remote_policy: RemotePolicy::ConfirmRemote, ..Default::default()
+        };
+        let id = snapshot.pending_async.unwrap().request_id;
+        let needed = resolve_script(&host, &hub, config.clone(), id, None).await;
+        assert!(needed.needs_confirmation.unwrap().preview.contains("confirm"));
+        assert!(needed.data.is_none());
+        let batch = emuera_tauri::commands::cancel_async_llm_with_host(&host, &hub, id, Some("declined".into())).unwrap();
+        let id = batch.pending_async.unwrap().request_id;
+        config.remote_policy = RemotePolicy::LocalOnly;
+        let blocked = resolve_script(&host, &hub, config, id, Some(true)).await;
+        assert!(blocked.blocked_remote);
+        assert!(blocked.data.unwrap().pending_input.is_some());
+        let log = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log.contains("first=5:declined") && log.contains("second=5"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn script_confirmation_previews_and_sends_bounded_fields() {
+        let (_game, host, snapshot) = script_host("LLM_JSON \"日本語の依頼\", \"count:int(1..3)\"\nWAIT");
+        let hub = AiHub::default();
+        let (listener, mut config) = mock().await;
+        config.base_url = format!("http://localhost.:{}", listener.local_addr().unwrap().port());
+        config.remote_policy = RemotePolicy::ConfirmRemote;
+        config.system_prompt = format!("{}SYSTEM_TAIL_SENTINEL", "日".repeat(5000));
+        let id = snapshot.pending_async.unwrap().request_id;
+        let prompt = resolve_script(&host, &hub, config.clone(), id, Some(true)).await
+            .needs_confirmation.unwrap();
+        assert!(prompt.preview.contains("日本語の依頼") && prompt.preview.contains("count:int(1..3)"));
+        assert!(prompt.preview.contains("(truncated)") && emuera_llm::estimate_tokens(&prompt.preview) <= 1024);
+        let server = tokio::spawn(async move {
+            let (socket, payload) = receive(&listener).await;
+            let system = payload["messages"][0]["content"].as_str().unwrap();
+            assert!(emuera_llm::estimate_tokens(system) <= 1024 && !system.contains("SYSTEM_TAIL_SENTINEL"));
+            assert_eq!(payload["messages"][1]["content"], "日本語の依頼");
+            assert_eq!(payload["response_format"]["json_schema"]["schema"]["properties"]["count"]["maximum"], 3);
+            chat_reply(socket, r#"{"count":2}"#).await;
+        });
+        let approved = RemoteApproval { allow_remote: true, confirm_token: prompt.confirm_token.as_deref() };
+        let outcome = emuera_tauri::commands::resolve_async_llm_with_config(
+            &host, &hub, Ok(config), id, approved, |_| {},
+        ).await.unwrap();
+        assert!(outcome.ok && outcome.data.unwrap().pending_input.is_some());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn script_disabled_returns_before_remote_confirmation() {
+        let (_game, host, snapshot) = script_host("LLM_CHAT \"prompt\"\nPRINTFORML {RESULT}:%LLM_LAST_ERROR()%\nWAIT");
+        let config = LlmConfig { enabled: false, model: "mock".into(),
+            base_url: "https://example.invalid/v1".into(), remote_policy: RemotePolicy::ConfirmRemote,
+            ..LlmConfig::default() };
+        let outcome = resolve_script(&host, &AiHub::default(), config, snapshot.pending_async.unwrap().request_id, None).await;
+        assert!(outcome.needs_confirmation.is_none() && outcome.data.unwrap().pending_input.is_some());
+        assert!(host.call(|session| Ok(session.get_plain_log())).unwrap().contains("1:LLM is disabled"));
+    }
+
+    #[tokio::test]
+    async fn script_http_is_cancellable_while_session_worker_is_free() {
+        let (_game, host, snapshot) = script_host(r#"
+LLM_CHAT "slow"
+PRINTFORML status={RESULT}:%LLM_LAST_ERROR()%
+WAIT"#);
+        let hub = AiHub::default();
+        let id = snapshot.pending_async.unwrap().request_id;
+        let (listener, config) = mock().await;
+        let (accepted, request_received) = oneshot::channel();
+        let (finished, hold_socket) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = receive(&listener).await;
+            accepted.send(()).unwrap();
+            hold_socket.await.unwrap();
+        });
+        let inference = resolve_script(&host, &hub, config, id, None);
+        let probe = async {
+            request_received.await.unwrap();
+            let (send, recv) = oneshot::channel();
+            host.call_async(|session| Ok(session.get_session_state()), move |result| { assert!(send.send(result).is_ok()); });
+            let state = timeout(Duration::from_secs(1), recv).await.unwrap().unwrap().unwrap();
+            assert_eq!(state.pending_async.unwrap().request_id, id);
+            let batch = emuera_tauri::commands::cancel_async_llm_with_host(&host, &hub, id, Some("user_cancel".into())).unwrap();
+            assert!(batch.pending_async.is_none() && batch.pending_input.is_some());
+        };
+        let (outcome, ()) = tokio::join!(inference, probe);
+        assert!(outcome.cancelled && outcome.data.is_none());
+        assert!(!hub.cancel(&format!("async-{id}")));
+        let log = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log.contains("status=3:user_cancel"), "{log}");
+        finished.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn script_stream_emits_live_chunk_and_commits_once() {
+        let (_game, host, snapshot) = script_host("LLM_STREAM \"story\"\nWAIT");
+        let hub = AiHub::default();
+        let pending = snapshot.pending_async.unwrap();
+        assert!(pending.stream);
+        let (listener, config) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, body) = receive(&listener).await;
+            assert_eq!(body["stream"], true);
+            stream_reply(socket, "続き").await;
+        });
+        let chunks = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let captured = chunks.clone();
+        let outcome = emuera_tauri::commands::resolve_async_llm_with_config(
+            &host, &hub, Ok(config), pending.request_id, RemoteApproval::default(),
+            move |event| captured.lock().unwrap().push(event),
+        ).await.unwrap();
+        assert!(outcome.data.unwrap().pending_input.is_some());
+        let chunks = chunks.lock().unwrap().clone();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].request_id, pending.request_id);
+        assert_eq!(chunks[0].epoch, snapshot.epoch);
+        assert_eq!(chunks[0].delta_content, "続き");
+        let log = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert_eq!(log.matches("続き").count(), 1, "{log}");
+        server.await.unwrap();
+    }
+
+
+    #[tokio::test]
+    async fn script_memory_search_uses_embeddings_then_keyword_fallback() {
+        let (_game, host, snapshot) = script_host(r#"
+LLM_MEM_ADD "a", "森の道"
+LLM_MEM_ADD "b", "川の橋"
+LLM_MEM_SEARCH "森", 1
+PRINTFORML embedding={RESULT}:%RESULTS:0%
+LLM_MEM_SEARCH "森", 1
+PRINTFORML keyword={RESULT}:%RESULTS:0%
+WAIT"#);
+        let hub = AiHub::default();
+        let (listener, config) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, body) = receive(&listener).await;
+            assert_eq!(body["input"], json!(["森", "森の道", "川の橋"]));
+            let response = json!({"data": [
+                {"index":0, "embedding":[1.0, 0.0]},
+                {"index":1, "embedding":[0.0, 1.0]},
+                {"index":2, "embedding":[1.0, 0.0]}
+            ]});
+            reply(socket, "application/json", &response.to_string()).await;
+            let (socket, _) = receive(&listener).await;
+            reply(socket, "application/json", "{}").await;
+        });
+        let id = snapshot.pending_async.unwrap().request_id;
+        let batch = resolve_script(&host, &hub, config.clone(), id, None).await.data.unwrap();
+        let id = batch.pending_async.unwrap().request_id;
+        let batch = resolve_script(&host, &hub, config, id, None).await.data.unwrap();
+        assert!(batch.pending_input.is_some());
+        let log = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log.contains("embedding=1:川の橋") && log.contains("keyword=1:森の道"), "{log}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preempted_memory_and_log_search_fall_back_to_keywords() {
+        use emuera_tauri::commands::semantic_search_log_with_config;
+
+        for script_memory in [true, false] {
+            let hub = AiHub::default();
+            let (_game, host, snapshot) = if script_memory {
+                script_host("LLM_MEM_ADD \"a\", \"森の記憶\"\nLLM_MEM_SEARCH \"森\"\nPRINTFORML hit=%RESULTS:0%\nWAIT")
+            } else {
+                script_host("PRINTL 森の記憶\nINPUT")
+            };
+            let (low_listener, low_config) = mock().await;
+            let (high_listener, high_config) = mock().await;
+            let (low_started, started) = oneshot::channel();
+            let low_server = tokio::spawn(async move {
+                let (mut socket, request) = receive(&low_listener).await;
+                assert_eq!(request["input"][0], "森");
+                low_started.send(()).unwrap();
+                // The low-priority server deliberately never replies.
+                let _ = timeout(Duration::from_secs(5), socket.read_u8()).await.unwrap();
+            });
+            let high_server = tokio::spawn(async move {
+                let (socket, _) = receive(&high_listener).await;
+                stream_reply(socket, "回答").await;
+            });
+            let low = async {
+                if let Some(pending) = snapshot.pending_async {
+                    let result = resolve_script(&host, &hub, low_config, pending.request_id, None).await;
+                    assert!(result.ok && !result.cancelled);
+                    assert!(host.call(|session| Ok(session.get_plain_log())).unwrap().contains("hit=森の記憶"));
+                } else {
+                    let result = semantic_search_log_with_config(&host, &hub, async { Ok(low_config) }, "search".into(),
+                        "森".into(), Some(1), RemoteApproval::default()).await.unwrap();
+                    assert!(result.ok && !result.cancelled);
+                    assert_eq!(result.data.unwrap()["mode"], "keyword_ngram");
+                }
+            };
+            let high = async {
+                started.await.unwrap();
+                let request = AiRequest {
+                    config: &high_config, feature: "explain_term", id: "high", epoch: 0, allow_remote: false,
+                    confirm_token: None, context: "text", redact: &[], priority: emuera_llm::LlmPriority::High,
+                    preemptible: false,
+                };
+                assert!(hub.stream_text(&request, "explain", |_| {}).await.ok);
+            };
+            timeout(Duration::from_secs(10), async { tokio::join!(low, high); }).await.unwrap();
+            low_server.await.unwrap();
+            high_server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn panic_recovery_advances_epoch_and_retains_llm_opt_in() {
+        let (game, host, snapshot) = script_host("PRINTFORML ready={LLM_READY()}\nWAIT");
+        let result = host.call::<()>(|_| panic!("intentional session failure"));
+        assert!(result.is_err());
+        let recovery = host.call(|session| Ok(session.get_session_state())).unwrap();
+        assert!(!recovery.loaded && recovery.epoch > snapshot.epoch);
+        let dir = game.0.clone();
+        let reloaded = host.call(move |session| Ok(session.load_game(dir, None, false))).unwrap();
+        assert!(reloaded.epoch > recovery.epoch);
+        assert_loaded(&reloaded);
+        assert!(host.call(|session| Ok(session.get_plain_log())).unwrap().contains("ready=1"));
+    }
+
+    #[tokio::test]
+    async fn saved_policy_controls_remote_settings_checks() {
+        use emuera_tauri::commands::{list_llm_models_with_config, test_llm_connection_with_config};
+        let dir = TempDir::new();
+        let path = dir.0.join("llm_config.json");
+        let hub = AiHub::default();
+        let mut saved = LlmConfig::default();
+        let (listener, mut draft) = mock().await;
+        draft.base_url = format!("http://localhost.:{}", listener.local_addr().unwrap().port());
+        draft.remote_policy = RemotePolicy::AllowRemote;
+        let spoofed = RemoteApproval { allow_remote: true, confirm_token: Some("spoofed") };
+        emuera_llm::save_config(&path, &saved).unwrap();
+        assert!(list_llm_models_with_config(&hub, &path, draft.clone(), spoofed).await.unwrap().blocked_remote);
+        assert!(test_llm_connection_with_config(&hub, &path, draft.clone(), None, spoofed).await.unwrap().blocked_remote);
+
+        saved.remote_policy = RemotePolicy::ConfirmRemote;
+        emuera_llm::save_config(&path, &saved).unwrap();
+        let models = list_llm_models_with_config(&hub, &path, draft.clone(), spoofed).await.unwrap();
+        let model_token = models.needs_confirmation.unwrap().confirm_token.unwrap();
+        let cross_feature = RemoteApproval { allow_remote: true, confirm_token: Some(&model_token) };
+        let test = test_llm_connection_with_config(&hub, &path, draft.clone(), Some("テスト".into()), cross_feature)
+            .await.unwrap().needs_confirmation.unwrap();
+        assert!(test.preview.contains("テスト"));
+        let changed = test_llm_connection_with_config(&hub, &path, draft, Some("変更".into()),
+            RemoteApproval { allow_remote: true, confirm_token: test.confirm_token.as_deref() })
+            .await.unwrap().needs_confirmation.unwrap();
+        assert_ne!(changed.confirm_token, test.confirm_token);
+        assert!(timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_remote_policy_and_masked_traces() {
+        let (listener, mut config) = mock().await;
+        config.base_url = format!("http://localhost.:{}", listener.local_addr().unwrap().port());
+        config.api_key = "test-secret".into();
+        assert!(!config.is_loopback());
+        let hub = AiHub::default();
+        let request = |config, allow_remote, confirm_token, context| AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
+            config, id: "diag", feature: "explain_diagnostic", epoch: 3, allow_remote, confirm_token,
+            context, redact: &[],
+        };
+        let context = "/home/private-user/game test-secret";
+        assert!(hub.explain_diagnostic(&request(&config, true, None, context)).await.blocked_remote);
+        let confirmed_config = LlmConfig { remote_policy: RemotePolicy::ConfirmRemote, ..config.clone() };
+        let needs = hub.explain_diagnostic(&request(&confirmed_config, true, None, context)).await.needs_confirmation.unwrap();
+        assert!(!needs.preview.contains("private-user") && !needs.preview.contains("test-secret"));
+        let first = needs.confirm_token.as_deref();
+        let mismatched = LlmConfig { base_url: format!("{}/other", confirmed_config.base_url), ..confirmed_config.clone() };
+        let wrong_endpoint = hub.explain_diagnostic(&request(&mismatched, true, first, context)).await;
+        assert_ne!(wrong_endpoint.needs_confirmation.unwrap().confirm_token.as_deref(), first);
+        let wrong_preview = hub.explain_diagnostic(&request(&confirmed_config, true, first, "changed")).await;
+        assert_ne!(wrong_preview.needs_confirmation.unwrap().confirm_token.as_deref(), first);
+        let server = tokio::spawn(async move {
+            let (socket, payload) = receive(&listener).await;
+            assert!(!payload.to_string().contains("private-user"));
+            let content = json!({"summary":"test-secret", "root_cause":"cause", "patch_snippet":"patch", "cautions":[]});
+            reply(socket, "application/json", &json!({"model":"mock","choices":[{"message":{"content":content.to_string()}}]}).to_string()).await;
+        });
+        let result = hub.explain_diagnostic(&request(&confirmed_config, true, first, context)).await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.data.unwrap().root_cause, "cause");
+        server.await.unwrap();
+        let reused = hub.explain_diagnostic(&request(&confirmed_config, true, first, context)).await;
+        assert_ne!(reused.needs_confirmation.unwrap().confirm_token.as_deref(), first);
+        let trace = hub.traces().remove(0);
+        assert!(trace.is_remote);
+        assert_eq!(trace.epoch, 3);
+        let serialized = serde_json::to_string(&trace).unwrap();
+        assert!(!serialized.contains("private-user") && !serialized.contains("test-secret"));
+    }
+
+    #[tokio::test]
+    async fn streaming_and_cancellation_leave_session_worker_available() {
+        let host = SessionHost::new(StartupArgs::default());
+        let hub = AiHub::default();
+        for (feature, cancelled) in [("explain_term", false), ("translate", false), ("translate", true)] {
+            let (listener, config) = mock().await;
+            let (ready, request_received) = oneshot::channel();
+            let (resume, wait) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, body) = receive(&listener).await;
+                assert_eq!(body["stream"], true);
+                ready.send(()).unwrap();
+                wait.await.unwrap();
+                if !cancelled { stream_reply(socket, "mock delta").await; }
+            });
+            let request = AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false, config: &config, id: "stream", feature, epoch: 0,
+                allow_remote: false, confirm_token: None, context: "text", redact: &[] };
+            let events = Mutex::new(Vec::new());
+            let inference = hub.stream_text(&request, "Respond in plain text.", |event| events.lock().unwrap().push(event));
+            let probe = async {
+                request_received.await.unwrap();
+                let (send, recv) = oneshot::channel();
+                host.call_async(|session| Ok(session.session_epoch()), move |result| { send.send(result).unwrap(); });
+                assert_eq!(timeout(Duration::from_secs(1), recv).await.unwrap().unwrap().unwrap(), 0);
+                if cancelled { assert!(hub.cancel("stream")); }
+                if !cancelled { resume.send(()).unwrap(); } else {
+                    // Keep the response pending until after the client observes cancellation.
+                    return Some(resume);
+                }
+                None
+            };
+            let (result, resume) = tokio::join!(inference, probe);
+            if let Some(resume) = resume { resume.send(()).unwrap(); }
+            assert_eq!(result.cancelled, cancelled);
+            assert_eq!(result.ok, !cancelled);
+            assert!(!hub.cancel("stream"));
+            let events = events.into_inner().unwrap();
+            assert!(events.last().unwrap().done);
+            assert_eq!(events.iter().map(|event| event.delta_content.as_str()).collect::<String>(),
+                if cancelled { "" } else { "mock delta" });
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn story_bookmark_writes_only_app_data_and_replaces_previous_json() {
+        let game = fixture("PRINTL story\nINPUT");
+        game.write("save00.sav", "untouched");
+        let before = fs::read(game.0.join("save00.sav")).unwrap();
+        let app_data = TempDir::new();
+        let host = SessionHost::new(StartupArgs { game_dir: Some(game.0.clone()), ..Default::default() });
+        let hub = AiHub::default();
+        for (index, summary) in ["First summary", "Updated summary"].into_iter().enumerate() {
+            let (listener, config) = mock().await;
+            let server = tokio::spawn(async move {
+                let (socket, _) = receive(&listener).await;
+                stream_reply(socket, summary).await;
+            });
+            let result = update_bookmark(&host, &hub, BookmarkRequest {
+                app_data: &app_data.0, config: &config, request_id: "story",
+                slot_key: Some(index.to_string()), allow_remote: false, confirm_token: None,
+            }, |_| {}).await.unwrap();
+            assert!(result.ok, "{result:?}");
+            let stored = sidecar::load_bookmarks(&app_data.0, &game.0, "").unwrap();
+            assert_eq!(stored, result.data.unwrap());
+            assert_eq!(stored.rolling_summary, summary);
+            assert_eq!(stored.slots.len(), index + 1);
+            server.await.unwrap();
+        }
+        assert_eq!(fs::read(game.0.join("save00.sav")).unwrap(), before);
+        assert!(!game.0.join("ai_sidecars").exists());
+    }
+
+    async fn structured_reply(listener: TcpListener, feature: &str, data: Value) {
+        let (socket, request) = receive(&listener).await;
+        let schema = &request["response_format"]["json_schema"];
+        assert_eq!(schema["name"], feature);
+        assert_eq!(schema["strict"], true);
+        assert_eq!(schema["schema"]["additionalProperties"], false);
+        match feature {
+            "suggest_debug_watches" => assert_eq!(schema["schema"]["properties"]["suggestions"]["maxItems"], 8),
+            "analyze_debug_trace" => {
+                assert_eq!(schema["schema"]["properties"]["suggested_watches"]["maxItems"], 8);
+                let context = request["messages"][1]["content"].as_str().unwrap();
+                assert!(context.contains("(truncated)") && !context.contains("TRACE_TAIL_SENTINEL"));
+                assert!(emuera_llm::estimate_tokens(context) <= 4096 + 16);
+            }
+            _ => {}
+        }
+        reply(socket, "application/json", &json!({"model":"mock",
+            "choices":[{"message":{"content":data.to_string()}}]}).to_string()).await;
+    }
+
+    fn phase_two_host(game: &TempDir) -> SessionHost {
+        SessionHost::new(StartupArgs { game_dir: Some(game.0.clone()), debug_mode: true, ..Default::default() })
+    }
+
+    #[tokio::test]
+    async fn phase_two_debug_watches_and_trace_reject_assignments() {
+        use emuera_tauri::commands::{analyze_debug_trace_with_config, suggest_debug_watches_with_config};
+        let game = fixture("PRINTL visible\nINPUT");
+        let host = phase_two_host(&game);
+        let hub = AiHub::default();
+        let (listener, config) = mock().await;
+        let suggestions: Vec<_> = (0..9).map(|index| json!({
+            "expr": if index == 0 { "FLAG:0 = 1" } else { "FLAG:0" },
+            "label": "flag", "reason": "test"
+        })).collect();
+        let server = tokio::spawn(structured_reply(listener, "suggest_debug_watches", json!({
+            "summary":"watch", "suggestions": suggestions,
+        })));
+        let result = suggest_debug_watches_with_config(&host, &hub, async { Ok(config) },
+            "watch".into(), "flags".into(), RemoteApproval::default()).await.unwrap();
+        let data = result.data.unwrap();
+        assert_eq!(data["suggestions"].as_array().unwrap().len(), 8);
+        assert_eq!(data["suggestions"][0]["valid"], false);
+        assert!(data["suggestions"][0]["validation_error"].is_string());
+        assert_eq!(data["suggestions"][1]["preview_value"], "0");
+        server.await.unwrap();
+
+        let (listener, config) = mock().await;
+        let server = tokio::spawn(structured_reply(listener, "analyze_debug_trace", json!({
+            "summary":"trace", "hypotheses":[{"cause":"test","evidence":"trace","confidence":"low"}],
+            "suggested_watches":["FLAG:0 = 1", "FLAG:0"], "cautions":[],
+        })));
+        let result = analyze_debug_trace_with_config(&host, &hub, async { Ok(config) }, "trace".into(),
+            Some(format!("{}TRACE_TAIL_SENTINEL", "あ".repeat(5000))),
+            Some(vec!["FLAG:0 = 1".into()]), RemoteApproval::default()).await.unwrap();
+        let data = result.data.unwrap();
+        assert_eq!(data["suggested_watches"][0]["valid"], false);
+        assert_eq!(data["suggested_watches"][1]["preview_value"], "0");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase_two_filter_guards_and_checks_button_values() {
+        use emuera_tauri::commands::filter_choices_with_config;
+        let hub = AiHub::default();
+        for script in ["TINPUT 10000, 0", "TINPUT -1, 0", "INPUTMOUSEKEY", "TWAIT 10000, 0"] {
+            let game = fixture(&format!("PRINTBUTTON \"Alpha\", 1\n{script}"));
+            let host = phase_two_host(&game);
+            assert!(host.call(|session| Ok(session.get_session_state().ai_input_sensitive)).unwrap());
+            let result = filter_choices_with_config(&host, &hub, async { panic!("loaded LLM config for {script}") },
+                "guard".into(), "Alpha".into(), RemoteApproval::default()).await.unwrap();
+            assert_eq!(result.error.as_deref(), Some("時間制限入力またはマウス/キー入力中は選択肢フィルタを使用できません"), "{script}");
+        }
+
+        let game = fixture("PRINTBUTTON \"Alpha\", 1\nPRINTBUTTON \"Beta\", 2\nINPUT 0");
+        let host = phase_two_host(&game);
+        let (listener, config) = mock().await;
+        let server = tokio::spawn(structured_reply(listener, "filter_choices", json!({
+            "summary":"choices","matches":[{"value":"1","label":"Alpha","reason":"test","score":1},
+                {"value":"01","label":"Invalid","reason":"test","score":0.5},
+                {"value":"1","label":"Duplicate","reason":"test","score":0.4}],
+        })));
+        let result = filter_choices_with_config(&host, &hub, async { Ok(config) }, "filter".into(),
+            "Alpha".into(), RemoteApproval::default()).await.unwrap();
+        let data = result.data.unwrap();
+        assert_eq!(data["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(data["dropped_hallucinations"], 2);
+        server.await.unwrap();
+
+        let (listener, config) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = receive(&listener).await;
+            reply(socket, "application/json", r#"{"choices":[{"message":{"content":"invalid JSON"}}]}"#).await;
+        });
+        let result = filter_choices_with_config(&host, &hub, async { Ok(config) }, "fallback".into(),
+            "Alpha".into(), RemoteApproval::default()).await.unwrap();
+        assert_eq!(result.fallback_used.as_deref(), Some("keyword_ngram"));
+        assert_eq!(result.data.unwrap()["matches"][0]["value"], "1");
+        assert!(hub.traces()[0].fallback_reason.is_some());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase_two_macro_draft_does_not_change_store_or_input() {
+        use emuera_tauri::commands::draft_key_macro_with_config;
+        let game = fixture("INPUT");
+        let host = phase_two_host(&game);
+        let before = host.call(|session| Ok((json!(session.set_macro(0, 0, "original")?),
+            session.get_session_state().pending_input))).unwrap();
+        let (listener, config) = mock().await;
+        let server = tokio::spawn(structured_reply(listener, "draft_key_macro", json!({
+            "summary":"draft","sequence":" 1\r\n2\t3\u{7} ", "explanation":"test", "cautions":[],
+        })));
+        let result = draft_key_macro_with_config(&host, &AiHub::default(), async { Ok(config) },
+            "macro".into(), "draft".into(), RemoteApproval::default()).await.unwrap();
+        let data = result.data.unwrap();
+        assert_eq!(data["sequence"], "1  2 3");
+        assert_eq!(data["cautions"].as_array().unwrap().len(), 1);
+        let after = host.call(|session| Ok((json!(session.get_macros()),
+            session.get_session_state().pending_input))).unwrap();
+        assert_eq!(before, after);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase_two_semantic_search_ranks_embeddings_and_falls_back_on_404() {
+        use emuera_tauri::commands::semantic_search_log_with_config;
+        let game = fixture("PRINTL Alpha\nPRINTL first\nPRINTL second\nPRINTL third\nPRINTL Beta\nINPUT");
+        let host = phase_two_host(&game);
+        let hub = AiHub::default();
+        for missing in [false, true] {
+            let (listener, config) = mock().await;
+            let server = tokio::spawn(async move {
+                let (mut socket, request) = receive(&listener).await;
+                assert_eq!(request["input"][0], "Alpha");
+                if missing {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    let data: Vec<_> = request["input"].as_array().unwrap().iter().enumerate().map(|(index, text)|
+                        json!({"index": index, "embedding": if text.as_str().unwrap().contains("Alpha") {
+                            [1, 0]
+                        } else { [0, 1] }})).collect();
+                    reply(socket, "application/json", &json!({"model":"mock", "data":data}).to_string()).await;
+                }
+            });
+            let result = semantic_search_log_with_config(&host, &hub, async { Ok(config) },
+                "search".into(), "Alpha".into(), Some(1), RemoteApproval::default()).await.unwrap();
+            assert!(result.ok, "{result:?}");
+            assert_eq!(result.fallback_used.as_deref(), missing.then_some("keyword_ngram"));
+            let data = result.data.unwrap();
+            assert_eq!(data["mode"], if missing { "keyword_ngram" } else { "embeddings" });
+            assert_eq!(data["hits"].as_array().unwrap().len(), 1);
+            assert_eq!(data["hits"][0]["line_index"], 0);
+            assert!(data["hits"][0]["preview"].as_str().unwrap().contains("Alpha"));
+            assert_eq!(hub.traces()[0].fallback_reason.is_some(), missing);
+            server.await.unwrap();
+        }
+    }
+
 }

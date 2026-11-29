@@ -59,8 +59,99 @@ pub type SpriteSizeLookup<'a> = dyn Fn(&str) -> Option<(i32, i32)> + 'a;
 
 /// Decouples expression evaluation from the Phase 4-7 console/GUI subsystems.
 pub trait ConsoleQuery {
+    fn mouse_b(&self) -> String {
+        String::new()
+    }
+    fn get_text_box(&self) -> String {
+        String::new()
+    }
+    fn set_text_box(&mut self, _text: &str) {}
+    fn set_flow_input(
+        &mut self,
+        _def: i64,
+        _mouse: Option<bool>,
+        _can_skip: Option<bool>,
+        _force_skip: Option<bool>,
+    ) {
+    }
+    fn set_flow_inputs(&mut self, _enable: bool, _def_str: Option<&str>) {}
+    fn emit_set_messkip(&mut self, _skip: bool) {}
+    fn emit_print_html_island(
+        &mut self,
+        _html: &str,
+        _no_newline: bool,
+        _lookup: Option<&SpriteSizeLookup<'_>>,
+    ) -> Result<(), EmueraError> {
+        Ok(())
+    }
+    fn emit_clear_html_island(&mut self) {}
+    fn emit_set_tooltip_font(&mut self, _name: &str) {}
+    fn emit_set_tooltip_font_size(&mut self, _size: i32) {}
+    fn emit_set_tooltip_custom(&mut self, _enabled: bool) {}
+    fn emit_set_tooltip_format(&mut self, _format: i32) {}
+    fn emit_set_tooltip_img(&mut self, _enabled: bool) {}
+    fn emit_add_bg_image(&mut self, _sprite_name: &str, _depth: i64, _opacity: f32) {}
+    fn emit_remove_bg_image(&mut self, _sprite_name: &str) {}
+    fn emit_clear_bg_image(&mut self) {}
+    fn llm_ready(&self) -> i64 {
+        0
+    }
+    fn llm_last_error(&self) -> String {
+        String::new()
+    }
+    fn llm_chara_brief(&self, _chara_id: i64) -> String {
+        String::new()
+    }
+    fn llm_json_int(&self, _field: &str, default: i64) -> i64 {
+        default
+    }
+    fn llm_json_str(&self, _field: &str, default: &str) -> String {
+        default.to_owned()
+    }
+    fn llm_json_bool(&self, _field: &str, default: i64) -> i64 {
+        i64::from(default != 0)
+    }
     fn line_count(&self) -> i64 {
         0
+    }
+    /// EM+EE PLAYSOUND / PLAYBGM / STOPSOUND / STOPBGM / SET*VOLUME.
+    fn emit_sound(&mut self, _cmd: emuera_core::SoundCommand) {}
+    /// EM+EE MOVETEXTBOX (x, y from the bottom-left, width) / RESUMETEXTBOX (None).
+    fn emit_move_text_box(&mut self, _place: Option<(i64, i64, i64)>) {}
+    /// EM+EE `GETDISPLAYLINE`: plain text of display line `line_no` (empty when out of range).
+    fn display_line(&self, _line_no: i64) -> String {
+        String::new()
+    }
+    /// EM+EE `HTML_STRINGLEN`: width of the first printed line, in half-width columns or pixels.
+    fn html_string_len(&self, html: &str, pixel: bool, config: &Config) -> i64 {
+        let cols = emuera_core::strlen_lang(&crate::methods::string::html_plain_text(html), config.use_language) as i64;
+        if pixel { cols * i64::from(config.font_size.max(1)) / 2 } else { cols }
+    }
+    /// EM+EE `HTML_STRINGLINES`: number of lines when wrapped at `width` half-width columns.
+    fn html_string_lines(&self, html: &str, width: i64, config: &Config) -> i64 {
+        let (mut lines, mut rest) = (0, html.to_owned());
+        loop {
+            lines += 1;
+            let (_, tail) = self.html_substring(&rest, width, config);
+            if tail.is_empty() || tail == rest {
+                return lines;
+            }
+            rest = tail;
+        }
+    }
+    /// EM+EE `HTML_SUBSTRING`: splits the printed text at `width` half-width columns.
+    fn html_substring(&self, html: &str, width: i64, config: &Config) -> (String, String) {
+        let plain = crate::methods::string::html_plain_text(html);
+        let mut used = 0usize;
+        let limit = width.max(0) as usize;
+        for (i, ch) in plain.char_indices() {
+            let w = emuera_core::strlen_lang(ch.encode_utf8(&mut [0; 4]), config.use_language);
+            if used + w > limit {
+                return (plain[..i].to_owned(), plain[i..].to_owned());
+            }
+            used += w;
+        }
+        (plain, String::new())
     }
     fn is_timeout(&self) -> i64 {
         0
@@ -221,7 +312,7 @@ pub trait ConsoleQuery {
     fn emit_set_tooltip_color(&mut self, _fg: i64, _bg: i64) {}
     fn emit_set_tooltip_delay(&mut self, _ms: i32) {}
     fn emit_set_tooltip_duration(&mut self, _ms: i32) {}
-    fn emit_set_position(&mut self, _position: Option<ScriptPosition>, _function: &str) {}
+    fn emit_set_position(&mut self, _position: Option<&ScriptPosition>, _function: &str) {}
     fn emit_output_log(
         &self,
         _path: &Path,
@@ -299,7 +390,20 @@ pub enum GraphicsCall {
     GSetColor { id: i64, argb: i64, x: i64, y: i64 },
     GGetColor { id: i64, x: i64, y: i64 },
     GSetBrush { id: i64, argb: i64 },
-    GSetFont { id: i64, name: String, size: i64 },
+    GSetFont { id: i64, name: String, size: i64, style: i64 },
+    // EM+EE Phase 5
+    GDrawText { id: i64, text: String, x: i64, y: i64 },
+    GDrawLine { id: i64, x0: i64, y0: i64, x1: i64, y1: i64 },
+    GDashStyle { id: i64, style: i64, cap: i64 },
+    GDrawGWithRotate { id: i64, src_id: i64, angle: i64, x: Option<i64>, y: Option<i64> },
+    GGetFontSize { id: i64 },
+    GGetFontStyle { id: i64 },
+    GGetPen { id: i64 },
+    GGetPenWidth { id: i64 },
+    GGetBrush { id: i64 },
+    /// Width (or height when `height`) of `text` drawn with the given font (GGETTEXTSIZE).
+    GTextSize { text: String, font: String, size: i64, style: i64, height: bool },
+    SpriteDisposeAll { include_csv: bool },
     GSetPen { id: i64, argb: i64, width: i64 },
     GDrawSprite {
         id: i64,
@@ -367,6 +471,27 @@ pub enum GraphicsCall {
 
 /// Bridge trait for Phase 3/4 `#FUNCTION`/`#FUNCTIONS` calls and function-scoped private `#DIM` vars.
 pub trait UserMethodInvoker {
+    /// EM+EE GGETFONT: font name set by GSETFONT ("" when none).
+    fn graphics_font_name(&self, _id: i64) -> String {
+        String::new()
+    }
+    /// EM+EE `EXISTFUNCTION`: 0 = none / built-in, 1 = normal function, 2 = `#FUNCTION`, 3 = `#FUNCTIONS`.
+    fn function_kind(&self, _name: &str, _ignore_case: bool) -> i64 {
+        0
+    }
+    /// EM+EE `ENUMFUNC*`: names of every non-event and event function defined in ERB.
+    fn function_names(&self) -> &[String] {
+        &[]
+    }
+    /// Folder holding the game (Emuera.exe's folder): base of EM+EE relative file paths.
+    fn exe_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+    /// EM+EE `GETDOINGFUNCTION`: name of the function currently executing.
+    fn doing_function(&self) -> String {
+        String::new()
+    }
+
     fn call_user_method(
         &mut self,
         name: &str,
@@ -457,7 +582,7 @@ pub struct EvalContext<'a> {
     pub console: &'a mut dyn ConsoleQuery,
     pub user_methods: Option<&'a mut dyn UserMethodInvoker>,
     pub current_function_key: Option<String>,
-    pub private_var_defs: Option<&'a std::collections::HashMap<String, emuera_data::UserDefinedVarDef>>,
+    pub private_var_defs: Option<&'a rustc_hash::FxHashMap<String, emuera_data::UserDefinedVarDef>>,
     pub game_dir: Option<&'a Path>,
     pub position: Option<ScriptPosition>,
 }

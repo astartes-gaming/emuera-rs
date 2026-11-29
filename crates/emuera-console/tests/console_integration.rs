@@ -369,3 +369,41 @@ fn print_img_with_sprites_and_cbg_event_serialization() {
         assert_eq!(serde_json::from_str::<FrontendEvent>(&json).unwrap(), event);
     }
 }
+
+#[test]
+fn wave1b_reads_forward_logical_lines_and_preserves_html() {
+    let mut console = VirtualConsole::with_config(ConsoleConfig { max_log: 8, ..config() });
+    console.print("abcde");
+    console.new_line();
+    console.print_html("<B>FGHIJ</B>", false).unwrap();
+    console.print_html("<i>klmno<br>pq</i>\nrs", false).unwrap();
+
+    assert_eq!(console.get_display_line(0), "abcde");
+    assert!(console.display_lines()[0].raw_html.is_none());
+    assert_eq!(console.get_display_line(1), "<B>FGHIJ</B>");
+    assert_eq!(html_to_plain_text(&console.get_display_line(2)).unwrap(), "klmno");
+    assert!(!console.get_display_line(2).contains("<br>"));
+    assert_eq!(console.get_display_line(3), "<i>pq</i>");
+    assert_eq!(console.get_display_line(4), "rs");
+    assert!(console.html_get_printed_str(0).unwrap().contains(">rs<"));
+    assert_eq!(console.get_display_line(-1), "");
+    assert_eq!(console.get_display_line(5), "");
+    assert_eq!(console.get_display_line(i64::MAX), "");
+
+    console.print("next");
+    console.new_line();
+    assert_eq!(console.get_display_line(0), "");
+    assert_eq!(console.get_display_line(1), "<B>FGHIJ</B>");
+    assert_eq!(console.get_display_line(5), "next");
+}
+
+#[test]
+fn wave1b_exposes_html_measurement_and_fragments_on_console() {
+    let console = VirtualConsole::with_config(config());
+    let input = "AB<b>CD</b>EFG";
+    assert_eq!(console.html_string_len(input, true, None).unwrap(), 40);
+    assert_eq!(console.html_string_len(input, false, None).unwrap(), 4);
+    assert_eq!(console.html_string_lines(input, 3, None).unwrap(), 3);
+    assert_eq!(console.html_sub_string(input, 3, 1, None).unwrap(), "<b>D</b>EF");
+    assert_eq!(console.html_sub_string(input, 3, 3, None).unwrap(), "");
+}

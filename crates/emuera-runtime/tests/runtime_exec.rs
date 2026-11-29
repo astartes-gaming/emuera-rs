@@ -79,6 +79,7 @@ fn boot_with_console(
     .unwrap();
     assert!(!headers.had_error);
     let game = RuntimeGame {
+        setting: emuera_core::SettingJson::default(),
         contents: emuera_runtime::ContentStore::default(),
         config,
         replace,
@@ -221,6 +222,29 @@ QUIT
     wait(&mut process, InputResponse::Int(999));
     quit(&mut process);
     assert_eq!(flags(&process, 7), [123456789, 2, 2, 2, 1, 1, 1]);
+}
+
+#[test]
+fn begin_inside_show_shop_is_allowed_like_em_ee() {
+    // erablue: @SHOW_SHOP → CALL TRAIN_MAIN → ... → BEGIN ABLUP. EM+EE forces plain BEGIN.
+    let (_root, _saves, mut process) = fixture(
+        r"
+@EVENTFIRST
+BEGIN SHOP
+@SHOW_SHOP
+CALL NESTED
+@NESTED
+BEGIN TURNEND
+@EVENTTURNEND
+FLAG:0 = 7
+QUIT
+",
+        "",
+        false,
+    );
+    wait(&mut process, InputResponse::Int(0));
+    quit(&mut process);
+    assert_eq!(flags(&process, 1), [7]);
 }
 
 #[test]
@@ -538,6 +562,40 @@ QUIT
     );
     quit(&mut process);
     assert_eq!(flags(&process, 5), [32, 12, 9270, 3, 4]);
+}
+
+#[test]
+fn builtin_method_as_statement_stores_result_and_results() {
+    // era紅魔館protoNTR MAP_PRINT.ERB relies on `TOHALF X` / `TOINT RESULTS` /
+    // `TOSTR N` / `TOFULL RESULTS` writing their return values to RESULT/RESULTS.
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+#DIMS PARTS, 10
+RESULTS = stale
+SPLIT "■/２２/■", "/", PARTS
+SIF RESULT != 3
+    THROW SPLIT count missing
+TOHALF PARTS:0
+TOINT RESULTS
+FLAG:0 = RESULT
+TOHALF PARTS:1
+SIF RESULTS != "22"
+    THROW TOHALF did not store RESULTS
+TOINT RESULTS
+FLAG:1 = RESULT
+TOSTR 7
+TOFULL RESULTS
+SIF RESULTS != "７"
+    THROW TOSTR/TOFULL did not store RESULTS
+STRLENS("abcd")
+FLAG:2 = RESULT
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 3), [0, 22, 4]);
 }
 
 #[test]
@@ -1348,7 +1406,7 @@ fn phase5_wave4_parity_generation_split_printc_blank_newline_and_tooltip_clamp()
             emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
             emit_set_tooltip_delay(self: &mut Self, ms: i32);
             emit_set_tooltip_duration(self: &mut Self, ms: i32);
-            emit_set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+            emit_set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
             emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, emuera_core::EmueraError>;
         }
     }
@@ -1385,7 +1443,7 @@ fn phase5_wave4_parity_generation_split_printc_blank_newline_and_tooltip_clamp()
             set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
             set_tooltip_delay(self: &mut Self, ms: i32);
             set_tooltip_duration(self: &mut Self, ms: i32);
-            set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+            set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
             output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, emuera_core::EmueraError>;
             last_line_is_temporary(self: &Self) -> bool;
             configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);
@@ -1453,4 +1511,768 @@ QUIT
     assert!(printc_text.contains("three") && printc_text.contains("four"));
     // Last logical line: empty PRINTL produces single space line (M1).
     assert_eq!(display.last().unwrap().to_plain_text(), " ");
+}
+
+fn parity_game(config: &str, files: &[(&str, &str)]) -> (TempDir, RuntimeGame) {
+    let root = TempDir::new();
+    for (file, content) in [
+        ("emuera.config", config),
+        ("csv/GameBase.csv", "コード,12345\nバージョン名,EM+EE\nバージョン情報URL,https://example.test/game\n"),
+    ]
+    .into_iter()
+    .chain(files.iter().copied())
+    {
+        let path = root.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("\u{feff}{content}")).unwrap();
+    }
+    let mut warnings = Vec::new();
+    let game = RuntimeGame::load_with_options(&root.0, None, false, false, true, &mut warnings)
+        .unwrap_or_else(|error| panic!("{error}\n{warnings:#?}"));
+    (root, game)
+}
+
+#[test]
+fn em_ee_erd_variables_and_methods_through_runtime() {
+    let script = r#"
+@SYSTEM_TITLE
+ADDVOIDCHARA
+TARGET = 0
+HOGE:あああ = 10
+CHOGE:AAA = 20
+HOGE2D:あああ:ききき = 30
+HOGE3D:あああ:ききき:すすす = 40
+COLUMNDIV:0:CREATED = 50
+LOCALS '= "あああ"
+CVARSET CHOGE, "BBB", 60
+DAY:WEEKDAY = 7
+TIME:DAWN = 8
+MONEY:COINS = 9
+FLAG:0 = HOGE:LOCALS
+FLAG:1 = CHOGE:0:AAA
+FLAG:2 = HOGE2D:0:1
+FLAG:3 = HOGE3D:0:1:2
+FLAG:4 = COLUMNDIV:0:0
+FLAG:5 = CHOGE:0:BBB
+FLAG:6 = GETNUM(HOGE, "あああ")
+FLAG:7 = GETNUM(CHOGE, "BBB", )
+FLAG:8 = GETNUMB("CHOGE", "BBB")
+FLAG:9 = GETNUM(HOGE2D, "ききき", 2)
+FLAG:10 = GETNUMB("HOGE3D", "すすす", 3)
+FLAG:11 = GETNUM(HOGE, "あああ", 1)
+FLAG:12 = GETNUMB("HOGE", "あああ", 1)
+FLAG:13 = GETNUM(HOGE3D, "すすす")
+FLAG:14 = GETNUM(HOGE3D, "すすす", 4294967299)
+LOCAL = 3
+FLAG:15 = GETNUM(HOGE3D, "すすす", LOCAL)
+FLAG:16 = GETNUM(CDFLAG, "ROW", 1)
+FLAG:17 = GETNUMB("CDFLAG", "COLUMN_KEY", 2)
+FLAG:18 = GETNUM(CDFLAG, "ROW")
+FLAG:19 = GETNUM(ABL, "ABILITY", 1)
+FLAG:20 = DAY:1 + TIME:DAWN + MONEY:COINS
+FLAG:21 = GETNUM(DAY, "WEEKDAY")
+FLAG:22 = GETCONFIG("UseERD")
+FLAG:23 = GETCONFIG("VarsizeDimConfig")
+FLAG:24 = GETCONFIG("CheckDuplicateIdentifier")
+FLAG:25 = GETCONFIG("ZipSaveData")
+FLAG:26 = GETCONFIG("ForbidUpdateCheck")
+FLAG:27 = VARSIZE("HOGE2D", 2)
+FLAG:28 = VARSIZE("HOGE2D")
+RESULTS:1 '= ERDNAME(HOGE, 0)
+RESULTS:2 '= ERDNAME(HOGE, 0, 1)
+RESULTS:3 '= ERDNAME(CHOGE, 1)
+RESULTS:4 '= ERDNAME(HOGE3D, 2, LOCAL)
+RESULTS:5 '= ERDNAME(HOGE3D, -1, 3)
+RESULTS:6 '= ERDNAME(CDFLAG, 0, 1)
+RESULTS:7 '= GAMEBASE_VERSIONNAME
+RESULTS:8 '= GAMEBASE_URL
+RESULTS:9 '= DAYNAME:1
+RESULTS:10 '= TIMENAME:1
+RESULTS:11 '= MONEYNAME:1
+RESULTS:12 '= GETCONFIGS("ReplaceContinuationBR")
+RESULTS:13 '= GETCONFIGS("ValidExtension")
+ERDNAME HOGE3D, 2, 3
+QUIT
+"#;
+    let (_root, game) = parity_game(
+        "UseERD:YES\nVarsizeDimConfig:YES\nCheckDuplicateIdentifier:YES\nZipSaveData:YES\nForbidUpdateCheck:YES\nReplaceContinuationBR:,\nValidExtension:png/webp\n",
+        &[
+            ("setting.json", r#"{"UseNewRandom":true}"#),
+            ("csv/VariableSize.csv", "CDFLAG,3,3\n"),
+            ("csv/Day.csv", "1,MONDAY\n"),
+            ("csv/Day.als", "1,WEEKDAY\n"),
+            ("csv/Time.csv", "1,DAWN\n"),
+            ("csv/Money.csv", "1,COINS\n"),
+            ("csv/Abl.csv", "0,ABILITY\n"),
+            ("csv/Cdflag1.csv", "1,ROW\n"),
+            ("csv/Cdflag2.csv", "2,COLUMN_KEY\n"),
+            ("csv/Hoge.csv", "0,あああ\n1,ARG\n"),
+            ("erb/Choge.erd", "0,AAA\n1,BBB\n"),
+            ("erb/Hoge2D@1.erd", "0,あああ\n"),
+            ("erb/Hoge2D@2.erd", "1,ききき\n"),
+            ("erb/Hoge3D@1.erd", "0,あああ\n"),
+            ("erb/Hoge3D@2.erd", "1,ききき\n"),
+            ("erb/Hoge3D@3.erd", "2,すすす\n"),
+            ("erb/ColumnDiv@2.erd", "0,CREATED\n"),
+            ("erb/test.erh", "#DIM HOGE, 3\n#DIM CHARADATA CHOGE, 3\n#DIM HOGE2D, 3, 4\n#DIM HOGE3D, 3, 4, 5\n#DIM COLUMNDIV, 2, 3\n"),
+            ("erb/test.erb", script),
+        ],
+    );
+    assert!(game.setting.use_new_random);
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    quit(&mut process);
+    assert_eq!(
+        flags(&process, 29),
+        [10, 20, 30, 40, 50, 60, 0, 1, 1, 1, 2, -1, -1, -1, -1, 2, 1, 2, -1, -1, 24, 1, 1, 1, 1, 1, 1, 4, 3],
+    );
+    let actual: Vec<_> = process.game().var_data.str_1d(VariableCode::RESULTS)[..14]
+        .iter().map(|value| value.as_deref().unwrap_or_default()).collect();
+    assert_eq!(actual, [
+        "すすす", "あああ", "", "BBB", "すすす", "", "", "EM+EE",
+        "https://example.test/game", "MONDAY", "DAWN", "COINS", ",", "png/webp",
+    ]);
+}
+
+#[test]
+fn em_ee_disabling_erd_disables_lookup_methods() {
+    let (_root, game) = parity_game("UseERD:NO\n", &[
+        ("erb/test.erh", "#DIM HOGE, 2\n"),
+        ("erb/Hoge.erd", "1,AAA\n"),
+        ("erb/test.erb", r#"
+@SYSTEM_TITLE
+FLAG:0 = GETNUM(HOGE, "AAA")
+FLAG:1 = GETNUMB("HOGE", "AAA")
+ERDNAME HOGE, 1
+QUIT
+"#),
+    ]);
+    assert!(game.constant.erd.dims.is_empty());
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    quit(&mut process);
+    assert_eq!(flags(&process, 2), [-1, -1]);
+    assert_eq!(process.game().var_data.results(), "");
+}
+
+#[test]
+fn em_ee_forbidden_count_warns_at_load_and_fails_at_execution() {
+    let (_root, game) = parity_game("", &[
+        ("csv/VariableSize.csv", "COUNT,-1\n"),
+        ("erb/test.erb", "@SYSTEM_TITLE\nREPEAT 0\nREND\nQUIT\n"),
+    ]);
+    assert!(game.diag.warnings().iter().any(|warning| {
+        warning.level == WarningLevel::Warn
+            && warning.message == "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります"
+    }));
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    let error = process.run(100).unwrap_err();
+    assert!(error.to_string().contains("呼び出された変数\"COUNT\"は設定により使用が禁止されています"), "{error}");
+}
+
+#[test]
+fn em_ee_erd_identifier_collision_warnings_follow_config() {
+    for (enabled, config) in [
+        (true, "CheckDuplicateIdentifier:YES\n"),
+        (false, "CheckDuplicateIdentifier:NO\n"),
+    ] {
+        let (_root, game) = parity_game(config, &[
+            ("erb/test.erh", "#DIM HOGE, 3\n"),
+            ("erb/Hoge.erd", "0,AAA\n1,BBB\n2,ARG\n"),
+            ("erb/test.erb", "@SYSTEM_TITLE\nQUIT\n@TEST(ARG)\n#DIM AAA\n#DIMS BBB\nRETURN\n"),
+        ]);
+        for name in ["AAA", "BBB", "ARG"] {
+            let message = format!("ローカル変数\"{name}\"がERDで定義された識別子と重複しています");
+            assert_eq!(game.diag.warnings().iter().any(|warning| {
+                warning.level == WarningLevel::Warn && warning.message == message
+            }), enabled, "{name}");
+        }
+    }
+}
+
+#[test]
+fn em_ee_hash_subdirectory_wins_function_override_and_loads_its_header_first() {
+    let (_root, game) = parity_game("SearchSubdirectory:YES\nUseMacro:YES\n", &[
+        ("erb/aaa/#preferred/library.erh", "#DEFINE ORDER_SIZE 7\n"),
+        ("erb/aaa/aaa_regular/library.erh", "#DIM HEADER_ORDER, ORDER_SIZE\n"),
+        ("erb/aaa/#preferred/library.erb", "@SELECT_WINNER\nRETURN 7\n"),
+        ("erb/aaa/aaa_regular/library.erb", "@SELECT_WINNER\nRETURN 8\n"),
+        ("erb/main.erb", "@SYSTEM_TITLE\nCALL SELECT_WINNER\nFLAG:0 = RESULT\nFLAG:1 = VARSIZE(\"HEADER_ORDER\", 0)\nQUIT\n"),
+    ]);
+    let mut process = Process::new(game, Box::new(HeadlessConsole::new()));
+    process.begin_title().unwrap();
+    quit(&mut process);
+    assert_eq!(flags(&process, 2), [7, 7]);
+}
+
+#[test]
+fn em_ee_phase2_reflection_and_dynamic_variable_methods() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF EXISTFUNCTION("NOPE") != 0 || EXISTFUNCTION("HELPER") != 1 || EXISTFUNCTION("FN_I") != 2 || EXISTFUNCTION("FN_S") != 3
+    THROW EXISTFUNCTION kinds
+SIF EXISTFUNCTION("helper") != 0 || EXISTFUNCTION("helper", 1) != 1 || EXISTFUNCTION("STRLENS") != 0
+    THROW EXISTFUNCTION case / builtin
+SIF EXISTMETH("FN_I") != 1 || EXISTMETH("FN_S") != 2 || EXISTMETH("HELPER") != 0
+    THROW EXISTMETH
+SIF GETMETH("FN_I", -1, 20) != 21 || GETMETH("MISSING", -7) != -7 || GETMETHS("FN_S", "d") != "fs" || GETMETHS("FN_I", "d") != "d"
+    THROW GETMETH
+SIF EXISTVAR("MYVAR") != (1 | 8) || EXISTVAR("MYSTR") != 2 || EXISTVAR("MYCONST") != (1 | 4) || EXISTVAR("NOPE") != 0 || EXISTVAR("FLAG") != 1
+    THROW EXISTVAR bits
+SIF ENUMFUNCBEGINSWITH("FN_") != 2 || RESULTS:0 != "FN_I" || RESULTS:1 != "FN_S" || ENUMFUNCENDSWITH("PER") != 1 || ENUMFUNCWITH("N_") != 2
+    THROW ENUMFUNC
+SIF ENUMVARBEGINSWITH("MY") != 4 || ENUMVARWITH("STR") != 1 || RESULTS:0 != "MYSTR"
+    THROW ENUMVAR
+SIF ENUMMACROWITH("MAC") != 1 || RESULTS:0 != "MYMAC" || ISDEFINED("MYMAC") != 1 || ISDEFINED("NOPE") != 0
+    THROW ENUMMACRO / ISDEFINED
+FLAG:3 = 42
+SIF GETVAR("FLAG:3") != 42 || GETVARS("MYSTR") != "init" || GETVAR("MYCONST") != 7
+    THROW GETVAR
+SIF SETVAR("FLAG:4", 9) != 1 || FLAG:4 != 9
+    THROW SETVAR int
+SETVAR "MYSTR", "changed"
+SIF MYSTR != "changed"
+    THROW SETVAR as instruction
+VARSETEX "MYVAR", 5
+SIF MYVAR:0:0 != 5 || MYVAR:2:3 != 5
+    THROW VARSETEX all dims
+VARSETEX "MYVAR:1:0", 8, 0, 1, 3
+SIF MYVAR:1:0 != 5 || MYVAR:1:1 != 8 || MYVAR:1:2 != 8 || MYVAR:1:3 != 5 || MYVAR:0:1 != 5
+    THROW VARSETEX range
+SIF REGEXPMATCH("a1b22c333", "[0-9]+") != 3
+    THROW REGEXPMATCH count
+SIF REGEXPMATCH("k=v; x=y", "([a-z])=([a-z])", 1) != 2 || RESULT:1 != 3 || RESULTS:0 != "k=v" || RESULTS:2 != "v" || RESULTS:4 != "x"
+    THROW REGEXPMATCH output
+SIF REGEXPMATCH("ab", "(a)(b)", FLAG:5, MYARR) != 1 || FLAG:5 != 3 || MYARR:1 != "a" || MYARR:2 != "b"
+    THROW REGEXPMATCH ref
+SIF REGEXPMATCH("xxyzz", "(.)\\1") != 2 || REGEXPMATCH("a1b2", "(?<=b)\\d") != 1
+    THROW REGEXPMATCH backreference/lookbehind
+SIF EXISTFILE("csv/TRAIN.CSV") != 1 || EXISTFILE("csv/NONE.CSV") != 0 || EXISTFILE("../x") != 0
+    THROW EXISTFILE
+SIF ENUMFILES("csv", "CHARA*.CSV") != 2 || ENUMFILES("csv") != 4 || ENUMFILES("..") != 0
+    THROW ENUMFILES
+SIF GETDOINGFUNCTION() != "SYSTEM_TITLE" || GETMEMORYUSAGE() < 0 || CLEARMEMORY() != 0
+    THROW GETDOINGFUNCTION / memory
+CALL HELPER
+SIF HTML_STRINGLEN("<b>abc</b>") != 3 || HTML_STRINGLINES("abcdef", 4) != 2 || HTML_SUBSTRING("abcdef", 4) != "abcd" || RESULTS:1 != "ef"
+    THROW HTML_STRING*
+PRINTL first
+PRINTL second
+SIF GETDISPLAYLINE(LINECOUNT - 1) != "second" || GETDISPLAYLINE(-1) != "" || GETDISPLAYLINE(99999) != ""
+    THROW GETDISPLAYLINE
+QUIT
+@HELPER
+SIF GETDOINGFUNCTION() != "HELPER"
+    THROW GETDOINGFUNCTION in callee
+@FN_I(X)
+#FUNCTION
+RETURNF X + 1
+@FN_S
+#FUNCTIONS
+RETURNF "fs"
+"#,
+        "#DIM MYVAR, 3, 4\n#DIMS MYSTR = \"init\"\n#DIM CONST MYCONST = 7\n#DIMS MYARR, 5\n#DEFINE MYMAC 1\n",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn em_ee_phase2_flow_and_dynamic_variable_instructions() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+TRYCALLF NOT_DEFINED
+TRYCALLFORMF NOT_%"DEFINED"%
+TRYCALLF FN_SET(5)
+SIF FLAG:0 != 5
+    THROW TRYCALLF did not call an existing #FUNCTION
+VARS QUESTION = "answer"
+VARI ANSWER = 42
+VARI INTEGER, 3
+REPEAT 3
+    INTEGER:COUNT = COUNT * 14
+REND
+SIF QUESTION != "answer" || ANSWER != 42 || INTEGER:2 != 28 || VARSIZE("INTEGER") != 3
+    THROW VARI/VARS
+REPEAT 2
+    VARI RUNTIME_INIT = ANSWER + COUNT
+    SIF RUNTIME_INIT != 42 + COUNT
+        THROW VARI initializer is evaluated at runtime
+    RUNTIME_INIT += 100
+REND
+IF ANSWER
+    VARS SAME_NAME = "a\b"
+ELSE
+    VARS SAME_NAME = "x"
+ENDIF
+SIF SAME_NAME != "a\\b"
+    THROW VARS redeclaration in another branch
+VARS EMPTY_INIT =
+SIF EMPTY_INIT != ""
+    THROW VARS without a value
+VARI ZERO_INIT
+SIF ZERO_INIT != 0
+    THROW VARI without a value
+UPDATECHECK
+SIF RESULT != 3
+    THROW UPDATECHECK offline result
+FORCE_BEGIN FIRST
+@EVENTFIRST
+FLAG:1 = 1
+QUIT_AND_RESTART
+@FN_SET(X)
+#FUNCTION
+FLAG:0 = X
+RETURNF 0
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 2), [5, 1]);
+    assert!(process.restart_requested(), "QUIT_AND_RESTART asks the host to reboot");
+}
+
+#[test]
+fn emuera_net_vvii_instructions_and_functions() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+#DIMS NAMES, 5
+#DIM NUMS, 6
+NAMES:0 = カキ
+NAMES:1 = あか
+NAMES:2 = がっこう
+NAMES:3 = いぬ
+NAMES:4 = かき
+ARRAYSORTLOCALE NAMES, "ja-JP", FORWARD, 0, 5
+SIF NAMES:0 != "あか" || NAMES:1 != "いぬ" || NAMES:2 != "かき" || NAMES:3 != "カキ" || NAMES:4 != "がっこう"
+    THROW ARRAYSORTLOCALE %NAMES:0%,%NAMES:1%,%NAMES:2%,%NAMES:3%,%NAMES:4%
+ARRAYSORTLOCALE NAMES, "ja-JP", BACK
+SIF NAMES:0 != "がっこう"
+    THROW ARRAYSORTLOCALE BACK
+NUMS:1 = 7
+NUMS:4 = 7
+NUMS:5 = 7
+MATCHALL NUMS, 7
+SIF RESULT != 3 || RESULT:1 != 1 || RESULT:2 != 4 || RESULT:3 != 5
+    THROW MATCHALL {RESULT}
+MATCHALL NUMS, 7, 2, 5
+SIF RESULT != 1 || RESULT:1 != 4
+    THROW MATCHALL range
+CALL SIZE_OF_REF(NAMES)
+SIF RESULT != 5
+    THROW VARSIZE on a REF argument
+VARSIZE NUMS
+SIF RESULT != 6
+    THROW VARSIZE
+ENCODETOUNI %NAMES:4%あ
+SIF RESULT != 3 || RESULT:1 != 0x3042 || RESULT:3 != 0x3042
+    THROW ENCODETOUNI takes a FORM string
+SIF GETCSVNOBYNAME("Guest") != 1 || GETCSVNOBYNAME("None") != -1
+    THROW GETCSVNOBYNAME
+SIF HASH_XXH32("abc") != 0x32D153FF
+    THROW HASH_XXH32
+QUIT
+@SIZE_OF_REF(ARR)
+#DIMS REF ARR, 0
+VARSIZE ARR
+RETURN RESULT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn arraymsort_sorts_function_private_arrays() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+CALL SORT_PRIVATE
+QUIT
+@SORT_PRIVATE
+#DIM KEYS, 5
+#DIM VALS, 5
+#DIMS LABELS, 5
+KEYS:0 = -3
+KEYS:1 = -1
+KEYS:2 = -2
+VALS:0 = 30
+VALS:1 = 10
+VALS:2 = 20
+LABELS:0 = c
+LABELS:1 = a
+LABELS:2 = b
+ARRAYMSORT KEYS, VALS, LABELS
+SIF KEYS:0 != -3 || KEYS:1 != -2 || KEYS:2 != -1
+    THROW keys {KEYS:0},{KEYS:1},{KEYS:2}
+SIF VALS:0 != 30 || VALS:1 != 20 || VALS:2 != 10
+    THROW vals {VALS:0},{VALS:1},{VALS:2}
+SIF LABELS:0 != "c" || LABELS:1 != "b" || LABELS:2 != "a"
+    THROW labels %LABELS:0%,%LABELS:1%,%LABELS:2%
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn em_ee_phase2_callsharp_is_reported_as_unsupported() {
+    let (_root, _saves, mut process) = fixture("@SYSTEM_TITLE\nCALLSHARP Plugin.Main\nQUIT\n", "", false);
+    let err = process.run(1_000).unwrap_err();
+    assert!(err.to_string().contains("CALLSHARP"), "{err}");
+}
+
+#[test]
+fn em_ee_phase2_text_io_paths_and_outputlog_file_name() {
+    let (root, saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF SAVETEXT("hello", "notes/memo.txt") == 0
+    THROW SAVETEXT path
+SIF LOADTEXT("notes/memo.txt") != "hello"
+    THROW LOADTEXT path
+SIF SAVETEXT("x", "notes/evil.erb") != 0 || SAVETEXT("x", "../escape.txt") != 0 || LOADTEXT("../escape.txt") != ""
+    THROW SAVETEXT/LOADTEXT must refuse other extensions and parent folders
+SIF SAVETEXT("numbered", 3) == 0 || LOADTEXT(3) != "numbered"
+    THROW numbered text files still work
+PRINTL logged line
+OUTPUTLOG "logs/custom.log", 1
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert!(root.0.join("notes/memo.txt").is_file());
+    assert!(!root.0.join("notes/evil.erb").exists());
+    let log = fs::read(saves.0.join("logs/custom.log")).expect("OUTPUTLOG wrote the named file");
+    let utf16: Vec<u16> = log.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    let text = format!("{}{}", String::from_utf8_lossy(&log), String::from_utf16_lossy(&utf16));
+    assert!(text.contains("logged line"), "log content: {text:?}");
+}
+
+#[test]
+fn em_methods_dispatch_through_erb() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+XML_DOCUMENT "x","<r><n>value</n></r>"
+SIF RESULT != 1 || XML_GET_BYNAME("x","/r/n") != 1
+    THROW XML dispatch failed
+MAP_CREATE "m"
+MAP_SET "m","k","v"
+SIF RESULT != 1 || MAP_GET("m","k") != "v"
+    THROW MAP dispatch failed
+DT_CREATE "t"
+DT_COLUMN_ADD "t","n","int16",0
+DT_COLUMN_OPTIONS "t","n",DEFAULT,12
+DT_ROW_ADD "t"
+FLAG:1 = RESULT
+DT_ROW_ADD "t","n",13
+FLAG:2 = RESULT
+DT_SELECT "t","n >= 12"
+SIF RESULT != 2 || RESULT:1 != FLAG:1 || RESULT:2 != FLAG:2
+    THROW DT_SELECT results failed
+SIF DT_SELECT("t","n = 13") != 1 || RESULT:1 != FLAG:2
+    THROW DT_SELECT expression failed
+DT_TOXML "t"
+FLAG:0 = DT_FROMXML("copy",RESULTS:1,RESULTS:0)
+SIF FLAG:0 != 1 || DT_CELL_GET("copy",0,"n") != 12 || DT_CELL_GET("copy",1,"n") != 13
+    THROW DT_TOXML results failed
+KEYS:0 = 2
+KEYS:1 = 1
+LABELS:0 = two
+LABELS:1 = one
+SORT_TARGETS:0 = KEYS
+SORT_TARGETS:1 = LABELS
+ARRAYMSORTEX KEYS,SORT_TARGETS
+SIF RESULT != 1 || KEYS:0 != 1 || LABELS:0 != "one"
+    THROW ARRAYMSORTEX statement failed
+KEYS:0 = 2
+KEYS:1 = 1
+SIF ARRAYMSORTEX(KEYS,SORT_TARGETS) != 1 || KEYS:0 != 1 || LABELS:0 != "two"
+    THROW ARRAYMSORTEX expression failed
+QUIT
+"#,
+        "#DIM KEYS, 2\n#DIMS LABELS, 2\n#DIMS SORT_TARGETS, 2\n",
+        true,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 1), [1]);
+}
+
+#[test]
+fn em_ee_phase5_graphics_text_lines_rotation_and_sound_commands() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF GCREATE(1, 200, 50) == 0
+    THROW GCREATE
+GSETFONT 1, "MS Gothic", 20, 1
+SIF GGETFONT(1) != "MS Gothic" || GGETFONTSIZE(1) != 20 || GGETFONTSTYLE(1) != 1
+    THROW font getters
+GSETBRUSH 1, 0xFFFF0000
+SIF GDRAWTEXT(1, "あいう", 0, 0) == 0
+    THROW GDRAWTEXT
+GGETTEXTSIZE "あいう", "MS Gothic", 20
+SIF RESULT <= 0 || RESULT:1 <= 0
+    THROW GGETTEXTSIZE
+GSETPEN 1, 0xFF00FF00, 3
+SIF GGETPEN(1) != 0xFF00FF00 || GGETPENWIDTH(1) != 3 || GGETBRUSH(1) != 0xFFFF0000
+    THROW pen / brush getters
+GDASHSTYLE 1, 1, 0
+SIF GDRAWLINE(1, 0, 40, 199, 40) == 0 || GGETCOLOR(1, 1, 40) != 0xFF00FF00
+    THROW GDRAWLINE
+GCREATE 2, 10, 4
+GCLEAR 2, 0xFF0000FF
+SIF GDRAWGWITHROTATE(1, 2, 90, 100, 25) == 0 || GGETCOLOR(1, 100, 25) != 0xFF0000FF
+    THROW GDRAWGWITHROTATE
+SIF SPRITEDISPOSEALL(1) != 0 || EXISTSOUND("none.mp3") != 0
+    THROW SPRITEDISPOSEALL / EXISTSOUND
+PLAYSOUND "se.mp3", 2
+PLAYBGM "bgm.ogg"
+SETSOUNDVOLUME 150
+SETBGMVOLUME 40
+STOPSOUND
+STOPBGM
+BITMAP_CACHE_ENABLE 1
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    let text_pixels = process.contents().graphics(1).and_then(|g| g.bitmap()).map(|b| {
+        b.enumerate_pixels().filter(|(_, y, p)| *y < 30 && p.0 == [255, 0, 0, 255]).count()
+    });
+    assert!(text_pixels.unwrap_or(0) > 20, "GDRAWTEXT painted red glyph pixels: {text_pixels:?}");
+    use emuera_core::SoundCommand as S;
+    let sounds: Vec<S> = process
+        .console_mut()
+        .take_frontend_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            emuera_console::FrontendEvent::Sound(cmd) => Some(cmd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sounds, [
+        S::PlaySound { file: "se.mp3".into(), count: 2 },
+        S::PlayBgm { file: "bgm.ogg".into() },
+        S::SoundVolume(100),
+        S::BgmVolume(40),
+        S::StopSound,
+        S::StopBgm,
+    ]);
+}
+
+#[test]
+fn em_ee_phase6_compat_fixes_found_by_the_sample_game() {
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+SIF COLOR_FROMNAME("") != -1 || COLOR_FROMNAME("nosuchcolor") != -1 || COLOR_FROMNAME("red") != 0xFF0000
+    THROW COLOR_FROMNAME unknown names return -1
+SIF STRFIND("abc", "b", -1) != -1 || STRFINDU("abc", "b", -5) != -1 || STRFIND("abc", "c", 1) != 2
+    THROW STRFIND negative start returns -1
+SIF MOVETEXTBOX(10, 20, 300) != 1 || RESUMETEXTBOX() != 1
+    THROW MOVETEXTBOX / RESUMETEXTBOX
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    let moves: Vec<_> = process
+        .console_mut()
+        .take_frontend_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            emuera_console::FrontendEvent::MoveTextBox(place) => Some(place),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moves, [Some([10, 20, 300]), None]);
+}
+
+#[test]
+fn em_ee_phase6_load_errors_do_not_block_start_up() {
+    // C# Process.Initialize ignores `noError` and begins TITLE; only the error line fails when run.
+    let root = TempDir::new();
+    fs::create_dir(root.0.join("csv")).unwrap();
+    fs::create_dir(root.0.join("erb")).unwrap();
+    fs::write(root.0.join("csv/GAMEBASE.CSV"), "\u{feff}コード,1\n").unwrap();
+    fs::write(root.0.join("erb/a.erb"), "\u{feff}@SYSTEM_TITLE\nFLAG:0 = 7\nQUIT\n@NEVER_CALLED\nBREAK\n").unwrap();
+    let mut warnings = Vec::new();
+    let game = emuera_runtime::RuntimeGame::load_with_options(&root.0, None, false, false, false, &mut warnings)
+        .expect("a game with a load error still starts");
+    let mut all = warnings;
+    all.extend(game.diag.warnings().iter().cloned());
+    assert!(all.iter().any(|w| w.message.contains("BREAK")), "the load error is still reported: {all:?}");
+}
+
+/// eraTW 4.920 起動時に踏んだ C# 互換性の差異:
+/// - `WINDOW_TITLE` は __CALC__ だが代入可能 (C# getChangeableVariable は IsConst のみ検査)
+/// - INT_EXPRESSION 引数の末尾カンマは ReduceArguments で黙って無視される (`SIF A && B,`)
+/// - REF 引数に添字付き配列を渡すと添字は無視され配列全体が参照される (`CALL F(iRand:1)`)
+#[test]
+fn eratw_startup_csharp_parity() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+#DIM ARR, 3
+WINDOW_TITLE = %GAMEBASE_TITLE% 1.00
+WINDOW_TITLE '= "TITLE_X"
+SIF WINDOW_TITLE == "TITLE_X"
+    FLAG:0 = 1
+SIF FLAG:0 == 1 && !FLAG:9,
+    FLAG:1 = 1
+IF 1,
+    FLAG:2 = 1
+ENDIF
+ARR:0 = 5
+CALL SETREF(ARR:1)
+FLAG:3 = ARR:2
+QUIT
+
+@SETREF(pArr)
+#DIM REF pArr
+pArr:2 = pArr:0 + 2
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 4), [1, 1, 1, 7]);
+}
+
+/// erablue_resort 起動時に踏んだ EM+EE 互換性の差異:
+/// - `PRINT_IMG src, width, height[, ypos]` / `src, srcb, ...` / `src, srcb, srcm, ...` の拡張形式
+/// - `DT_COLUMN_ADD` の type 省略時は string (5)
+#[test]
+fn erablue_startup_emee_parity() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+PRINT_IMG "logo"
+PRINT_IMG "logo", 5330, 1520
+PRINT_IMG "logo", 100, 100, -5
+PRINT_IMG "normal", "hover", 200, 100, 0
+PRINT_IMG "normal", "hover", "mask", 200, 100, 0
+PRINTL
+DT_CREATE "db"
+DT_COLUMN_ADD "db", "名前"
+FLAG:0 = DT_COLUMN_EXIST("db", "名前")
+DT_ROW_ADD "db", "名前", "アリス"
+FLAG:1 = RESULT > 0
+SIF DT_CELL_GETS("db", 0, "名前") == "アリス"
+    FLAG:2 = 1
+QUIT
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 3), [5, 1, 1]);
+}
+
+/// erablue_resort のロード後 CSV チェック高速化で追加した高速経路が従来と同じ結果になること:
+/// FINDELEMENT / FINDLASTELEMENT / MATCH の行スライス走査 (グローバル・キャラ・組込・LOCAL)、
+/// VARSET の一括書き込み、SET の単一評価コンテキスト経路 (C# と同じ右辺→左辺の順)、
+/// EXISTFUNCTION / ENUMFUNC* のキャッシュ。
+#[test]
+fn fast_paths_match_generic_semantics() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+ADDCHARA 1
+GARR:3 = 7
+GARR:8 = 7
+CARR:0:5 = 9
+FLAG:10 = 4
+LOCAL:2 = 6
+SIF FINDELEMENT(GARR, 7) != 3 || FINDLASTELEMENT(GARR, 7) != 8 || FINDELEMENT(GARR, 7, 4, 8) != -1
+    THROW FINDELEMENT global
+SIF FINDELEMENT(CARR:0:0, 9) != 5 || FINDELEMENT(CARR:0:0, 1) != -1
+    THROW FINDELEMENT chara
+SIF FINDELEMENT(FLAG, 4) != 10 || FINDELEMENT(LOCAL, 6) != 2
+    THROW FINDELEMENT builtin/local
+SIF MATCH(GARR, 7) != 2 || MATCH(GARR, 7, 0, 5) != 1 || MATCH(CARR:0:0, 9) != 1
+    THROW MATCH
+RESULTS:3 = abc
+VARSET RESULTS
+SIF RESULTS:3 != "" || RESULTS:(VARSIZE("RESULTS") - 1) != ""
+    THROW VARSET RESULTS
+VARSET GARR, 5, 2, 4
+SIF GARR:1 != 0 || GARR:2 != 5 || GARR:3 != 5 || GARR:4 != 0 || GARR:8 != 7
+    THROW VARSET range
+VARSET CARR:0:0, 3
+SIF CARR:0:0 != 3 || CARR:0:9 != 3
+    THROW VARSET chara
+LOCALS:1 = x
+VARSET LOCALS, "y"
+SIF LOCALS:0 != "y" || LOCALS:1 != "y"
+    THROW VARSET LOCALS
+IDX = 1
+GARR:IDX = BUMP()
+SIF GARR:2 != 100 || GARR:1 != 0
+    THROW SET order rhs then lhs indices
+FLAG:20 = 5
+FLAG:20 += 3
+FLAG:20 *= 2
+FLAG:20 --
+STR:0 = ab
+STR:0 += "cd"
+SIF FLAG:20 != 15 || STR:0 != "abcd"
+    THROW SET compound
+SIF EXISTFUNCTION("BUMP") != 2 || EXISTFUNCTION("bump") != 0 || EXISTFUNCTION("bump", 1) != 2 || EXISTFUNCTION("NOPE") != 0
+    THROW EXISTFUNCTION
+SIF ENUMFUNCBEGINSWITH("BU") != 1 || RESULTS:0 != "BUMP" || ENUMFUNCENDSWITH("TITLE") != 1
+    THROW ENUMFUNC
+QUIT
+
+@BUMP
+#FUNCTION
+IDX = 2
+RETURNF 100
+"#,
+        "#DIM GARR, 10\n#DIM CHARADATA CARR, 10\n#DIM IDX\n",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn varsize_function_on_ref_parameter_uses_bound_array() {
+    // SinEraTenseiP MOUSE_UI_STORE: `FOR LOCAL, 0, VARSIZE("rMenu")` with `#DIMS REF rMenu, 0`.
+    // A constant-string VARSIZE must not be folded at load time for a private/REF variable.
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+CALL OUTER
+QUIT
+@OUTER
+#DIMS lMenu = "a", "b", "c"
+SIF VARSIZE("lMenu") != 3
+    THROW outer={VARSIZE("lMenu")}
+CALL INNER(lMenu)
+@INNER(rMenu)
+#DIMS REF rMenu, 0
+SIF VARSIZE("rMenu") != 3
+    THROW ref={VARSIZE("rMenu")}
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+}
+
+#[test]
+fn string_assignment_keeps_leading_fullwidth_space() {
+    // C# skips only half-width spaces after `=` in a string assignment (SinEraTenseiP map tiles).
+    let (_root, _saves, mut process) = fixture(
+        "@SYSTEM_TITLE\nRESULTS = \u{3000}\nSIF RESULTS != \"\u{3000}\"\n    THROW len={STRLENS(RESULTS)}\nRESULTS =   a b  \nSIF RESULTS != \"a b\"\n    THROW trim [%RESULTS%]\nQUIT\n",
+        "",
+        false,
+    );
+    quit(&mut process);
 }

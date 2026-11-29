@@ -7,7 +7,7 @@ use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg
 use crate::value::{EvalContext, Value, ValueType};
 use crate::var_eval::{self, CsvIntField, CsvStrField};
 use emuera_core::EmueraError;
-use regex::Regex;
+use crate::regex_util;
 
 pub fn check_args(
     id: BuiltinMethodId,
@@ -22,6 +22,10 @@ pub fn check_args(
             optional_arg(name, args, 1, ValueType::Int)
         }
         BuiltinMethodId::GetSpChara => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::CsvName
         | BuiltinMethodId::CsvCallName
         | BuiltinMethodId::CsvNickName
@@ -155,6 +159,30 @@ pub fn eval(
             let sp = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
             Ok(Value::Int(var_eval::exist_csv(no, sp, ctx)))
         }
+        BuiltinMethodId::GetCsvNoByName
+        | BuiltinMethodId::GetCsvNoByCallName
+        | BuiltinMethodId::GetCsvNoByNickName
+        | BuiltinMethodId::GetCsvNoByMasterName => {
+            let target = eval_str_arg(args, 0, ctx)?;
+            // Emuera.NET は番号順に並べたテンプレートを逆順に辞書へ入れるため、同名なら最小の番号が残る。
+            let no = ctx
+                .constant
+                .character_templates
+                .iter()
+                .filter(|tmpl| {
+                    let field = match id {
+                        BuiltinMethodId::GetCsvNoByName => &tmpl.name,
+                        BuiltinMethodId::GetCsvNoByCallName => &tmpl.callname,
+                        BuiltinMethodId::GetCsvNoByNickName => &tmpl.nickname,
+                        _ => &tmpl.mastername,
+                    };
+                    field.as_deref() == Some(target.as_str())
+                })
+                .map(|tmpl| tmpl.no)
+                .min()
+                .unwrap_or(-1);
+            Ok(Value::Int(no))
+        }
         BuiltinMethodId::CsvName
         | BuiltinMethodId::CsvCallName
         | BuiltinMethodId::CsvNickName
@@ -238,20 +266,21 @@ pub fn eval(
         }
         BuiltinMethodId::VarSize => {
             let var_name = eval_str_arg(args, 0, ctx)?;
-            let dim = opt_int(args, 1, ctx)?.unwrap_or(0);
+            let first_dim = i64::from(ctx.config.varsize_dim_config);
+            let dim = opt_int(args, 1, ctx)?.unwrap_or(first_dim);
             let lens = resolve_var_lengths(&var_name, ctx)?;
             if lens.is_empty() {
                 return Err(EmueraError::code(format!(
                     "配列型でない変数{var_name}にVARSIZEを使用しました"
                 )));
             }
-            if dim < 0 || (dim as usize) >= lens.len() {
+            if !(first_dim..first_dim + lens.len() as i64).contains(&dim) {
                 return Err(EmueraError::code(format!(
                     "VARSIZE関数の2番目の引数({dim})が変数{var_name}の次元数({})の範囲外です",
                     lens.len()
                 )));
             }
-            Ok(Value::Int(lens[dim as usize] as i64))
+            Ok(Value::Int(lens[(dim - first_dim) as usize] as i64))
         }
         BuiltinMethodId::FindElement | BuiltinMethodId::FindLastElement => {
             let Some(Some(Expr::Var(v))) = args.first() else {
@@ -271,8 +300,7 @@ pub fn eval(
                 }
                 ValueType::Str => {
                     let pattern = eval_str_arg(args, 1, ctx)?;
-                    let re = Regex::new(&pattern)
-                        .map_err(|e| EmueraError::code(format!("正規表現が不正です: {e}")))?;
+                    let re = regex_util::compile(&pattern, "")?;
                     let is_exact = opt_int(args, 4, ctx)?.unwrap_or(0) != 0;
                     var_eval::find_element_regex(
                         v, &prefix, &re, start, end, is_exact, is_last, ctx,
@@ -312,7 +340,14 @@ fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usiz
             ResolvedVariable::UserGlobal(def) | ResolvedVariable::UserChara { def, .. } => {
                 Ok(def.lengths)
             }
-            ResolvedVariable::UserPrivate(def) => Ok(def.lengths),
+            // A `#DIM(S) REF x, 0` parameter is declared with placeholder sizes; the bound
+            // array's real lengths live in the invoker's frame.
+            ResolvedVariable::UserPrivate(def) => {
+                let (invoker, env) = ctx.split_user_ref();
+                Ok(invoker
+                    .and_then(|inv| inv.private_var_lengths(var_name, &env).ok())
+                    .unwrap_or(def.lengths))
+            }
         };
     }
     {

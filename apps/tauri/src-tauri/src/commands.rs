@@ -1,38 +1,76 @@
-use std::{path::PathBuf, sync::mpsc};
-use emuera_core::Config;
-use tauri::{AppHandle, State, Window};
+use std::{path::PathBuf, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use emuera_core::{Config, ScriptPosition};
+use crate::ai::*;
+use crate::sidecar::{self, SlotBookmark, StoryBookmarks};
+use emuera_llm::{ConnectionTestResult, LlmClient, LlmConfig, ModelInfo};
+use serde::Serialize;
+use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, State, Window, Wry, menu::MenuItem};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::recent::{self, RecentGameView};
 use crate::session::*;
+
+/// Native-window state shared between setup, menu events and IPC commands.
+#[derive(Default)]
+pub struct UiState {
+    pub debug_item: Mutex<Option<MenuItem<Wry>>>,
+    pub mica: AtomicBool,
+}
+
+#[derive(Serialize)]
+pub struct UiEnv {
+    /// True when the Mica backdrop was applied (Windows 11); the frontend then uses
+    /// translucent chrome. False → opaque chrome.
+    pub mica: bool,
+}
+
+fn recent_file(app: &AppHandle) -> SessionResult<PathBuf> {
+    app.path().app_data_dir().map(|d| d.join(recent::RECENT_FILE_NAME)).map_err(|e| e.to_string())
+}
+
+fn record_recent(app: &AppHandle, snap: &SessionSnapshot) {
+    let (true, Some(dir)) = (snap.loaded, snap.game_dir.as_ref()) else { return; };
+    let Ok(file) = recent_file(app) else { return; };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+    let list = recent::record(recent::load(&file), dir, &snap.title, now);
+    let _ = recent::save(&file, &list);
+}
+
+/// セッションスレッドのスタック (予約のみで、実際に使った分しか確保されない)。
+const SESSION_STACK_SIZE: usize = 256 * 1024 * 1024;
 
 type Job = Box<dyn FnOnce(&mut Option<AppSession>) + Send>;
 
 pub struct SessionHost {
     jobs: mpsc::Sender<Job>,
     startup_debug: bool,
+    applied_window_seq: AtomicU64,
 }
 
 impl SessionHost {
     pub fn new(args: StartupArgs) -> Self {
+        Self::new_with_llm(args, false)
+    }
+
+    pub(crate) fn new_with_llm(args: StartupArgs, llm_enabled: bool) -> Self {
         let startup_debug = args.debug_mode;
         let (jobs, queue) = mpsc::channel::<Job>();
         // Keep the runtime and its console on one thread. IPC and asset rendering share this queue.
-        std::thread::spawn(move || {
-            let mut slot = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                AppSession::from_startup(args)
-            })) {
-                Ok(session) => Some(session),
-                Err(_) => {
-                    let mut fallback = AppSession::new();
-                    fallback.set_error("セッション初期化中にパニックが発生しました。");
-                    Some(fallback)
-                }
-            };
+        // 数千行を行連結した1つの式 (SinEraTenseiP の ERH など) は式木が深く、既定の 2MB では溢れる。
+        std::thread::Builder::new().name("emuera-session".into()).stack_size(SESSION_STACK_SIZE).spawn(move || {
+            let mut session = AppSession::from_startup_with_llm(StartupArgs {
+                game_dir: None, ..args.clone()
+            }, llm_enabled);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.load_startup_game(args))).is_err() {
+                session = session.recover_from_panic("セッション初期化中にパニックが発生しました。");
+            }
+            let mut slot = Some(session);
             for job in queue {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut slot)));
             }
-        });
-        Self { jobs, startup_debug }
+        }).expect("failed to spawn session thread");
+        Self { jobs, startup_debug, applied_window_seq: AtomicU64::new(0) }
     }
 
     pub fn call<T: Send + 'static>(
@@ -60,9 +98,7 @@ impl SessionHost {
                 Ok(r) => r,
                 Err(_) => {
                     // Replace potentially torn state with a clean recoverable session.
-                    let mut recovered = AppSession::new();
-                    recovered.set_error("処理中に内部エラー(panic)が発生しました。再起動してください。");
-                    *slot = Some(recovered);
+                    *slot = Some(session.recover_from_panic("処理中に内部エラー(panic)が発生しました。再起動してください。"));
                     Err("処理中に内部エラー(panic)が発生しました。".into())
                 }
             };
@@ -81,6 +117,41 @@ impl SessionHost {
     }
 }
 
+fn apply_window_geometry(window: &Window, geom: &WindowGeometry) {
+    let _ = window.set_title(&geom.title);
+    if (!geom.window_maximized || !geom.sizable_window) && window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
+    let min_w = f64::from(geom.inner_width).min(320.0);
+    let min_h = f64::from(geom.inner_height).min(160.0);
+    let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(min_w, min_h))));
+    let _ = window.set_max_size(None::<tauri::Size>);
+    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        f64::from(geom.inner_width),
+        f64::from(geom.inner_height),
+    )));
+    if geom.set_window_pos {
+        let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+            f64::from(geom.window_pos_x),
+            f64::from(geom.window_pos_y),
+        )));
+    }
+    let _ = window.set_resizable(geom.sizable_window);
+    let _ = window.set_maximizable(geom.sizable_window);
+    if geom.sizable_window && geom.window_maximized {
+        let _ = window.maximize();
+    }
+}
+
+fn sync_batch_title(window: &Window, events: &[emuera_console::FrontendEvent]) {
+    if let Some(title) = events.iter().rev().find_map(|ev| match ev {
+        emuera_console::FrontendEvent::SetTitle(title) => Some(title),
+        _ => None,
+    }) {
+        let _ = window.set_title(title);
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn minimize_window(window: Window) -> SessionResult<()> {
     window.minimize().map_err(|e| e.to_string())
@@ -96,24 +167,81 @@ pub async fn pick_game_dir(app: AppHandle) -> SessionResult<Option<PathBuf>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_session_state(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.get_session_state()))
+pub async fn get_session_state(app: AppHandle, window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let (snap, seq, geom) = host.call(move |s| Ok((s.get_session_state(), s.load_seq(), s.window_geometry())))?;
+    if let Some(geom) = geom
+        && host.applied_window_seq.swap(seq, Ordering::SeqCst) != seq
+    {
+        // First look at a game loaded from the command line (or a reload): size the window
+        // and remember the game for the launcher.
+        apply_window_geometry(&window, &geom);
+        record_recent(&app, &snap);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn load_game(host: State<'_, SessionHost>, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: Option<bool>) -> SessionResult<SessionSnapshot> {
+pub async fn load_game(app: AppHandle, window: Window, host: State<'_, SessionHost>, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: Option<bool>) -> SessionResult<SessionSnapshot> {
     let startup_debug = host.startup_debug;
-    host.call(move |s| Ok(s.load_game(game_dir, save_dir, debug_mode.unwrap_or(startup_debug))))
+    let (snap, seq, geom) = host.call(move |s| {
+        let snap = s.load_game(game_dir, save_dir, debug_mode.unwrap_or(startup_debug));
+        Ok((snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = geom {
+        host.applied_window_seq.store(seq, Ordering::SeqCst);
+        apply_window_geometry(&window, &geom);
+    }
+    record_recent(&app, &snap);
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn submit_text_input(host: State<'_, SessionHost>, text: String, mes_skip: Option<bool>, by_mouse: Option<bool>) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.submit_text_input(text, mes_skip.unwrap_or_default(), by_mouse.unwrap_or_default())))
+pub async fn get_recent_games(app: AppHandle) -> SessionResult<Vec<RecentGameView>> {
+    Ok(recent::views(&recent::load(&recent_file(&app)?)))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remove_recent_game(app: AppHandle, path: PathBuf) -> SessionResult<Vec<RecentGameView>> {
+    let file = recent_file(&app)?;
+    let list = recent::remove(recent::load(&file), &path);
+    recent::save(&file, &list)?;
+    Ok(recent::views(&list))
+}
+
+/// Maps a dropped file/folder to its game folder (see [`recent::resolve_game_dir`]).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn resolve_game_dir(path: PathBuf) -> SessionResult<Option<PathBuf>> {
+    Ok(recent::resolve_game_dir(&path))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_ui_env(ui: State<'_, UiState>) -> SessionResult<UiEnv> {
+    Ok(UiEnv { mica: ui.mica.load(Ordering::SeqCst) })
+}
+
+/// Shows/hides the native menu bar (`UseMenu`) and enables the debug menu in debug mode.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sync_menu(window: Window, ui: State<'_, UiState>, visible: bool, debug: bool) -> SessionResult<()> {
+    let _ = if visible { window.show_menu() } else { window.hide_menu() };
+    if let Ok(guard) = ui.debug_item.lock()
+        && let Some(item) = guard.as_ref()
+    {
+        let _ = item.set_enabled(debug);
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn submit_text_input(window: Window, host: State<'_, SessionHost>, text: String, mes_skip: Option<bool>, by_mouse: Option<bool>) -> SessionResult<StepBatch> {
+    let batch = host.call(move |s| Ok(s.submit_text_input(text, mes_skip.unwrap_or_default(), by_mouse.unwrap_or_default())))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
 pub async fn submit_primitive_input(
+    window: Window,
     host: State<'_, SessionHost>,
     kind: i64,
     key_or_button: i64,
@@ -121,32 +249,58 @@ pub async fn submit_primitive_input(
     x: Option<i64>,
     y: Option<i64>,
 ) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.submit_primitive_input(kind, key_or_button, modifiers, x, y)))
+    let batch = host.call(move |s| Ok(s.submit_primitive_input(kind, key_or_button, modifiers, x, y)))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn submit_timeout(host: State<'_, SessionHost>, request_id: u64) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.submit_timeout(request_id)))
+pub async fn submit_timeout(window: Window, host: State<'_, SessionHost>, request_id: u64) -> SessionResult<StepBatch> {
+    let batch = host.call(move |s| Ok(s.submit_timeout(request_id)))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn continue_run(host: State<'_, SessionHost>) -> SessionResult<StepBatch> {
-    host.call(move |s| Ok(s.continue_run()))
+pub async fn continue_run(window: Window, host: State<'_, SessionHost>) -> SessionResult<StepBatch> {
+    let batch = host.call(move |s| Ok(s.continue_run()))?;
+    sync_batch_title(&window, &batch.events);
+    Ok(batch)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn goto_title(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.goto_title()))
+pub async fn goto_title(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let snap = host.call(move |s| Ok(s.goto_title()))?;
+    if snap.loaded {
+        let _ = window.set_title(&snap.title);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn reboot_game(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.reboot_game()))
+pub async fn reboot_game(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let (snap, seq, geom) = host.call(move |s| {
+        let snap = s.reboot_game();
+        Ok((snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = geom {
+        host.applied_window_seq.store(seq, Ordering::SeqCst);
+        apply_window_geometry(&window, &geom);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn reload_erb(host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| Ok(s.reload_erb()))
+pub async fn reload_erb(window: Window, host: State<'_, SessionHost>) -> SessionResult<SessionSnapshot> {
+    let (snap, seq, geom) = host.call(move |s| {
+        let snap = s.reload_erb();
+        Ok((snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = geom {
+        host.applied_window_seq.store(seq, Ordering::SeqCst);
+        apply_window_geometry(&window, &geom);
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -165,8 +319,20 @@ pub async fn get_plain_log(host: State<'_, SessionHost>) -> SessionResult<String
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn save_config(host: State<'_, SessionHost>, config: Config, reboot: bool) -> SessionResult<SessionSnapshot> {
-    host.call(move |s| s.save_config(config, reboot))
+pub async fn save_config(window: Window, host: State<'_, SessionHost>, config: Config, reboot: bool) -> SessionResult<SessionSnapshot> {
+    let (prev_geom, snap, seq, new_geom) = host.call(move |s| {
+        let prev_geom = s.window_geometry();
+        let snap = s.save_config(config, reboot)?;
+        Ok((prev_geom, snap, s.load_seq(), s.window_geometry()))
+    })?;
+    if let Some(geom) = new_geom {
+        let _ = window.set_title(&geom.title);
+        if reboot || prev_geom.as_ref().is_none_or(|p| !p.same_frame(&geom)) {
+            host.applied_window_seq.store(seq, Ordering::SeqCst);
+            apply_window_geometry(&window, &geom);
+        }
+    }
+    Ok(snap)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -201,6 +367,582 @@ pub async fn save_watch_list(host: State<'_, SessionHost>, exprs: Vec<String>) -
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "snake_case")]
-pub async fn update_host_input(host: State<'_, SessionHost>, mouse_x: Option<i32>, mouse_y: Option<i32>, client_width: Option<i32>, client_height: Option<i32>, is_active: Option<bool>, vk: Option<i32>, key_down: Option<bool>, mes_skip: Option<bool>) -> SessionResult<HostState> {
-    host.call(move |s| Ok(s.update_host_input(HostInput { mouse_x, mouse_y, client_width, client_height, is_active, vk, key_down, mes_skip })))
+pub async fn update_host_input(host: State<'_, SessionHost>, mouse_x: Option<i32>, mouse_y: Option<i32>, client_width: Option<i32>, client_height: Option<i32>, is_active: Option<bool>, vk: Option<i32>, key_down: Option<bool>, mes_skip: Option<bool>, text_box: Option<String>, hovered_button: Option<String>) -> SessionResult<HostState> {
+    host.call(move |s| Ok(s.update_host_input(HostInput { mouse_x, mouse_y, client_width, client_height, is_active, vk, key_down, mes_skip, text_box, hovered_button })))
+}
+
+pub(crate) fn llm_config_file(app: &AppHandle) -> SessionResult<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join(emuera_llm::LLM_CONFIG_FILE_NAME))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_llm_config(app: AppHandle) -> SessionResult<LlmConfig> {
+    let path = llm_config_file(&app)?;
+    emuera_llm::load_config(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_llm_config(app: AppHandle, host: State<'_, SessionHost>, config: LlmConfig) -> SessionResult<LlmConfig> {
+    let path = llm_config_file(&app)?;
+    emuera_llm::save_config(&path, &config).map_err(|e| e.to_string())?;
+    let enabled = config.enabled;
+    host.call(move |session| {
+        session.set_llm_enabled(enabled);
+        Ok(())
+    })?;
+    Ok(config)
+}
+
+fn connection_config(path: &std::path::Path, mut draft: LlmConfig) -> SessionResult<LlmConfig> {
+    use emuera_llm::RemotePolicy::*;
+    let saved = emuera_llm::load_config(path).map_err(|error| error.to_string())?;
+    draft.remote_policy = match (saved.remote_policy, draft.remote_policy) {
+        (LocalOnly, _) | (_, LocalOnly) => LocalOnly,
+        (ConfirmRemote, _) | (_, ConfirmRemote) => ConfirmRemote,
+        _ => AllowRemote,
+    };
+    Ok(draft)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_llm_models(
+    app: AppHandle, hub: State<'_, AiHub>, config: LlmConfig,
+    allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<Vec<ModelInfo>>> {
+    list_llm_models_with_config(&hub, &llm_config_file(&app)?, config,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn list_llm_models_with_config(
+    hub: &AiHub, saved_path: &std::path::Path, config: LlmConfig, approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<Vec<ModelInfo>>> {
+    let config = connection_config(saved_path, config)?;
+    if let Err(outcome) = hub.authorize(&config, ("list_llm_models", "", 0), approval, "モデル一覧を取得します。", "") {
+        return Ok(outcome.into_outcome(0));
+    }
+    let client = LlmClient::new(config).map_err(|error| error.to_string())?.with_remote_confirmation();
+    match client.list_models().await {
+        Ok(models) => Ok(AiCallOutcome::success(0, models)),
+        Err(error) => Ok(AiCallOutcome::empty(0).fail(error.to_string())),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn test_llm_connection(
+    app: AppHandle, hub: State<'_, AiHub>, config: LlmConfig, prompt: Option<String>,
+    allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<ConnectionTestResult>> {
+    test_llm_connection_with_config(&hub, &llm_config_file(&app)?, config, prompt,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn test_llm_connection_with_config(
+    hub: &AiHub, saved_path: &std::path::Path, config: LlmConfig, prompt: Option<String>,
+    approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<ConnectionTestResult>> {
+    let mut config = connection_config(saved_path, config)?;
+    let redact = |text: &str| emuera_llm::trim_to_token_budget(&redact_prompt(text, &[config.api_key.as_str()]), 512);
+    let system = redact(&config.system_prompt);
+    let prompt = prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty()).map(redact);
+    let preview = format!("モデル一覧を取得し、接続をテストします。\nSystem: {system}\nPrompt: {}",
+        prompt.as_deref().unwrap_or("（既定のテストメッセージ）"));
+    config.system_prompt = system;
+    if let Err(outcome) = hub.authorize(&config, ("test_llm_connection", "", 0), approval, &preview, "") {
+        return Ok(outcome.into_outcome(0));
+    }
+    let client = LlmClient::new(config).map_err(|error| error.to_string())?.with_remote_confirmation();
+    Ok(AiCallOutcome::success(0, client.test_connection(prompt.as_deref()).await))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn resolve_async_llm(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>,
+    request_id: u64, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<StepBatch>> {
+    let config = get_llm_config(app.clone()).await;
+    resolve_async_llm_with_config(&host, &hub, config, request_id, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }, move |event| {
+        let _ = app.emit("llm-async-chunk", event);
+    }).await
+}
+
+pub async fn resolve_async_llm_with_config(
+    host: &SessionHost, hub: &AiHub, config: SessionResult<LlmConfig>, request_id: u64,
+    approval: RemoteApproval<'_>, emit: impl Fn(AsyncLlmChunkEvent) + Send + Sync + 'static,
+) -> SessionResult<AiCallOutcome<StepBatch>> {
+    let (epoch, request) = host.call(move |session| {
+        session.snapshot_async_llm().filter(|(_, req)| req.request_id == request_id)
+            .ok_or_else(|| "Async LLM request is no longer pending".into())
+    })?;
+    let registry_id = script_request_id(request_id);
+    let Some((cancel, _registration)) = hub.register(&registry_id) else {
+        return Ok(AiCallOutcome::empty(epoch));
+    };
+    if !host.call(move |session| Ok(session.has_async_llm(epoch, request_id)))? {
+        return Ok(AiCallOutcome::empty(epoch));
+    }
+    let result = match config {
+        Ok(config) => {
+            let emit = std::sync::Arc::new(emit);
+            hub.run_script_llm(&config, request, epoch, approval, &cancel, |delta_content| {
+                let chunk = delta_content.clone();
+                let emit = std::sync::Arc::clone(&emit);
+                host.call_async(
+                    move |session| Ok(session.push_async_llm_chunk(epoch, request_id, &chunk)),
+                    move |result| {
+                        if result == Ok(true) {
+                            emit(AsyncLlmChunkEvent { request_id, delta_content, epoch });
+                        }
+                    },
+                );
+            }).await
+        }
+        Err(error) => ScriptLlmOutcome::Completed(emuera_runtime::AsyncLlmResponse::offline(request_id, error)),
+    };
+    let mut outcome = AiCallOutcome::empty(epoch);
+    match result {
+        ScriptLlmOutcome::Confirmation(prompt) => outcome.needs_confirmation = Some(prompt),
+        ScriptLlmOutcome::Completed(response) => {
+            outcome.blocked_remote = response.status == emuera_runtime::AsyncLlmStatus::RemoteBlocked;
+            outcome.cancelled = response.status == emuera_runtime::AsyncLlmStatus::Cancelled;
+            // The session queue applies the final response after all previously queued chunks.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            host.call_async(move |session| Ok(session.apply_async_llm(epoch, response)), move |result| {
+                let _ = send.send(result);
+            });
+            outcome.data = receive.await.map_err(|_| "Session worker stopped".to_owned())??;
+            outcome.ok = outcome.data.is_some() && !outcome.blocked_remote && !outcome.cancelled;
+        }
+    }
+    Ok(outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_async_llm(
+    host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: u64, reason: Option<String>,
+) -> SessionResult<StepBatch> {
+    cancel_async_llm_with_host(&host, &hub, request_id, reason)
+}
+
+pub fn cancel_async_llm_with_host(
+    host: &SessionHost, hub: &AiHub, request_id: u64, reason: Option<String>,
+) -> SessionResult<StepBatch> {
+    let batch = host.call(move |session| {
+        use emuera_runtime::{AsyncLlmResponse, AsyncLlmStatus};
+        let reason = reason.as_deref().unwrap_or("cancelled");
+        let status = if reason.eq_ignore_ascii_case("declined") || reason.eq_ignore_ascii_case("blocked") {
+            AsyncLlmStatus::RemoteBlocked
+        } else {
+            AsyncLlmStatus::Cancelled
+        };
+        let response = AsyncLlmResponse::err(request_id, status, reason.chars().take(512).collect::<String>());
+        session.apply_async_llm(session.session_epoch(), response)
+            .ok_or_else(|| "Async LLM request is no longer pending".into())
+    });
+    hub.cancel(&script_request_id(request_id));
+    batch
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_llm_request(hub: State<'_, AiHub>, request_id: String) -> SessionResult<bool> {
+    Ok(hub.cancel(&request_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_llm_traces(hub: State<'_, AiHub>) -> SessionResult<Vec<LlmTraceEntry>> {
+    Ok(hub.traces())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn explain_diagnostic(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    level: String, message: String, position: Option<ScriptPosition>, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<DiagnosticExplanation>> {
+    let snapshot = host.call(move |session| Ok(session.snapshot_diagnostic_context(position.as_ref(), 8)))?;
+    let config = get_llm_config(app).await?;
+    let context = format!("Game: {}\n{level}: {message}\nFile: {}\n{}",
+        snapshot.title, snapshot.resolved_file.as_deref().unwrap_or_default(), snapshot.source_excerpt);
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let outcome = hub.explain_diagnostic(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
+        config: &config, id: &request_id, feature: "explain_diagnostic", epoch: snapshot.epoch,
+        allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
+    }).await;
+    reconcile_ai_outcome(&host, outcome)
+}
+
+fn reconcile_ai_outcome<T>(host: &SessionHost, outcome: AiCallOutcome<T>) -> SessionResult<AiCallOutcome<T>> {
+    if outcome.ok && host.call(|session| Ok(session.session_epoch()))? != outcome.epoch {
+        return Ok(outcome.fail("Game session changed"));
+    }
+    Ok(outcome)
+}
+
+fn emit_stream(app: &AppHandle, event: LlmStreamEvent) {
+    let _ = app.emit("llm-stream", event);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn explain_term(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    selected_text: String, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<TextAiResult>> {
+    let snapshot = host.call(|session| Ok(session.snapshot_player_context(12, 2000)))?;
+    let config = get_llm_config(app.clone()).await?;
+    let context = format!("Game: {}\nRecent text:\n{}\nSelected term:\n{selected_text}", snapshot.title, snapshot.plain_tail);
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let outcome = hub.stream_text(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
+        config: &config, id: &request_id, feature: "explain_term", epoch: snapshot.epoch,
+        allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
+    }, "Explain the selected term in Japanese using the available context. Mark uncertainty and avoid spoilers.", |event| emit_stream(&app, event)).await;
+    reconcile_ai_outcome(&host, outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_text(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    text_override: Option<String>, since_line: Option<usize>, target_lang: Option<String>, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<TranslationResult>> {
+    let snapshot = host.call(move |session| Ok(session.snapshot_turn_delta(since_line.unwrap_or_default())))?;
+    let config = get_llm_config(app.clone()).await?;
+    let source_text = text_override.unwrap_or(snapshot.new_lines_text);
+    let target = target_lang.as_deref().unwrap_or("English");
+    if source_text.trim().is_empty() {
+        let mut outcome = AiCallOutcome::empty(snapshot.epoch);
+        outcome.ok = true;
+        outcome.data = Some(TranslationResult { source_text, translated_text: String::new(),
+            total_lines: snapshot.total_lines, model: String::new(), elapsed_ms: 0 });
+        return Ok(outcome);
+    }
+    let context = format!("Target language: {target}\nCharacter names: {}\nSource:\n{source_text}", snapshot.glossary_names.join(", "));
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let outcome = hub.stream_text(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
+        config: &config, id: &request_id, feature: "translate", epoch: snapshot.epoch,
+        allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
+    }, "Translate only the source text into the specified target language. Preserve names and line breaks.", |event| emit_stream(&app, event)).await;
+    reconcile_ai_outcome(&host, outcome.map(|result| TranslationResult { source_text, translated_text: result.text,
+        total_lines: snapshot.total_lines, model: result.model, elapsed_ms: result.elapsed_ms }))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_story_bookmarks(app: AppHandle, host: State<'_, SessionHost>) -> SessionResult<StoryBookmarks> {
+    let snapshot = host.call(|session| Ok(session.snapshot_diagnostic_context(None, 0)))?;
+    let Some(dir) = snapshot.game_dir else { return Ok(StoryBookmarks::default()) };
+    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    sidecar::load_bookmarks(&app_data, &dir, &snapshot.title).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_story_bookmark(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    slot_key: Option<String>, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<StoryBookmarks>> {
+    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let config = get_llm_config(app.clone()).await?;
+    update_bookmark(&host, &hub, BookmarkRequest {
+        app_data: &app_data, config: &config, request_id: &request_id,
+        slot_key, allow_remote: allow_remote.unwrap_or_default(), confirm_token,
+    }, |event| emit_stream(&app, event)).await
+}
+
+pub struct BookmarkRequest<'a> {
+    pub app_data: &'a std::path::Path,
+    pub config: &'a LlmConfig,
+    pub request_id: &'a str,
+    pub slot_key: Option<String>,
+    pub allow_remote: bool,
+    pub confirm_token: Option<String>,
+}
+
+pub async fn update_bookmark(
+    host: &SessionHost, hub: &AiHub, request: BookmarkRequest<'_>,
+    emit: impl Fn(LlmStreamEvent) + Send + Sync,
+) -> SessionResult<AiCallOutcome<StoryBookmarks>> {
+    let BookmarkRequest { app_data, config, request_id, slot_key, allow_remote, confirm_token } = request;
+    let identity = host.call(|session| Ok(session.snapshot_diagnostic_context(None, 0)))?;
+    let Some(dir) = identity.game_dir else { return Ok(AiCallOutcome::empty(identity.epoch).fail("No game loaded")) };
+    let baseline = sidecar::load_bookmarks(app_data, &dir, &identity.title).map_err(|e| e.to_string())?;
+    let since = baseline.last_summarized_lines;
+    let snapshot = host.call(move |session| {
+        let delta = session.snapshot_turn_delta(since);
+        Ok(if delta.total_lines < since { session.snapshot_turn_delta(0) } else { delta })
+    })?;
+    if !snapshot.loaded || snapshot.epoch != identity.epoch {
+        return Ok(AiCallOutcome::empty(identity.epoch).fail("Game session changed"));
+    }
+    let context = format!("Game: {}\nPrevious summary:\n{}\nNew events:\n{}",
+        snapshot.title, baseline.rolling_summary, snapshot.new_lines_text);
+    let path = dir.to_string_lossy();
+    let mut outcome = hub.stream_text(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
+        config, id: request_id, feature: "update_story_bookmark", epoch: snapshot.epoch,
+        allow_remote, confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
+    }, "Update the story recap in Japanese from the previous summary and new events. Return only the concise recap.", emit).await;
+    let result = outcome.data.take();
+    let mut outcome = outcome.map(|_| StoryBookmarks::default());
+    let Some(result) = result else { return Ok(outcome) };
+    if result.text.trim().is_empty() {
+        return Ok(outcome.fail("The generated story summary is empty"));
+    }
+
+    let _guard = hub.bookmarks.lock().unwrap_or_else(|e| e.into_inner());
+    if host.call(|session| Ok(session.session_epoch()))? != snapshot.epoch {
+        return Ok(outcome.fail("Game session changed"));
+    }
+    if sidecar::load_bookmarks(app_data, &dir, &snapshot.title).map_err(|e| e.to_string())? != baseline {
+        return Ok(outcome.fail("Story bookmarks changed during inference"));
+    }
+    let mut bookmarks = baseline;
+    bookmarks.game_title = snapshot.title;
+    bookmarks.rolling_summary = result.text;
+    bookmarks.last_summarized_lines = snapshot.total_lines;
+    bookmarks.updated_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if let Some(slot_key) = slot_key {
+        bookmarks.slots.insert(slot_key.clone(), SlotBookmark {
+            slot_key, summary: bookmarks.rolling_summary.clone(), updated_at: bookmarks.updated_at,
+        });
+    }
+    sidecar::save_bookmarks(app_data, &dir, &bookmarks).map_err(|e| e.to_string())?;
+    outcome.data = Some(bookmarks);
+    Ok(outcome)
+}
+
+fn object_schema(properties: &[(&str, serde_json::Value)]) -> serde_json::Value {
+    let fields: serde_json::Map<_, _> = properties.iter()
+        .map(|(name, schema)| ((*name).to_owned(), schema.clone())).collect();
+    json!({"type": "object", "required": fields.keys().collect::<Vec<_>>(),
+        "properties": fields, "additionalProperties": false})
+}
+
+macro_rules! phase_two_request {
+    ($config:expr, $id:expr, $feature:literal, $snapshot:expr, $approval:expr, $context:expr, $path:expr, $priority:ident, $preemptible:expr) => {
+        AiRequest { config: &$config, id: &$id, feature: $feature, epoch: $snapshot.epoch,
+            allow_remote: $approval.allow_remote, confirm_token: $approval.confirm_token, context: &$context, redact: &[$path.as_ref()],
+            priority: emuera_llm::LlmPriority::$priority, preemptible: $preemptible }
+    };
+}
+
+fn validate_ai_watches(
+    host: &SessionHost, outcome: AiCallOutcome<serde_json::Value>, suggested: bool,
+    config: &LlmConfig, game_dir: &str,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    let mut outcome = reconcile_ai_outcome(host, outcome)?;
+    let Some(data) = &mut outcome.data else { return Ok(outcome) };
+    let key = if suggested { "suggestions" } else { "suggested_watches" };
+    let watches = data[key].as_array_mut().expect("validated array");
+    watches.truncate(8);
+    let exprs: Vec<_> = watches.iter().map(|item| {
+        let expr = if suggested { &item["expr"] } else { item };
+        expr.as_str().expect("validated expression").to_owned()
+    }).collect();
+    let epoch = outcome.epoch;
+    let validation = host.call(move |session| Ok(
+        (session.session_epoch() == epoch).then(|| session.dry_run_debug_expressions(&exprs))
+    ))?;
+    let Some(validation) = validation else { return Ok(outcome.fail("Game session changed")) };
+    let resolved = config.resolve_profile(Some("structured_json"));
+    let secrets = [game_dir, config.api_key.as_str(), resolved.api_key.as_str()];
+    for (item, result) in watches.iter_mut().zip(validation) {
+        if !suggested {
+            *item = json!({"expr": result.expr});
+        }
+        item["valid"] = json!(result.ok);
+        item["preview_value"] = json!(result.ok.then_some(&result.value_or_error));
+        item["validation_error"] = json!((!result.ok).then(|| redact_prompt(&result.value_or_error, &secrets)));
+    }
+    reconcile_ai_outcome(host, outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn suggest_debug_watches(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    goal: String, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    suggest_debug_watches_with_config(&host, &hub, get_llm_config(app), request_id, goal, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn suggest_debug_watches_with_config(
+    host: &SessionHost, hub: &AiHub, config: impl std::future::Future<Output = SessionResult<LlmConfig>>, request_id: String,
+    goal: String, approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    let (snapshot, game_dir, goal) = host.call(move |session| Ok((
+        session.snapshot_debug_metadata(&goal, 48), session.snapshot_diagnostic_context(None, 0).game_dir, goal,
+    )))?;
+    if !snapshot.loaded {
+        return reconcile_ai_outcome(host, AiCallOutcome::empty(snapshot.epoch).fail("No game loaded"));
+    }
+    let config = config.await?;
+    let path = game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let context = json!({"goal": goal, "debug": snapshot}).to_string();
+    let string = json!({"type": "string"});
+    let watch = object_schema(&[("expr", string.clone()), ("label", string.clone()), ("reason", string.clone())]);
+    let schema = object_schema(&[("summary", string), ("suggestions", json!({"type": "array", "items": watch, "maxItems": 8}))]);
+    let outcome = hub.structured(&phase_two_request!(config, request_id, "suggest_debug_watches", snapshot,
+        approval, context, path, High, false),
+        "Suggest up to 8 read-only ERB watch expressions. Use Japanese for the summary, labels and reasons.", schema, || None).await;
+    validate_ai_watches(host, outcome, true, &config, &path)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn analyze_debug_trace(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    question: Option<String>, watch_exprs: Option<Vec<String>>, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    analyze_debug_trace_with_config(&host, &hub, get_llm_config(app), request_id, question, watch_exprs, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn analyze_debug_trace_with_config(
+    host: &SessionHost, hub: &AiHub, config: impl std::future::Future<Output = SessionResult<LlmConfig>>, request_id: String,
+    question: Option<String>, watch_exprs: Option<Vec<String>>, approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    let watch_exprs = watch_exprs.map(|mut expressions| {
+        expressions.truncate(8);
+        expressions
+    });
+    let (snapshot, player, watches, question) = host.call(move |session| Ok((
+        session.snapshot_debug_metadata(question.as_deref().unwrap_or_default(), 48),
+        session.snapshot_player_context(16, 2000),
+        session.dry_run_debug_expressions(watch_exprs.as_deref().unwrap_or_default()), question,
+    )))?;
+    if !snapshot.loaded {
+        return reconcile_ai_outcome(host, AiCallOutcome::empty(snapshot.epoch).fail("No game loaded"));
+    }
+    let config = config.await?;
+    let path = player.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let context = json!({"question": question, "watches": watches, "plain_tail": player.plain_tail, "debug": snapshot}).to_string();
+    let string = json!({"type": "string"});
+    let strings = json!({"type": "array", "items": string});
+    let hypothesis = object_schema(&[("cause", string.clone()), ("evidence", string.clone()),
+        ("confidence", json!({"type": "string", "enum": ["high", "medium", "low"]}))]);
+    let schema = object_schema(&[("summary", string), ("hypotheses", json!({"type": "array", "items": hypothesis})),
+        ("suggested_watches", json!({"type": "array", "items": {"type": "string"}, "maxItems": 8})), ("cautions", strings)]);
+    let outcome = hub.structured(&phase_two_request!(config, request_id, "analyze_debug_trace", snapshot,
+        approval, context, path, High, false),
+        "Analyze the ERB trace in Japanese. Tie hypotheses to evidence and propose read-only watch expressions.", schema, || None).await;
+    validate_ai_watches(host, outcome, false, &config, &path)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn filter_choices(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    goal: String, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    filter_choices_with_config(&host, &hub, get_llm_config(app), request_id, goal, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn filter_choices_with_config(
+    host: &SessionHost, hub: &AiHub, config: impl std::future::Future<Output = SessionResult<LlmConfig>>, request_id: String,
+    goal: String, approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    let (snapshot, sensitive_input) = host.call(|session| Ok((
+        session.snapshot_player_context(20, 2400), session.choice_filter_input_sensitive(),
+    )))?;
+    if !snapshot.loaded || snapshot.pending_input.is_none() {
+        return reconcile_ai_outcome(host, AiCallOutcome::empty(snapshot.epoch).fail("No pending game input"));
+    }
+    if sensitive_input {
+        return reconcile_ai_outcome(host, AiCallOutcome::empty(snapshot.epoch)
+            .fail("時間制限入力またはマウス/キー入力中は選択肢フィルタを使用できません"));
+    }
+    if snapshot.buttons.is_empty() {
+        return reconcile_ai_outcome(host, AiCallOutcome::success(snapshot.epoch,
+            json!({"summary": "", "matches": [], "dropped_hallucinations": 0, "model": "", "elapsed_ms": 0})));
+    }
+    let config = config.await?;
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let buttons: Vec<_> = snapshot.buttons.iter().enumerate().map(|(index, button)| json!({
+        "index": index, "text": button.label, "value": button.value, "is_integer": button.is_integer,
+    })).collect();
+    let context = json!({"goal": goal, "buttons": buttons, "plain_tail": snapshot.plain_tail}).to_string();
+    let string = json!({"type": "string"});
+    let item = object_schema(&[("value", string.clone()), ("label", string.clone()),
+        ("reason", string.clone()), ("score", json!({"type": "number"}))]);
+    let schema = object_schema(&[("summary", string), ("matches", json!({"type": "array", "items": item}))]);
+    let mut outcome = hub.structured(&phase_two_request!(config, request_id, "filter_choices", snapshot,
+        approval, context, path, High, false),
+        "Rank visible choices for the goal. Copy each selected value exactly.", schema, || {
+            let mut ranked: Vec<_> = snapshot.buttons.iter().map(|button|
+                (button, emuera_llm::keyword_ngram_score(&goal, &format!("{} {}", button.label, button.value)))).collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut seen = std::collections::HashSet::new();
+            let matches: Vec<_> = ranked.into_iter().filter(|(button, score)| *score > 0.0 && seen.insert(&button.value))
+                .map(|(button, score)| json!({"value": button.value, "label": button.label,
+                    "reason": "Keyword match", "score": score})).collect();
+            Some(json!({"summary": "Keyword matching", "matches": matches}))
+        }).await;
+    if let Some(data) = &mut outcome.data {
+        let matches = data["matches"].as_array_mut().expect("validated array");
+        let count = matches.len();
+        let visible: std::collections::HashSet<_> = snapshot.buttons.iter().map(|button| button.value.as_str()).collect();
+        let mut seen = std::collections::HashSet::new();
+        matches.retain(|item| item["value"].as_str().is_some_and(|value|
+            visible.contains(value) && seen.insert(value.to_owned())));
+        data["dropped_hallucinations"] = json!(count - matches.len());
+    }
+    reconcile_ai_outcome(host, outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn draft_key_macro(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    goal: String, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    draft_key_macro_with_config(&host, &hub, get_llm_config(app), request_id, goal, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn draft_key_macro_with_config(
+    host: &SessionHost, hub: &AiHub, config: impl std::future::Future<Output = SessionResult<LlmConfig>>, request_id: String,
+    goal: String, approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    let snapshot = host.call(|session| Ok(session.snapshot_player_context(20, 2000)))?;
+    let config = config.await?;
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let context = json!({"goal": goal, "title": snapshot.title, "plain_tail": snapshot.plain_tail}).to_string();
+    let string = json!({"type": "string"});
+    let schema = object_schema(&[("summary", string.clone()), ("sequence", string.clone()),
+        ("explanation", string.clone()), ("cautions", json!({"type": "array", "items": string}))]);
+    let mut outcome = hub.structured(&phase_two_request!(config, request_id, "draft_key_macro", snapshot,
+        approval, context, path, High, false),
+        "Draft a single-line Emuera key macro and explain it in Japanese.", schema, || None).await;
+    if let Some(data) = &mut outcome.data {
+        let original = data["sequence"].as_str().expect("validated string");
+        let replaced: String = original.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let clean = replaced.trim();
+        if clean != original {
+            data["cautions"].as_array_mut().expect("validated array")
+                .push(json!("制御文字または前後の空白を除去しました。"));
+        }
+        data["sequence"] = json!(clean);
+    }
+    reconcile_ai_outcome(host, outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn semantic_search_log(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    query: String, max_results: Option<usize>, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    semantic_search_log_with_config(&host, &hub, get_llm_config(app), request_id, query, max_results, RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() }).await
+}
+
+pub async fn semantic_search_log_with_config(
+    host: &SessionHost, hub: &AiHub, config: impl std::future::Future<Output = SessionResult<LlmConfig>>, request_id: String,
+    query: String, max_results: Option<usize>, approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<serde_json::Value>> {
+    let snapshot = host.call(|session| Ok(session.snapshot_search_chunks(120)))?;
+    if query.trim().is_empty() || snapshot.chunks.is_empty() {
+        return reconcile_ai_outcome(host, AiCallOutcome::success(snapshot.epoch, json!({
+            "query": query, "mode": "keyword_ngram", "hits": [], "model": "", "elapsed_ms": 0,
+        })));
+    }
+    let config = config.await?;
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let context = "";
+    let outcome = hub.search(&phase_two_request!(config, request_id, "semantic_search_log", snapshot,
+        approval, context, path, Low, true), &query, &snapshot.chunks, max_results.unwrap_or(10).clamp(1, 50)).await;
+    reconcile_ai_outcome(host, outcome)
 }

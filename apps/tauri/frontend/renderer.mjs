@@ -30,6 +30,10 @@ export function createConsoleState() {
     animeTimerMs: 0,
     debugLog: "",
     version: 0,
+    textBox: "",
+    textBoxVersion: 0,
+    bgImages: [],
+    htmlIsland: [],
   };
 }
 
@@ -43,6 +47,8 @@ export function stateFromSnapshot(snapshot) {
   if (snapshot.tooltip) s.tooltip = snapshot.tooltip;
   if (snapshot.cbg) s.cbg = snapshot.cbg;
   s.animeTimerMs = snapshot.anime_timer_ms ?? 0;
+  s.bgImages = Array.isArray(snapshot.bg_images) ? snapshot.bg_images.slice() : [];
+  s.htmlIsland = Array.isArray(snapshot.html_island) ? snapshot.html_island.slice() : [];
   return s;
 }
 
@@ -86,6 +92,16 @@ export function applyFrontendEvents(state, events, maxLog) {
         next.cbg = ev.UpdateCbg;
       } else if ("SetAnimeTimer" in ev) {
         next.animeTimerMs = ev.SetAnimeTimer;
+      } else if ("MoveTextBox" in ev) {
+        // EM+EE MOVETEXTBOX [x, y, width] (bottom-left origin) / RESUMETEXTBOX (null).
+        next.textBoxPlace = Array.isArray(ev.MoveTextBox) ? ev.MoveTextBox.slice(0, 3) : null;
+      } else if ("SetTextBox" in ev) {
+        next.textBox = ev.SetTextBox;
+        next.textBoxVersion = (next.textBoxVersion ?? 0) + 1;
+      } else if ("UpdateBgImages" in ev) {
+        next.bgImages = Array.isArray(ev.UpdateBgImages) ? ev.UpdateBgImages.slice() : [];
+      } else if ("UpdateHtmlIsland" in ev) {
+        next.htmlIsland = Array.isArray(ev.UpdateHtmlIsland) ? ev.UpdateHtmlIsland.slice() : [];
       }
     }
   }
@@ -107,7 +123,7 @@ export function graphicsAssetUrl(assetBaseUrl, id, assetVersion = 0) {
 
 // ---------------------------------------------------------------- part helpers
 
-export function fontStyleCss(fontStyle = 0, fontName) {
+export function fontStyleCss(fontStyle = 0, fontName, fontSize) {
   const css = {};
   if (fontStyle & FONT_BOLD) css["font-weight"] = "bold";
   if (fontStyle & FONT_ITALIC) css["font-style"] = "italic";
@@ -116,6 +132,7 @@ export function fontStyleCss(fontStyle = 0, fontName) {
   if (fontStyle & FONT_STRIKEOUT) deco.push("line-through");
   if (deco.length) css["text-decoration"] = deco.join(" ");
   if (fontName) css["font-family"] = `"${fontName}", var(--font-family)`;
+  if (Number.isFinite(fontSize) && fontSize > 0) css["font-size"] = `${fontSize}px`;
   return css;
 }
 
@@ -128,6 +145,7 @@ export function partKind(part) {
     if ("Text" in part) return "Text";
     if ("Image" in part) return "Image";
     if ("Shape" in part) return "Shape";
+    if ("Div" in part) return "Div";
   }
   return null;
 }
@@ -140,6 +158,10 @@ export function partPlainText(part) {
       return part.Image.missing ? part.Image.alt_text : "";
     case "Shape":
       return part.Shape.kind === "Error" ? (part.Shape.alt_text ?? "") : "";
+    case "Div": {
+      const children = part.Div.children ?? [];
+      return children.map((line) => linePlainText(line)).join("\n");
+    }
     default:
       return "";
   }
@@ -262,10 +284,25 @@ function applyCss(el, css) {
   for (const [k, v] of Object.entries(css)) el.style.setProperty(k, v);
 }
 
-/**
- * Build the DOM for one display row. `ctx`: { doc, assetBaseUrl, assetVersion, tickMs, lineHeight,
- * focusColor, onButtonClick, onTooltip }.
- */
+/** Convert a MixedNum value to pixels given a font size. */
+function mixedNumToPx(mixed, fontSize) {
+  if (!mixed || typeof mixed.num !== "number") return 0;
+  return mixed.is_px ? mixed.num : (mixed.num * fontSize) / 100;
+}
+
+/** Convert a Sides object to per-side pixel values. */
+function sidesToPx(sides, fontSize) {
+  const fs = fontSize ?? 16;
+  return {
+    top: mixedNumToPx(sides?.top, fs),
+    right: mixedNumToPx(sides?.right, fs),
+    bottom: mixedNumToPx(sides?.bottom, fs),
+    left: mixedNumToPx(sides?.left, fs),
+  };
+}
+
+/** Build the DOM for one display row. `ctx`: { doc, assetBaseUrl, assetVersion, tickMs, lineHeight,
+ * focusColor, onButtonClick, onTooltip }. */
 export function buildLineElement(line, ctx) {
   const doc = ctx.doc;
   const row = doc.createElement("div");
@@ -291,7 +328,7 @@ export function buildLineElement(line, ctx) {
         s.textContent = p.text;
         const color = rgbCss(p.style?.color);
         s.style.color = color;
-        applyCss(s, fontStyleCss(p.style?.font_style, p.style?.font_name));
+        applyCss(s, fontStyleCss(p.style?.font_style, p.style?.font_name, p.style?.font_size));
         if (button.is_button) {
           // L4 parity: C# always uses Style.ButtonColor on hover.
           const hoverColor = rgbCss(p.style?.button_color, ctx.focusColor);
@@ -374,16 +411,112 @@ export function buildLineElement(line, ctx) {
           }
           bEl.appendChild(wrap);
         }
+      } else if (kind === "Div") {
+        const p = part.Div;
+        const fontSize = ctx.fontSize ?? 16;
+        // EE ConsoleDivPart 準拠:
+        // - SetWidth が空 = 行内の幅 0。relative div は文字位置を進めず、同じ行の div はすべて
+        //   同じ「現在位置」を原点に (xpos, ypos) だけずらして描かれる。
+        // - width×height は外枠。DrawTo は margin → border → padding の順に内側へ縮める (border-box)。
+        const div = doc.createElement("div");
+        div.className = "em-div";
+        div.style.position = "absolute";
+        div.style.left = `${p.xpos ?? 0}px`;
+        div.style.top = `${p.ypos ?? 0}px`;
+        div.style.width = `${p.width ?? 0}px`;
+        div.style.height = `${p.height ?? 0}px`;
+        div.style.zIndex = String(p.depth ?? 0);
+
+        // Box model
+        const bm = p.box_model ?? {};
+        const margin = sidesToPx(bm.margin, fontSize);
+        const padding = sidesToPx(bm.padding, fontSize);
+        const borderWidth = sidesToPx(bm.border_width, fontSize);
+        const borderRadius = sidesToPx(bm.border_radius, fontSize);
+
+        // margin は外枠の内側の余白 (枠線・背景はその内側に描く)。
+        const box = doc.createElement("div");
+        box.className = "em-div-box";
+        box.style.position = "absolute";
+        box.style.top = `${margin.top}px`;
+        box.style.right = `${margin.right}px`;
+        box.style.bottom = `${margin.bottom}px`;
+        box.style.left = `${margin.left}px`;
+        box.style.boxSizing = "border-box";
+
+        box.style.paddingTop = `${padding.top}px`;
+        box.style.paddingRight = `${padding.right}px`;
+        box.style.paddingBottom = `${padding.bottom}px`;
+        box.style.paddingLeft = `${padding.left}px`;
+
+        box.style.borderStyle = "solid";
+        box.style.borderWidth = `${borderWidth.top}px ${borderWidth.right}px ${borderWidth.bottom}px ${borderWidth.left}px`;
+
+        const bc = bm.border_color ?? {};
+        box.style.borderTopColor = bc.top ? rgbCss(bc.top) : "transparent";
+        box.style.borderRightColor = bc.right ? rgbCss(bc.right) : "transparent";
+        box.style.borderBottomColor = bc.bottom ? rgbCss(bc.bottom) : "transparent";
+        box.style.borderLeftColor = bc.left ? rgbCss(bc.left) : "transparent";
+
+        // Border radius: top-left=top, top-right=right, bottom-right=bottom, bottom-left=left
+        box.style.borderTopLeftRadius = `${borderRadius.top}px`;
+        box.style.borderTopRightRadius = `${borderRadius.right}px`;
+        box.style.borderBottomRightRadius = `${borderRadius.bottom}px`;
+        box.style.borderBottomLeftRadius = `${borderRadius.left}px`;
+
+        if (bm.background_color) {
+          box.style.backgroundColor = rgbCss(bm.background_color);
+        }
+        // VVII 版 Emuera.NET の div は中身を切り取らない。
+        if (!p.vvii) box.style.overflow = "hidden";
+        // VVII: hover-background-color はボタンにカーソルが乗っている間だけ背景を塗る。
+        if (bm.hover_background_color && button.is_button) {
+          const base = box.style.backgroundColor;
+          const hover = rgbCss(bm.hover_background_color);
+          hoverSetters.push((on) => (box.style.backgroundColor = on ? hover : base));
+        }
+
+        for (const childLine of p.children ?? []) {
+          box.appendChild(buildLineElement(childLine, ctx));
+        }
+        div.appendChild(box);
+
+        if (p.display === "AbsoluteLeftTop" || p.display === "AbsoluteLeftBottom") {
+          // VVII: コンソール表示領域の左上 / 左下を原点に置く (行が画面内にある間だけ表示)。
+          const y = p.ypos ?? 0;
+          div.style.position = "fixed";
+          div.style.left = `calc(var(--em-client-left, 0px) + ${p.xpos ?? 0}px)`;
+          div.style.top = p.display === "AbsoluteLeftTop"
+            ? `calc(var(--em-client-top, 0px) + ${y}px)`
+            : `calc(var(--em-client-bottom, 100vh) + ${y}px)`;
+          bEl.appendChild(div);
+          ctx.trackClientDiv?.(row, div);
+        } else if (p.display === "Absolute") {
+          bEl.appendChild(div);
+        } else {
+          // 幅 0 のアンカーを現在位置に置き、div はそこを原点に絶対配置する。
+          const anchor = doc.createElement("span");
+          anchor.className = "em-div-anchor";
+          anchor.style.position = "relative";
+          anchor.style.display = "inline-block";
+          anchor.style.width = "0";
+          anchor.style.height = "0";
+          anchor.style.verticalAlign = "top";
+          anchor.appendChild(div);
+          bEl.appendChild(anchor);
+        }
       }
     }
     if (button.is_button) {
       bEl.addEventListener("mouseenter", () => {
         bEl.querySelectorAll?.("img").forEach((im) => (im.dataset.hovering = "1"));
         hoverSetters.forEach((f) => f(true));
+        ctx.onButtonHover?.(button, true);
       });
       bEl.addEventListener("mouseleave", () => {
         bEl.querySelectorAll?.("img").forEach((im) => (im.dataset.hovering = "0"));
         hoverSetters.forEach((f) => f(false));
+        ctx.onButtonHover?.(button, false);
       });
       bEl.addEventListener("click", (e) => ctx.onButtonClick?.(button, e));
     }
@@ -420,6 +553,12 @@ export function createLineRenderer(container, baseCtx) {
         return el;
       });
       const kids = container.children;
+      // 履歴上限 (maxLog) で先頭行が捨てられた場合: 先頭側の消えた行だけを外す。
+      // これが無いと先頭不一致で全行を外して付け直すことになり、上限到達後は毎回 O(全行) の DOM 操作になる。
+      if (wanted.length > 0 && kids.length > 0 && kids[0] !== wanted[0]) {
+        const start = Array.prototype.indexOf.call(kids, wanted[0]);
+        for (let k = 0; k < start; k++) container.removeChild(container.firstChild);
+      }
       let i = 0;
       while (i < kids.length && i < wanted.length && kids[i] === wanted[i]) i++;
       while (container.children.length > i) container.removeChild(container.lastChild);
@@ -464,4 +603,52 @@ export function renderCbg(doc, bgEl, fgEl, cbg, ctx) {
   };
   fill(bgEl, background);
   fill(fgEl, foreground);
+}
+
+/** Return a new array of bg image layers sorted by depth descending (larger depth drawn first). Stable for equal depths. */
+export function bgImageLayers(layers) {
+  const arr = Array.isArray(layers) ? layers.slice() : [];
+  // Stable sort: use index as tiebreaker
+  const indexed = arr.map((layer, idx) => ({ layer, idx }));
+  indexed.sort((a, b) => {
+    const da = a.layer.depth ?? 0;
+    const db = b.layer.depth ?? 0;
+    if (db !== da) return db - da; // descending by depth
+    return a.idx - b.idx; // stable: preserve original order for equal depths
+  });
+  return indexed.map((item) => item.layer);
+}
+
+/** Render background images into a container. */
+export function renderBgImages(doc, container, layers, ctx) {
+  container.replaceChildren();
+  const sorted = bgImageLayers(layers);
+  for (const layer of sorted) {
+    const img = doc.createElement("img");
+    img.className = "bg-image";
+    img.src = spriteAssetUrl(ctx.assetBaseUrl, layer.sprite_name, ctx.tickMs ?? 0, ctx.assetVersion ?? 0);
+    img.alt = "";
+    const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
+    Object.assign(img.style, {
+      position: "absolute",
+      inset: "0",
+      width: "100%",
+      height: "100%",
+      objectFit: "contain",
+      pointerEvents: "none",
+      opacity: String(opacity),
+    });
+    container.appendChild(img);
+  }
+}
+
+/** Render HTML island lines into a container. */
+export function renderHtmlIsland(doc, container, lines, ctx) {
+  container.replaceChildren();
+  const arr = Array.isArray(lines) ? lines : [];
+  for (const line of arr) {
+    const el = buildLineElement(line, ctx);
+    container.appendChild(el);
+  }
+  container.hidden = arr.length === 0;
 }

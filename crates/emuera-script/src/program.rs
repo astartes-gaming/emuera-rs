@@ -141,7 +141,7 @@ pub struct FunctionLabel {
     pub raw_arg_text: String,
     pub params: Vec<FunctionParam>,
     /// Keyed by normalized variable name (`idents.norm_var(&def.name)`).
-    pub private_vars: HashMap<String, UserDefinedVarDef>,
+    pub private_vars: rustc_hash::FxHashMap<String, UserDefinedVarDef>,
     pub lines: Vec<LogicalLine>,
     /// `$LABEL` key (`idents.norm_func(name)`) -> line index within `lines`.
     pub goto_labels: HashMap<String, usize>,
@@ -183,7 +183,7 @@ impl FunctionLabel {
             args_length: None,
             raw_arg_text,
             params: Vec::new(),
-            private_vars: HashMap::new(),
+            private_vars: Default::default(),
             lines: Vec::new(),
             goto_labels: HashMap::new(),
             depth: None,
@@ -267,9 +267,80 @@ pub struct Program {
     pub event_labels: BTreeMap<String, EventLabelBucket>,
     pub non_event_labels: HashMap<String, LabelId>,
     pub overloads: HashMap<String, Vec<LabelId>>,
+    /// ENUMFUNC* 用のソート・重複除去済み関数名 (初回参照時に作成)。
+    #[serde(skip)]
+    pub function_name_cache: FunctionNameCache,
+    /// EXISTFUNCTION 用: 関数名 → 最初のラベル (完全一致 / 大文字化)。初回参照時に作成。
+    #[serde(skip)]
+    pub function_lookup_cache: FunctionLookupCache,
+}
+
+/// 関数名 → ラベルの索引キャッシュ ([`FunctionNameCache`] と同じく比較・複製では無視)。
+#[derive(Debug, Default)]
+pub struct FunctionLookupCache(std::sync::OnceLock<(HashMap<String, LabelId>, HashMap<String, LabelId>)>);
+
+impl Clone for FunctionLookupCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for FunctionLookupCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// 関数名一覧のキャッシュ。ラベル名はロード後に変わらないので一度だけ作る。
+/// 比較・複製ではキャッシュ内容を無視する (Program の同値性に影響させない)。
+#[derive(Debug, Default)]
+pub struct FunctionNameCache(std::sync::OnceLock<Vec<String>>);
+
+impl Clone for FunctionNameCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for FunctionNameCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Program {
+    /// ソート・重複除去済みの関数名 (EM+EE `ENUMFUNCBEGINSWITH` など)。毎回 14k 件を複製・ソートしていたのを一度だけにする。
+    /// ラベル順で最初に名前が一致するラベル (`ignore_case` なら大文字化して比較)。
+    /// 以前は呼び出しのたびに全ラベルを線形走査していた (EXISTFUNCTION で 1 回 20µs 超)。
+    pub fn find_label_by_name(&self, name: &str, ignore_case: bool) -> Option<LabelId> {
+        let (exact, upper) = self.function_lookup_cache.0.get_or_init(|| {
+            let (mut exact, mut upper) = (HashMap::new(), HashMap::new());
+            for (i, l) in self.labels.iter().enumerate() {
+                exact.entry(l.name.clone()).or_insert(LabelId(i));
+                upper.entry(l.name.to_uppercase()).or_insert(LabelId(i));
+            }
+            (exact, upper)
+        });
+        let hit = exact.get(name).copied();
+        if !ignore_case {
+            return hit;
+        }
+        // 元の実装は「完全一致 または 大文字化一致」の最初のラベルを返していた。
+        match (hit, upper.get(&name.to_uppercase()).copied()) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn sorted_function_names(&self) -> &[String] {
+        self.function_name_cache.0.get_or_init(|| {
+            let mut names: Vec<String> = self.labels.iter().map(|l| l.name.clone()).collect();
+            names.sort();
+            names.dedup();
+            names
+        })
+    }
+
     pub fn get_label(&self, id: LabelId) -> &FunctionLabel {
         &self.labels[id.0]
     }

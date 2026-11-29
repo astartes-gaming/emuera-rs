@@ -9,6 +9,8 @@
 use emuera_content::{CbgState, ContentStore};
 use emuera_console::CbgViewSnapshot;
 use crate::console::{ExecConsole, InputRequest, InputResponse, InputType, RuntimeConsole};
+use crate::llm::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, LlmMemoryStore, LlmRuntimeState};
+use crate::console::{LlmConsoleQuery, LlmQueries};
 use crate::save_load::{self, EraDataState};
 use crate::state::{
     BeginType, CallFrame, LoopRuntimeState, PendingScriptInput, PrivateSlot, ProcessState,
@@ -29,13 +31,14 @@ use emuera_script::{
     convert_call_args,
     eval_case_match, eval_expr, eval_int, eval_str, eval_str_form, parse_expression_str,
 };
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 /// All loaded, mutable game data (`GlobalStatic` replacement).
 pub struct RuntimeGame {
     pub contents: ContentStore,
     pub config: Config,
+    pub setting: emuera_core::SettingJson,
     pub replace: ReplaceConfig,
     pub constant: ConstantData,
     pub var_data: VariableData,
@@ -59,6 +62,9 @@ impl RuntimeGame {
         exe_dir: &Path, save_dir: Option<PathBuf>, debug_mode: bool, analysis_mode: bool,
         force_reduce_all: bool, warnings: &mut Vec<emuera_core::Warning>,
     ) -> Result<Self, EmueraError> {
+        let resolved_dir = emuera_core::resolve_game_dir(exe_dir);
+        let data_layout = resolved_dir.as_path() != exe_dir;
+        let exe_dir = resolved_dir.as_path();
         let csv_dir = exe_dir.join("csv");
         let erb_dir = exe_dir.join("erb");
         if !csv_dir.is_dir() {
@@ -69,7 +75,11 @@ impl RuntimeGame {
         }
 
         let mut diag = DiagnosticSink::new(1, analysis_mode);
-        let config = Config::load_from_dir(exe_dir, &csv_dir, analysis_mode, &mut diag)?;
+        let config_dir = save_dir
+            .as_deref()
+            .filter(|sdir| *sdir != exe_dir && sdir.join("emuera.config").is_file())
+            .unwrap_or(exe_dir);
+        let mut config = Config::load_from_dir(config_dir, &csv_dir, analysis_mode, &mut diag)?;
         diag.min_level = config.display_warning_level;
 
         let mut replace = ReplaceConfig::default();
@@ -86,10 +96,12 @@ impl RuntimeGame {
         if debug_mode {
             diag.min_level = emuera_core::WarningLevel::Info.as_i32();
         }
+        let setting = emuera_core::SettingJson::load_from_dir(exe_dir, &mut diag);
+        config.emuera_net_vvii = setting.emuera_net_vvii || data_layout;
         let mut contents = ContentStore::default();
         contents.load_contents(exe_dir, &config, &mut diag)?;
         let game_base = GameBase::load_from_csv(&csv_dir.join("GAMEBASE.CSV"), &config, &mut diag)?;
-        let constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
+        let mut constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
         let mut var_data = VariableData::new(game_base, &constant, &replace);
         let mut idents = IdentifierDictionary::new(&config, &constant);
         let erh_result = HeaderFileLoader::load_header_files(
@@ -103,20 +115,30 @@ impl RuntimeGame {
             &mut diag,
         )?;
 
+        if !erh_result.had_error
+            && let Err(error) = HeaderFileLoader::load_erd_files(
+                &csv_dir, &erb_dir, &config, &var_data, &mut constant, &mut diag,
+            )
+        {
+            warnings.extend(diag.drain());
+            return Err(error);
+        }
+
         let program = ErbLoader::load_erb_dir(
             &erb_dir, &config, &replace, &rename, &constant, &mut var_data, &mut idents,
             &mut diag, ErbLoadOptions { debug_mode, analysis_mode, force_reduce_all },
         );
-        if program.is_err() || erh_result.had_error
-            || diag.warnings().iter().any(|warning| warning.level >= emuera_core::WarningLevel::Error)
-        {
+        // C# Process.Initialize ignores `noError` from LoadErbFiles and still begins TITLE: lines
+        // with load errors are marked `is_error` and only fail when executed. Only a failed load or
+        // a broken ERH header stops start-up; other diagnostics stay in `diag` for the host to show.
+        if program.is_err() || erh_result.had_error {
             warnings.extend(diag.drain());
             program?;
             return Err(EmueraError::exe("script loading reported errors"));
         }
         let (program, _) = program?;
         Ok(Self {
-            config, replace, constant, var_data, idents, program, diag, contents,
+            config, setting, replace, constant, var_data, idents, program, diag, contents,
             rng: Sfmt19937::from_seed(1), game_dir: exe_dir.to_owned(), save_dir, debug_mode,
         })
     }
@@ -129,6 +151,7 @@ pub enum RunOutcome {
     WaitInput(InputRequest),
     /// `WAIT`-style delay in milliseconds (`REDRAW`/`AWAIT`).
     Await { ms: i64 },
+    AwaitAsync(AsyncLlmRequest),
     Quit,
     StepLimitReached { steps: u64 },
 }
@@ -139,6 +162,7 @@ pub enum StepResult {
     Continue,
     WaitInput(InputRequest),
     Await { ms: i64 },
+    AwaitAsync(AsyncLlmRequest),
     Quit,
 }
 
@@ -147,7 +171,7 @@ const MAX_METHOD_STACK: usize = 100;
 
 /// Lazily built instruction arguments (`ArgumentParser.SetArgumentTo` at first execution). The
 /// loader only pre-builds flow-control / force-set-arg lines unless `ReduceArgumentOnLoad`.
-pub(crate) type ArgCache = HashMap<LineId, InstructionArg>;
+pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, InstructionArg>;
 
 pub struct Process {
     pub cbg: CbgState,
@@ -162,6 +186,7 @@ pub struct Process {
     pub(crate) total_steps: u64,
     pub(crate) quit: bool,
     pub(crate) arg_cache: ArgCache,
+    pub(crate) llm_state: LlmRuntimeState,
 }
 
 impl Process {
@@ -179,7 +204,8 @@ impl Process {
             next_request_id: 0,
             total_steps: 0,
             quit: false,
-            arg_cache: ArgCache::new(),
+            arg_cache: ArgCache::default(),
+            llm_state: LlmRuntimeState::default(),
         }
     }
 
@@ -192,6 +218,8 @@ impl Process {
     pub fn now_ms(&self) -> u64 { self.anime_start.elapsed().as_millis() as u64 }
 
     pub fn goto_title(&mut self) {
+        self.llm_state.clear_transient();
+        self.llm_state.memory = LlmMemoryStore::default();
         self.game.contents.unload_graphic_list();
         // M3 parity: GotoTitle clears display & unloads graphics objects, keeping CBG CSV sprites.
         self.console.emit_cbg_changed(cbg_view(&self.cbg, &self.game.contents));
@@ -221,10 +249,81 @@ impl Process {
         Ok(())
     }
 
+    pub fn set_llm_ready(&mut self, ready: bool) {
+        self.llm_state.ready = ready;
+    }
+
+    pub fn pending_async(&self) -> Option<&AsyncLlmRequest> {
+        self.llm_state.pending.as_ref()
+    }
+
+    pub fn append_async_stream_chunk(&mut self, request_id: u64, chunk: &str) -> bool {
+        if !self.pending_async().is_some_and(|req| {
+            req.request_id == request_id && matches!(req.kind, AsyncLlmKind::Stream { .. })
+        }) {
+            return false;
+        }
+        if !chunk.is_empty() {
+            self.console.emit_print(chunk);
+            self.llm_state.stream_printed = true;
+        }
+        true
+    }
+
+    pub fn submit_async_llm_result(&mut self, response: AsyncLlmResponse) -> bool {
+        let state = &mut self.llm_state;
+        if state.pending.as_ref().is_none_or(|req| req.request_id != response.request_id) {
+            return false;
+        }
+        let req = state.pending.take().expect("matching async request");
+        let ok = response.status == AsyncLlmStatus::Ok;
+        let status = response.status as i64;
+        state.last_error = if ok { String::new() } else {
+            response.error.unwrap_or_else(|| format!("{:?}", response.status))
+        };
+        let vars = &mut self.game.var_data;
+        match req.kind {
+            AsyncLlmKind::MemorySearch { top_k, .. } => {
+                let results = vars.str_1d_mut(VariableCode::RESULTS);
+                results.fill(None);
+                let count = if ok {
+                    let count = top_k.min(results.len()).min(response.search_hits.len());
+                    for (slot, hit) in results.iter_mut().zip(response.search_hits).take(count) {
+                        *slot = Some(hit);
+                    }
+                    count as i64
+                } else {
+                    -status
+                };
+                vars.set_result(count);
+            }
+            kind => {
+                if matches!(kind, AsyncLlmKind::Json { .. }) {
+                    state.last_json = if ok { response.json_fields } else { Default::default() };
+                }
+                if matches!(kind, AsyncLlmKind::Stream { .. }) {
+                    if ok && !state.stream_printed && !response.stream_printed {
+                        self.console.emit_print(&response.text);
+                    }
+                    if ok || state.stream_printed || response.stream_printed {
+                        self.console.emit_new_line();
+                    }
+                }
+                vars.set_result(status);
+                vars.set_results(response.text);
+            }
+        }
+        state.stream_printed = false;
+        true
+    }
+
     /// Runs until input is needed, the process quits or `step_limit` steps were executed.
     pub fn run(&mut self, step_limit: u64) -> Result<RunOutcome, EmueraError> {
         if self.quit {
             return Ok(RunOutcome::Quit);
+        }
+        if let Some(req) = self.pending_async() {
+            return Ok(RunOutcome::AwaitAsync(req.clone()));
         }
         if let Some(req) = &self.pending {
             return Ok(RunOutcome::WaitInput(req.clone()));
@@ -241,6 +340,11 @@ impl Process {
                     return Ok(RunOutcome::WaitInput(req));
                 }
                 StepResult::Await { ms } => return Ok(RunOutcome::Await { ms }),
+                StepResult::AwaitAsync(req) => {
+                    self.console.flush_pending_line();
+                    self.llm_state.pending = Some(req.clone());
+                    return Ok(RunOutcome::AwaitAsync(req));
+                }
                 StepResult::Quit => {
                     self.quit = true;
                     return Ok(RunOutcome::Quit);
@@ -296,6 +400,16 @@ impl Process {
                 req.id
             )));
         }
+        let valid_button = match (&self.state.pending_input_kind, &response) {
+            (Some(PendingScriptInput::BInputInt { .. }), InputResponse::Int(value) | InputResponse::IntMouse { value, .. }) =>
+                self.console.matches_active_int_button(*value),
+            (Some(PendingScriptInput::BInputStr { .. }), InputResponse::Str(value) | InputResponse::StrMouse { value, .. }) =>
+                self.console.matches_active_str_button(value),
+            _ => true,
+        };
+        if !valid_button {
+            return Err(EmueraError::code("選択可能なボタンの値ではありません"));
+        }
         self.pending = None;
         self.last_response = Some(response);
         Ok(())
@@ -303,6 +417,11 @@ impl Process {
 
     pub fn pending_input(&self) -> Option<&InputRequest> {
         self.pending.as_ref()
+    }
+
+    /// True after `QUIT_AND_RESTART` / `FORCE_QUIT_AND_RESTART`: the host should reboot the game.
+    pub fn restart_requested(&self) -> bool {
+        self.state.restart_requested
     }
 
     pub fn state(&self) -> &ProcessState {
@@ -350,7 +469,8 @@ impl Process {
     }
 
     fn exec_env_and_cache(&mut self) -> (ExecEnv<'_>, &mut ArgCache) {
-        let now_ms = self.now_ms();
+        // 性能: 現在時刻は GDRAWSPRITE のアニメーションでしか使わないので、毎ステップ読まずに起点だけ渡す。
+        let anime_start = self.anime_start;
         let RuntimeGame {
             contents,
             config,
@@ -364,6 +484,7 @@ impl Process {
             game_dir,
             save_dir,
             debug_mode,
+            ..
         } = &mut self.game;
         let env = ExecEnv {
             config,
@@ -378,12 +499,13 @@ impl Process {
             contents,
             cbg: &mut self.cbg,
             cbg_events: &mut self.cbg_events,
-            now_ms,
+            anime_start,
             state: &mut self.state,
             game_dir: game_dir.as_path(),
             save_dir: save_dir.as_deref(),
             debug_mode: *debug_mode,
             next_request_id: &mut self.next_request_id,
+            llm: &mut self.llm_state,
             in_method: false,
         };
         (env, &mut self.arg_cache)
@@ -483,7 +605,7 @@ impl Process {
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn get_static_private_slot(&self, label: LabelId, name: &str) -> Option<&PrivateSlot> {
-        self.state.static_privates.get(&(label, name.to_string()))
+        self.state.static_privates.get(label, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -492,9 +614,7 @@ impl Process {
         label: LabelId,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state
-            .static_privates
-            .get_mut(&(label, name.to_string()))
+        self.state.static_privates.get_mut(label, name)
     }
 }
 
@@ -513,12 +633,14 @@ pub(crate) struct ExecEnv<'a> {
     pub contents: &'a mut ContentStore,
     pub cbg: &'a mut CbgState,
     pub cbg_events: &'a mut Vec<CbgViewSnapshot>,
-    pub now_ms: u64,
+    /// アニメーション時刻の起点 (`now_ms()` で経過ミリ秒)。
+    pub anime_start: std::time::Instant,
     pub state: &'a mut ProcessState,
     pub game_dir: &'a Path,
     pub save_dir: Option<&'a Path>,
     pub debug_mode: bool,
     pub next_request_id: &'a mut u64,
+    pub llm: &'a mut LlmRuntimeState,
     pub in_method: bool,
 }
 
@@ -565,17 +687,28 @@ impl ExecEnv<'_> {
             });
         let private_var_defs = def_label.map(|id| &self.program.get_label(id).private_vars);
         let save_base = self.save_dir.unwrap_or(self.game_dir);
+        let llm_queries = self.idents.llm_enabled().then(|| {
+            RefCell::new(LlmQueries::new(self.llm))
+        });
+        let mut llm_console = llm_queries.as_ref().map(|llm| LlmConsoleQuery { inner: &mut *self.console, llm });
+        let console = if let Some(query) = &mut llm_console {
+            query as &mut dyn emuera_script::ConsoleQuery
+        } else {
+            &mut *self.console
+        };
         let mut invoker = RuntimeMethodInvoker {
             program: self.program,
             contents: self.contents,
             cbg: self.cbg,
             cbg_events: self.cbg_events,
-            now_ms: self.now_ms,
+            anime_start: self.anime_start,
             game_dir: self.game_dir,
             state: &mut *self.state,
             save_dir: self.save_dir,
             debug_mode: self.debug_mode,
             next_request_id: &mut *self.next_request_id,
+            llm: self.llm,
+            llm_queries: llm_queries.as_ref(),
         };
         let mut ctx = EvalContext {
             config: self.config,
@@ -585,7 +718,7 @@ impl ExecEnv<'_> {
             rng: &mut *self.rng,
             idents: self.idents,
             diag: &mut *self.diag,
-            console: &mut *self.console,
+            console,
             user_methods: Some(&mut invoker),
             current_function_key,
             private_var_defs,
@@ -645,7 +778,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Option<&PrivateSlot> {
-        self.state.static_privates.get(&(label, name.to_string()))
+        self.state.static_privates.get(label, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -654,9 +787,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state
-            .static_privates
-            .get_mut(&(label, name.to_string()))
+        self.state.static_privates.get_mut(label, name)
     }
 
     /// Static private slot, created with its `#DIM` initial values on first use.
@@ -666,8 +797,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Result<&mut PrivateSlot, EmueraError> {
-        let key = (label, name.to_string());
-        if !self.state.static_privates.contains_key(&key) {
+        if !self.state.static_privates.contains(label, name) {
             let def = self
                 .program
                 .get_label(label)
@@ -676,14 +806,12 @@ impl ExecEnv<'_> {
                 .ok_or_else(|| {
                     EmueraError::code(format!("プライベート変数 {name} の定義が見つかりません"))
                 })?;
-            self.state
-                .static_privates
-                .insert(key.clone(), slot_from_def(def));
+            self.state.static_privates.get_or_insert_with(label, name, || slot_from_def(def));
         }
         Ok(self
             .state
             .static_privates
-            .get_mut(&key)
+            .get_mut(label, name)
             .expect("inserted above"))
     }
 }
@@ -693,13 +821,15 @@ pub(crate) struct RuntimeMethodInvoker<'a> {
     contents: &'a mut ContentStore,
     cbg: &'a mut CbgState,
     cbg_events: &'a mut Vec<CbgViewSnapshot>,
-    now_ms: u64,
+    anime_start: std::time::Instant,
     game_dir: &'a Path,
     pub program: &'a Program,
     pub state: &'a mut ProcessState,
     pub save_dir: Option<&'a Path>,
     pub debug_mode: bool,
     pub next_request_id: &'a mut u64,
+    pub llm: &'a mut LlmRuntimeState,
+    llm_queries: Option<&'a RefCell<LlmQueries>>,
 }
 
 impl RuntimeMethodInvoker<'_> {
@@ -717,12 +847,13 @@ impl RuntimeMethodInvoker<'_> {
             contents: self.contents,
             cbg: self.cbg,
             cbg_events: self.cbg_events,
-            now_ms: self.now_ms,
+            anime_start: self.anime_start,
             state: &mut *self.state,
             game_dir: self.game_dir,
             save_dir: self.save_dir,
             debug_mode: self.debug_mode,
             next_request_id: &mut *self.next_request_id,
+            llm: self.llm,
             in_method: true,
         }
     }
@@ -794,6 +925,71 @@ impl RuntimeMethodInvoker<'_> {
         let save_base = self.save_dir.unwrap_or(self.game_dir);
         let contents = &mut *self.contents;
         match call {
+            // ---------------- EM+EE Phase 5 drawing / queries
+            GDrawText { id, text, x, y } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let (x, y) = (coordinate(x)?, coordinate(y)?);
+                let image = contents.graphics(id).expect("created graphics");
+                let (name, size) = image.font.clone()
+                    .unwrap_or_else(|| (env.config.font_name.clone(), env.config.font_size));
+                let style = image.font_style;
+                let color = image.brush.unwrap_or(0xff00_0000 | env.config.fore_color.to_packed_i64() as u32);
+                let Some(font) = contents.fonts.resolve(&name) else { return Ok(0) };
+                if let Some(bitmap) = contents.graphics_mut(id).bitmap_mut() {
+                    emuera_content::draw_text(bitmap, &font, &text, x, y, size as f32, style, color);
+                }
+                Ok(1)
+            }
+            GDrawLine { id, x0, y0, x1, y1 } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let (x0, y0, x1, y1) = (coordinate(x0)?, coordinate(y0)?, coordinate(x1)?, coordinate(y1)?);
+                let image = contents.graphics_mut(id);
+                let (color, width) = image.pen.unwrap_or((0xff00_0000 | env.config.fore_color.to_packed_i64() as u32, 1));
+                let (dash, cap) = image.dash;
+                if let Some(bitmap) = image.bitmap_mut() {
+                    emuera_content::draw_line(bitmap, x0, y0, x1, y1, color, width, dash, cap);
+                }
+                Ok(1)
+            }
+            GDashStyle { id, style, cap } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                contents.graphics_mut(id).dash = (i32::try_from(style).unwrap_or(0), i32::try_from(cap).unwrap_or(0));
+                Ok(1)
+            }
+            GDrawGWithRotate { id, src_id, angle, x, y } => {
+                let (id, src_id) = (graphics_id(id)?, graphics_id(src_id)?);
+                let Some((w, h)) = graphics_size(contents, id) else { return Ok(0) };
+                let Some(src) = contents.graphics(src_id).and_then(|g| g.bitmap()).cloned() else { return Ok(0) };
+                let cx = x.map_or(f64::from(w) / 2.0, |v| v as f64);
+                let cy = y.map_or(f64::from(h) / 2.0, |v| v as f64);
+                if let Some(bitmap) = contents.graphics_mut(id).bitmap_mut() {
+                    emuera_content::draw_rotated(bitmap, &src, angle as f64, cx, cy);
+                }
+                Ok(1)
+            }
+            GGetFontSize { id } | GGetFontStyle { id } | GGetPen { id } | GGetPenWidth { id } | GGetBrush { id } => {
+                let id = graphics_id(id)?;
+                if graphics_size(contents, id).is_none() { return Ok(0) }
+                let image = contents.graphics(id).expect("created graphics");
+                let fore = 0xff00_0000 | env.config.fore_color.to_packed_i64() as u32;
+                let back = 0xff00_0000 | env.config.back_color.to_packed_i64() as u32;
+                Ok(match call {
+                    GGetFontSize { .. } => image.font.as_ref().map_or(0, |f| i64::from(f.1)),
+                    GGetFontStyle { .. } => i64::from(image.font_style),
+                    GGetPen { .. } => i64::from(image.pen.map_or(fore, |p| p.0)),
+                    GGetPenWidth { .. } => i64::from(image.pen.map_or(1, |p| p.1)),
+                    _ => i64::from(image.brush.unwrap_or(back)),
+                })
+            }
+            GTextSize { text, font, size, style, height } => {
+                let Some(font) = contents.fonts.resolve(&font) else { return Ok(0) };
+                let (w, h) = emuera_content::measure_text(&font, &text, size.clamp(1, 4096) as f32, (style & 0xF) as i32);
+                Ok(i64::from(if height { h } else { w }))
+            }
+            SpriteDisposeAll { include_csv } => Ok(contents.sprite_dispose_all(include_csv) as i64),
             GCreated { id } | GWidth { id } | GHeight { id } => {
                 let Some((w, h)) = graphics_size(contents, graphics_id(id)?) else { return Ok(0) };
                 Ok(match call { GWidth { .. } => i64::from(w), GHeight { .. } => i64::from(h), _ => 1 })
@@ -844,10 +1040,11 @@ impl RuntimeMethodInvoker<'_> {
                         image.g_set_color(color, x, y);
                     }
                     GSetBrush { argb: color, .. } => image.brush = Some(argb(color)?),
-                    GSetFont { name, size, .. } => {
+                    GSetFont { name, size, style, .. } => {
                         let Ok(size) = i32::try_from(size) else { return Ok(0) };
                         if size <= 0 { return Ok(0) }
                         image.font = Some((name, size));
+                        image.font_style = i32::try_from(style).unwrap_or(0) & 0xF;
                     }
                     GSetPen { argb: color, width, .. } => image.pen = Some((argb(color)?, coordinate(width)?)),
                     _ => unreachable!(),
@@ -862,7 +1059,7 @@ impl RuntimeMethodInvoker<'_> {
                     Some((w, h)) => graphics_rect(x, y, w, h)?,
                     None => Rect::new(coordinate(x)?, coordinate(y)?, w, h),
                 };
-                contents.draw_sprite(id, &name, dest, color_matrix.as_ref(), self.now_ms);
+                contents.draw_sprite(id, &name, dest, color_matrix.as_ref(), self.anime_start.elapsed().as_millis() as u64);
                 Ok(1)
             }
             GDrawG { id, src_id, dest_x, dest_y, dest_w, dest_h, src_x, src_y, src_w, src_h, color_matrix } => {
@@ -1052,6 +1249,39 @@ fn cbg_view(cbg: &CbgState, contents: &ContentStore) -> CbgViewSnapshot {
 }
 
 impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
+    fn graphics_font_name(&self, id: i64) -> String {
+        i32::try_from(id)
+            .ok()
+            .and_then(|id| self.contents.graphics(id))
+            .and_then(|g| g.font.as_ref().map(|f| f.0.clone()))
+            .unwrap_or_default()
+    }
+
+    fn function_kind(&self, name: &str, ignore_case: bool) -> i64 {
+        let label = self.program.find_label_by_name(name, ignore_case).map(|id| self.program.get_label(id));
+        match label.map(|l| l.method_return_type) {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(ValueType::Int)) => 2,
+            Some(Some(ValueType::Str)) => 3,
+        }
+    }
+
+    fn function_names(&self) -> &[String] {
+        self.program.sorted_function_names()
+    }
+
+    fn exe_dir(&self) -> Option<&Path> {
+        Some(self.game_dir)
+    }
+
+    fn doing_function(&self) -> String {
+        self.state
+            .current_frame()
+            .map(|fr| self.program.get_label(fr.current_label).name.clone())
+            .unwrap_or_default()
+    }
+
     fn call_graphics(
         &mut self,
         call: GraphicsCall,
@@ -1096,6 +1326,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
             ));
         }
 
+        let llm_queries = self.llm_queries;
         let mut exec = self.exec_env(env);
         let bound =
             bind_user_call_args(&mut exec, label, args).map_err(|e| attach_pos(e, pos.as_ref()))?;
@@ -1116,6 +1347,10 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         exec.state.set_current_line(saved_line);
         exec.state.method_return = saved_ret;
         exec.state.method_stack -= 1;
+        // A #FUNCTION can change exposed variables before the surrounding expression reads them.
+        if let Some(queries) = llm_queries {
+            *queries.borrow_mut() = LlmQueries::new(exec.llm);
+        }
         result
     }
 
@@ -1130,23 +1365,23 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
             let label = self.program.get_label(label_id);
-            let target = bound_ref(frame, label, env.idents, &key).ok_or_else(|| {
+            let target = bound_ref(frame, label, env.idents, key).ok_or_else(|| {
                 err_at(format!("参照型変数{name}は何も参照していません"), pos)
             })?;
             return ref_get(target, indices, env.vars, env.constant, self.state, self.program)
                 .map_err(|e| attach_pos(e, pos));
         }
         let r = if def.is_const {
-            slot_from_def(def).get(indices)
+            def_default_get(def, indices)
         } else if def.scope == UserDefScope::PrivateDynamic {
-            match frame.privates.get(&key) {
+            match frame.privates.get(key) {
                 Some(slot) => slot.get(indices),
-                None => slot_from_def(def).get(indices),
+                None => def_default_get(def, indices),
             }
         } else {
-            match self.state.static_privates.get(&(label_id, key.clone())) {
+            match self.state.static_privates.get(label_id, key) {
                 Some(slot) => slot.get(indices),
-                None => slot_from_def(def).get(indices),
+                None => def_default_get(def, indices),
             }
         };
         r.map_err(|e| attach_pos(e, pos))
@@ -1171,6 +1406,27 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         delta: i64,
         env: &mut EvalEnv<'_>,
     ) -> Result<i64, EmueraError> {
+        // 高速経路: 通常の DYNAMIC 整数プライベート変数 (FOR のカウンタ、`X += n` など) は
+        // スロットを直接 1 回で読み書きする (位置情報の複製と 2 度の名前解決を避ける)。
+        // STATIC (関数の #DIM の既定) も同様に、既存スロットがあれば直接更新する。
+        let fast_slot = match private_ctx(self.state, self.program, env.idents, name) {
+            Ok((_, label_id, key, def)) if !def.is_ref && !def.is_const => {
+                if def.scope == UserDefScope::PrivateDynamic {
+                    self.state.current_frame_mut().and_then(|frame| frame.privates.get_mut(key))
+                } else {
+                    self.state.static_privates.get_mut(label_id, key)
+                }
+            }
+            _ => None,
+        };
+        if let Some(slot) = fast_slot
+            && !slot.is_str
+        {
+            let off = slot.offset(indices).map_err(|e| attach_pos(e, env.position.as_ref()))?;
+            let next = slot.ints[off].wrapping_add(delta);
+            slot.ints[off] = next;
+            return Ok(next);
+        }
         let cur = {
             let r = EvalEnvRef {
                 config: env.config,
@@ -1199,14 +1455,14 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
             let label = self.program.get_label(label_id);
-            let target = bound_ref(frame, label, env.idents, &key).ok_or_else(|| {
+            let target = bound_ref(frame, label, env.idents, key).ok_or_else(|| {
                 err_at(format!("参照型変数{name}は何も参照していません"), pos)
             })?;
             return ref_lengths(target, env.vars, env.constant, self.state, self.program)
                 .map_err(|e| attach_pos(e, pos));
         }
         if def.scope == UserDefScope::PrivateDynamic
-            && let Some(slot) = frame.privates.get(&key)
+            && let Some(slot) = frame.privates.get(key)
         {
             return Ok(slot.lengths.clone());
         }
@@ -1472,10 +1728,9 @@ pub(crate) fn step_env(
     cache: &mut ArgCache,
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
-    let Some(frame) = env.state.current_frame() else {
+    if env.state.current_frame().is_none() {
         return Ok(StepResult::Continue);
-    };
-    let frame_name = frame.name.clone();
+    }
     let line_id = match env.state.current_line() {
         Some(l) if l.index < program.get_label(l.label).lines.len() => l,
         _ => {
@@ -1484,8 +1739,11 @@ pub(crate) fn step_env(
         }
     };
     let line = &program.get_label(line_id.label).lines[line_id.index];
-    let pos = line.position.clone();
-    env.console.emit_set_position(Some(pos.clone()), &frame_name);
+    // 性能: 位置と関数名は複製せず参照で渡す (毎ステップの確保を避ける)。
+    let pos = &line.position;
+    if let Some(frame) = env.state.current_frame() {
+        env.console.emit_set_position(Some(pos), &frame.name);
+    }
     let result = match &line.kind {
         // `$LABEL` line: nothing to do (`continue` in `runScriptProc`).
         LineKind::GotoLabel { .. } => shift(env),
@@ -1495,12 +1753,12 @@ pub(crate) fn step_env(
         } else {
             message.clone()
         })),
-        LineKind::Instruction(node) => match instruction_arg(env, cache, line_id, node, &pos) {
-            Ok(arg) => exec_instruction(env, line_id, node, arg, &pos),
+        LineKind::Instruction(node) => match instruction_arg(env, cache, line_id, node, pos) {
+            Ok(arg) => exec_instruction(env, line_id, node, arg, pos),
             Err(e) => Err(e),
         },
     };
-    result.map_err(|e| attach_pos(e, Some(&pos)))
+    result.map_err(|e| attach_pos(e, Some(pos)))
 }
 
 /// The parsed argument of `node`, building (and caching) it on first execution.
@@ -1796,7 +2054,8 @@ fn exec_instruction(
             exec_goto(env, line_id, node, arg, pos)
         }
         C::CALLEVENT => exec_call_event(env, line_id, node, arg),
-        C::CALLF | C::CALLFORMF => exec_callf(env, arg, pos),
+        C::CALLF | C::CALLFORMF => exec_callf(env, arg, pos, false),
+        C::TRYCALLF | C::TRYCALLFORMF => exec_callf(env, arg, pos, true),
 
         // ---------------- data lists ----------------
         C::PRINTDATA
@@ -1847,7 +2106,7 @@ fn exec_instruction(
         | C::TINPUT
         | C::TINPUTS
         | C::TONEINPUT
-        | C::TONEINPUTS => exec_input(env, code, arg, pos),
+        | C::TONEINPUTS | C::BINPUT | C::BINPUTS | C::ONEBINPUT | C::ONEBINPUTS | C::INPUTANY => exec_input(env, code, arg, pos),
         C::INPUTMOUSEKEY => {
             let time = match arg {
                 InstructionArg::OptInt(Some(e)) => ev_int(env, pos, e)?,
@@ -1887,7 +2146,7 @@ fn exec_instruction(
         }
 
         // ---------------- system / save / load ----------------
-        C::BEGIN => {
+        C::BEGIN | C::FORCE_BEGIN => {
             let keyword = match arg {
                 InstructionArg::RawStr(s) => {
                     let trimmed = s.trim();
@@ -1899,12 +2158,20 @@ fn exec_instruction(
                 }
                 _ => String::new(),
             };
-            env.state.set_begin_keyword(&keyword)?;
+            // EM+EE (v55/v56 binaries) runs plain BEGIN as `SetBegin(keyword, force: true)`,
+            // so e.g. erablue's `@SHOW_SHOP` → `CALL TRAIN_MAIN` → `BEGIN ABLUP` works there.
+            // Emuera.NET (VVII) and 1824 keep the `__CAN_BEGIN__` state check.
+            if code == C::FORCE_BEGIN || !env.config.emuera_net_vvii {
+                env.state.force_begin_keyword(&keyword)?;
+            } else {
+                env.state.set_begin_keyword(&keyword)?;
+            }
             do_return(env, 0);
             env.console.emit_reset_style();
             Ok(StepResult::Continue)
         }
-        C::QUIT => {
+        C::QUIT | C::FORCE_QUIT | C::QUIT_AND_RESTART | C::FORCE_QUIT_AND_RESTART => {
+            env.state.restart_requested = matches!(code, C::QUIT_AND_RESTART | C::FORCE_QUIT_AND_RESTART);
             shift(env)?;
             Ok(StepResult::Quit)
         }
@@ -1957,7 +2224,12 @@ fn exec_instruction(
             }
             let base = env.save_base_dir().to_path_buf();
             match save_load::save_to(&base, slot, &desc, env.config, env.constant, env.vars) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if env.idents.llm_enabled() {
+                        let path = save_load::save_file_path(&base, env.config, slot)?;
+                        env.llm.save_memory(&path);
+                    }
+                }
                 Err(e @ EmueraError::NotImpl { .. }) => return Err(e),
                 Err(_) => {
                     env.console
@@ -1996,6 +2268,7 @@ fn exec_instruction(
                 env.idents,
                 env.vars,
             )?;
+            env.llm.load_memory(&save_load::save_file_path(&base, env.config, slot)?, env.idents.llm_enabled());
             env.state.reset_static_privates();
             env.state.clear_function_list();
             env.state.set_current_line(None);
@@ -2010,27 +2283,32 @@ fn exec_instruction(
             let slot = to_u32_arg(ev_int(env, pos, e)?, "DELDATA", 1)?;
             let base = env.save_base_dir().to_path_buf();
             save_load::del_data(&base, slot, env.config)?;
+            if env.idents.llm_enabled() {
+                LlmMemoryStore::remove_for_sav(&save_load::save_file_path(&base, env.config, slot)?)?;
+            }
             shift(env)
         }
         C::SAVEGLOBAL => {
             let base = env.save_base_dir().to_path_buf();
-            save_load::save_global(&base, env.config, env.vars)?;
+            save_load::save_global(&base, env.config, env.constant, env.vars)?;
             shift(env)
         }
         C::LOADGLOBAL => {
             let base = env.save_base_dir().to_path_buf();
-            let ok = save_load::load_global(&base, env.config, env.idents, env.vars)?;
+            let ok = save_load::load_global(&base, env.config, env.constant, env.idents, env.vars)?;
             env.vars.set_result(i64::from(ok));
             shift(env)
         }
         C::RESETDATA => {
+            env.llm.clear_transient();
+            env.llm.memory = LlmMemoryStore::default();
             env.vars.reset_data(env.constant, env.replace);
             env.state.reset_static_privates();
             env.console.emit_reset_style();
             shift(env)
         }
         C::RESETGLOBAL => {
-            env.vars.reset_global();
+            env.vars.reset_global_with_ext(env.constant);
             shift(env)
         }
         C::SAVECHARA => {
@@ -2203,6 +2481,10 @@ fn exec_instruction(
                 StepResult::Await { ms } => {
                     shift(env)?;
                     Ok(StepResult::Await { ms })
+                }
+                StepResult::AwaitAsync(req) => {
+                    shift(env)?;
+                    Ok(StepResult::AwaitAsync(req))
                 }
                 StepResult::Quit => Ok(StepResult::Quit),
             }
@@ -2377,7 +2659,14 @@ fn exec_loop_head(
             end,
             step,
         } => (var.clone(), Some(start), end, step.as_ref()),
-        InstructionArg::Int(end) => (count_var(), None, end, None),
+        InstructionArg::Int(end) => {
+            if node.code == FunctionCode::REPEAT && env.idents.is_forbidden_var(VariableCode::COUNT) {
+                return Err(EmueraError::code(
+                    "呼び出された変数\"COUNT\"は設定により使用が禁止されています",
+                ));
+            }
+            (count_var(), None, end, None)
+        }
         _ => return Err(missing_link(node.code)),
     };
     let (counter, end, step) = env.with_eval_ctx(Some(pos.clone()), |ctx| {
@@ -2426,25 +2715,29 @@ fn advance_loop(
     head: usize,
     pos: &ScriptPosition,
 ) -> Result<Option<bool>, EmueraError> {
-    let Some(st) = env
+    // NEXT/REND は毎周回ここを通るため、LoopRuntimeState (VariableRef を含む) を clone せず
+    // 一時的に取り出して使い、終わったら戻す。
+    let Some(mut st) = env
         .state
-        .current_frame()
-        .and_then(|f| f.loop_states.get(&head))
-        .cloned()
+        .current_frame_mut()
+        .and_then(|f| f.loop_states.remove(&head))
     else {
         return Ok(None);
     };
-    let counter =
-        env.with_eval_ctx(Some(pos.clone()), |ctx| plus_var_int(&st.var, st.step, ctx))?;
-    let cont = loop_continues(st.step, st.end, counter);
-    if let Some(frame) = env.state.current_frame_mut() {
-        if cont {
-            if let Some(s) = frame.loop_states.get_mut(&head) {
-                s.counter = counter;
+    let counter = env.with_eval_ctx(Some(pos.clone()), |ctx| plus_var_int(&st.var, st.step, ctx));
+    let counter = match counter {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(frame) = env.state.current_frame_mut() {
+                frame.loop_states.insert(head, st);
             }
-        } else {
-            frame.loop_states.remove(&head);
+            return Err(e);
         }
+    };
+    let cont = loop_continues(st.step, st.end, counter);
+    if cont && let Some(frame) = env.state.current_frame_mut() {
+        st.counter = counter;
+        frame.loop_states.insert(head, st);
     }
     Ok(Some(cont))
 }
@@ -2625,6 +2918,16 @@ fn bind_user_call_args(
     Ok(out)
 }
 
+/// 未確保スロットの読み出し: 定義の初期値をそのまま返す ([`slot_from_def`] で配列全体を作って捨てない)。
+fn def_default_get(def: &UserDefinedVarDef, indices: &[i64]) -> Result<Value, EmueraError> {
+    let off = PrivateSlot::offset_for(&def.lengths, indices)?;
+    Ok(if def.is_str {
+        Value::Str(def.default_str.get(off).cloned().unwrap_or_default())
+    } else {
+        Value::Int(def.default_int.get(off).copied().unwrap_or(0))
+    })
+}
+
 fn slot_from_def(def: &UserDefinedVarDef) -> PrivateSlot {
     let mut slot = PrivateSlot::new(def.is_str, def.lengths.clone());
     if def.is_str {
@@ -2712,7 +3015,7 @@ fn run_method(
     let mut frame = CallFrame::new_call(label.name.clone(), id, label.key.clone(), return_line);
     frame.is_method = true;
     enter_frame(exec, frame, bound)?;
-    let mut cache = ArgCache::new();
+    let mut cache = ArgCache::default();
     while exec.state.function_count() > exec.state.current_min {
         match step_env(exec, &mut cache)? {
             StepResult::Continue => {}
@@ -3167,6 +3470,7 @@ fn exec_callf(
     env: &mut ExecEnv<'_>,
     arg: &InstructionArg,
     pos: &ScriptPosition,
+    try_call: bool,
 ) -> Result<StepResult, EmueraError> {
     let InstructionArg::Call { name, args, .. } = arg else {
         return Err(missing_link(FunctionCode::CALLF));
@@ -3192,6 +3496,9 @@ fn exec_callf(
             args: args.clone(),
             return_type: id.return_type(),
         }
+    } else if try_call {
+        // EM+EE TRYCALLF / TRYCALLFORMF: a missing function is silently skipped.
+        return shift(env);
     } else {
         return Err(EmueraError::code(format!("式中関数\"@{fname}\"が見つかりません")));
     };
@@ -3472,6 +3779,34 @@ fn input_skip_check(env: &mut ExecEnv<'_>) -> Result<bool, EmueraError> {
     Ok(true)
 }
 
+fn store_input_default(vars: &mut VariableData, index: usize, value: Value) {
+    match value {
+        Value::Int(value) => {
+            if let Some(slot) = vars.int_1d_mut(VariableCode::RESULT).get_mut(index) {
+                *slot = value;
+            }
+        }
+        Value::Str(value) => {
+            if let Some(slot) = vars.str_1d_mut(VariableCode::RESULTS).get_mut(index) {
+                *slot = Some(value);
+            }
+        }
+    }
+}
+
+pub(crate) fn store_mouse_input(vars: &mut VariableData, mouse_button: i64, modifiers: i64) {
+    if mouse_button != 0 {
+        let result = vars.int_1d_mut(VariableCode::RESULT);
+        for (slot, value) in result.iter_mut().skip(1).zip([mouse_button, modifiers]) {
+            *slot = value;
+        }
+    }
+}
+
+fn input_flag(env: &mut ExecEnv<'_>, pos: &ScriptPosition, expr: Option<&Expr>) -> Result<bool, EmueraError> {
+    Ok(expr.map(|expr| ev_int(env, pos, expr)).transpose()?.unwrap_or(0) != 0)
+}
+
 fn exec_input(
     env: &mut ExecEnv<'_>,
     code: FunctionCode,
@@ -3482,39 +3817,72 @@ fn exec_input(
     if input_skip_check(env)? {
         return shift(env);
     }
+    if code == C::INPUTANY {
+        let req = env.new_request(InputType::AnyValue);
+        return env.request_script_input(req, PendingScriptInput::InputAny);
+    }
+    let button = matches!(code, C::BINPUT | C::BINPUTS | C::ONEBINPUT | C::ONEBINPUTS);
+    if let InstructionArg::Input { default_val, mouse, can_skip, is_str } = arg {
+        if button && let ExecConsole::Runtime(console) = &mut env.console {
+            console.flush_pending_line();
+        }
+        let mouse = input_flag(env, pos, mouse.as_ref())?;
+        let skip = input_flag(env, pos, can_skip.as_ref())? && env.console.messkip();
+        let one = matches!(code, C::ONEINPUT | C::ONEINPUTS | C::ONEBINPUT | C::ONEBINPUTS);
+        let default = default_val.as_ref().map(|expr| {
+            if *is_str {
+                let value = ev_str(env, pos, expr)?;
+                Ok::<_, EmueraError>(Value::Str(if one { value.chars().take(1).collect() } else { value }))
+            } else {
+                let value = ev_int(env, pos, expr)?;
+                Ok(Value::Int(if one && value > 9 { first_digit(value) } else { value }))
+            }
+        }).transpose()?;
+        let no_buttons = button && !skip && match &env.console {
+            ExecConsole::Runtime(console) => !console.has_active_button(!*is_str),
+            ExecConsole::Query(_) => true,
+        };
+        if skip || no_buttons {
+            let value = match default {
+                Some(value) => value,
+                None if button => return Err(EmueraError::code(format!(
+                    "{}: {}", code.canonical_name(),
+                    if skip { "スキップするにはデフォルト値が必要です" } else { "選択可能なボタンが存在しません" }
+                ))),
+                None if *is_str => Value::Str(String::new()),
+                None => Value::Int(0),
+            };
+            if skip && mouse {
+                store_input_default(env.vars, 1, value.clone());
+            }
+            if button || !mouse {
+                store_input_default(env.vars, 0, value);
+            }
+            return shift(env);
+        }
+        let (input_type, kind) = match (button, is_str) {
+            (true, true) => (InputType::StrButton, PendingScriptInput::BInputStr { mouse }),
+            (true, false) => (InputType::IntButton, PendingScriptInput::BInputInt { mouse }),
+            (false, true) => (InputType::StrValue, PendingScriptInput::InputStr { mouse }),
+            (false, false) => (InputType::IntValue, PendingScriptInput::InputInt { mouse }),
+        };
+        let mut req = env.new_request(input_type);
+        req.one_input = one;
+        req.mouse_input = mouse;
+        match default {
+            Some(Value::Str(value)) if button || !one || !value.is_empty() => {
+                req.has_def_value = true;
+                req.def_str_value = value;
+            }
+            Some(Value::Int(value)) if button || !one || value >= 0 => {
+                req.has_def_value = true;
+                req.def_int_value = value;
+            }
+            _ => {}
+        }
+        return env.request_script_input(req, kind);
+    }
     match (code, arg) {
-        (C::INPUT | C::ONEINPUT, InstructionArg::Input { default_val, .. }) => {
-            let one = code == C::ONEINPUT;
-            let mut req = env.new_request(InputType::IntValue);
-            req.one_input = one;
-            if let Some(e) = default_val {
-                let mut def = ev_int(env, pos, e)?;
-                if one && def > 9 {
-                    def = first_digit(def);
-                }
-                if !one || def >= 0 {
-                    req.has_def_value = true;
-                    req.def_int_value = def;
-                }
-            }
-            env.request_script_input(req, PendingScriptInput::InputInt)
-        }
-        (C::INPUTS | C::ONEINPUTS, InstructionArg::Input { default_val, .. }) => {
-            let one = code == C::ONEINPUTS;
-            let mut req = env.new_request(InputType::StrValue);
-            req.one_input = one;
-            if let Some(e) = default_val {
-                let mut def = ev_str(env, pos, e)?;
-                if one {
-                    def = def.chars().take(1).collect();
-                }
-                if !one || !def.is_empty() {
-                    req.has_def_value = true;
-                    req.def_str_value = def;
-                }
-            }
-            env.request_script_input(req, PendingScriptInput::InputStr)
-        }
         (
             C::TINPUT | C::TONEINPUT | C::TINPUTS | C::TONEINPUTS,
             InstructionArg::TInput {
@@ -3523,9 +3891,13 @@ fn exec_input(
                 disp_time,
                 timeout_msg,
                 is_str,
+                mouse,
+                can_skip,
             },
         ) => {
             let one = matches!(code, C::TONEINPUT | C::TONEINPUTS);
+            let mouse = input_flag(env, pos, mouse.as_ref())?;
+            let skip = input_flag(env, pos, can_skip.as_ref())? && env.console.messkip();
             let time = ev_int(env, pos, timeout)?;
             let disp = ev_int(env, pos, disp_time)?;
             let msg = match timeout_msg {
@@ -3537,8 +3909,13 @@ fn exec_input(
                 if one {
                     def = def.chars().take(1).collect();
                 }
+                if skip {
+                    store_input_default(env.vars, usize::from(mouse), Value::Str(def));
+                    return shift(env);
+                }
                 let mut req = env.new_request(InputType::StrValue);
                 req.one_input = one;
+                req.mouse_input = mouse;
                 req.has_def_value = true;
                 req.def_str_value = def.clone();
                 req.timelimit = time;
@@ -3549,6 +3926,7 @@ fn exec_input(
                     PendingScriptInput::TInputStr {
                         def,
                         timeout_msg: msg,
+                        mouse,
                     },
                 )
             } else {
@@ -3559,8 +3937,13 @@ fn exec_input(
                         def = first_digit(def);
                     }
                 }
+                if skip {
+                    store_input_default(env.vars, usize::from(mouse), Value::Int(def));
+                    return shift(env);
+                }
                 let mut req = env.new_request(InputType::IntValue);
                 req.one_input = one;
+                req.mouse_input = mouse;
                 req.has_def_value = true;
                 req.def_int_value = def;
                 req.timelimit = time;
@@ -3571,6 +3954,7 @@ fn exec_input(
                     PendingScriptInput::TInputInt {
                         def,
                         timeout_msg: msg,
+                        mouse,
                     },
                 )
             }
@@ -3608,22 +3992,29 @@ fn apply_script_input(
                 | FunctionCode::ONEINPUTS
                 | FunctionCode::TONEINPUT
                 | FunctionCode::TONEINPUTS
+                | FunctionCode::ONEBINPUT
+                | FunctionCode::ONEBINPUTS
         )
     );
     let timed_out = resp == InputResponse::Timeout;
+    let mouse = match &resp {
+        InputResponse::IntMouse { mouse_button, modifiers, .. }
+        | InputResponse::StrMouse { mouse_button, modifiers, .. } => (*mouse_button, *modifiers),
+        _ => (0, 0),
+    };
     match kind {
         PendingScriptInput::Wait => {
             env.console.emit_set_is_timeout(timed_out);
         }
-        PendingScriptInput::InputInt | PendingScriptInput::TInputInt { .. } => {
+        PendingScriptInput::InputInt { .. } | PendingScriptInput::TInputInt { .. } | PendingScriptInput::BInputInt { .. } => {
             let mut value = match (&kind, resp) {
-                (PendingScriptInput::TInputInt { def, timeout_msg }, InputResponse::Timeout) => {
+                (PendingScriptInput::TInputInt { def, timeout_msg, .. }, InputResponse::Timeout) => {
                     if !timeout_msg.is_empty() {
                         env.console.emit_print_single_line(timeout_msg);
                     }
                     *def
                 }
-                (_, InputResponse::Int(v)) => v,
+                (_, InputResponse::Int(v) | InputResponse::IntMouse { value: v, .. }) => v,
                 (_, InputResponse::Str(s)) => s.trim().parse::<i64>().map_err(|_| {
                     EmueraError::code(format!("整数の入力が必要ですが\"{s}\"が入力されました"))
                 })?,
@@ -3638,18 +4029,19 @@ fn apply_script_input(
             }
             env.console.emit_set_is_timeout(timed_out);
             env.vars.set_result(value);
+            store_mouse_input(env.vars, mouse.0, mouse.1);
             env.console.emit_print(&value.to_string());
             env.console.emit_new_line();
         }
-        PendingScriptInput::InputStr | PendingScriptInput::TInputStr { .. } => {
+        PendingScriptInput::InputStr { .. } | PendingScriptInput::TInputStr { .. } | PendingScriptInput::BInputStr { .. } => {
             let mut value = match (&kind, resp) {
-                (PendingScriptInput::TInputStr { def, timeout_msg }, InputResponse::Timeout) => {
+                (PendingScriptInput::TInputStr { def, timeout_msg, .. }, InputResponse::Timeout) => {
                     if !timeout_msg.is_empty() {
                         env.console.emit_print_single_line(timeout_msg);
                     }
                     def.clone()
                 }
-                (_, InputResponse::Str(s)) => s,
+                (_, InputResponse::Str(s) | InputResponse::StrMouse { value: s, .. }) => s,
                 (_, InputResponse::Int(v)) => v.to_string(),
                 (_, _) => String::new(),
             };
@@ -3660,6 +4052,26 @@ fn apply_script_input(
             env.console.emit_print(&value);
             env.console.emit_new_line();
             env.vars.set_results(value);
+            store_mouse_input(env.vars, mouse.0, mouse.1);
+        }
+        PendingScriptInput::InputAny => {
+            let text = match resp {
+                InputResponse::Int(value) | InputResponse::IntMouse { value, .. } => {
+                    env.vars.set_result(value);
+                    value.to_string()
+                }
+                InputResponse::Str(value) | InputResponse::StrMouse { value, .. } => {
+                    if let Ok(number) = value.trim().parse::<i64>() {
+                        env.vars.set_result(number);
+                    } else {
+                        env.vars.set_results(value.clone());
+                    }
+                    value
+                }
+                _ => return Err(EmueraError::code("Invalid INPUTANY response")),
+            };
+            env.console.emit_print(&text);
+            env.console.emit_new_line();
         }
         PendingScriptInput::MouseKey => {
             let values = match resp {
@@ -3669,9 +4081,16 @@ fn apply_script_input(
                     result2,
                     result3,
                     result4,
-                } => [result0, result1, result2, result3, result4],
+                    result5,
+                    results,
+                } => {
+                    if let Some(value) = results {
+                        env.vars.set_results(value);
+                    }
+                    [result0, result1, result2, result3, result4, result5]
+                }
                 // `endTimer`: a primitive wait that timed out reports type 4.
-                InputResponse::Timeout => [4, 0, 0, 0, 0],
+                InputResponse::Timeout => [4, 0, 0, 0, 0, 0],
                 other => {
                     return Err(EmueraError::code(format!(
                         "INPUTMOUSEKEYに対して不正な入力({other:?})が与えられました"
@@ -3695,13 +4114,14 @@ fn find_private<'p>(
     idents: &IdentifierDictionary,
     label: LabelId,
     name: &str,
-) -> Option<(String, &'p UserDefinedVarDef)> {
+) -> Option<(&'p str, &'p UserDefinedVarDef)> {
+    // 性能: 変数アクセスのたびに呼ばれるため、まず生の名前で引き (キーは正規化済みで冪等なので
+    // 一致すれば同じ変数)、外れた時だけ正規化した名前を作る。キーは定義表から借用する。
     let defs = &program.get_label(label).private_vars;
-    let key = idents.norm_var(name);
-    if let Some(d) = defs.get(&key) {
-        return Some((key, d));
+    if let Some((k, d)) = defs.get_key_value(name) {
+        return Some((k.as_str(), d));
     }
-    defs.get(name).map(|d| (name.to_string(), d))
+    defs.get_key_value(idents.norm_var(name).as_str()).map(|(k, d)| (k.as_str(), d))
 }
 
 /// Target a `REF` private is bound to in `frame` (`REF` statement or `REF` parameter).
@@ -3732,7 +4152,7 @@ fn private_ctx<'s, 'p>(
     program: &'p Program,
     idents: &IdentifierDictionary,
     name: &str,
-) -> Result<(&'s CallFrame, LabelId, String, &'p UserDefinedVarDef), EmueraError> {
+) -> Result<(&'s CallFrame, LabelId, &'p str, &'p UserDefinedVarDef), EmueraError> {
     let frame = state.current_frame().ok_or_else(|| {
         EmueraError::code(format!(
             "実行中の関数が存在しないためプライベート変数{name}を参照できません"
@@ -3765,7 +4185,7 @@ fn set_private_impl(
     if def.is_ref {
         let target = {
             let frame = state.current_frame().expect("checked by private_ctx");
-            bound_ref(frame, program.get_label(label_id), env.idents, &key)
+            bound_ref(frame, program.get_label(label_id), env.idents, key)
                 .cloned()
                 .ok_or_else(|| EmueraError::code(format!("参照型変数{name}は何も参照していません")))?
         };
@@ -3773,16 +4193,18 @@ fn set_private_impl(
     }
     if def.scope == UserDefScope::PrivateDynamic {
         let frame = state.current_frame_mut().expect("checked by private_ctx");
+        if let Some(slot) = frame.privates.get_mut(key) {
+            return slot.set(indices, value);
+        }
         frame
             .privates
-            .entry(key)
+            .entry(key.to_owned())
             .or_insert_with(|| slot_from_def(def))
             .set(indices, value)
     } else {
         state
             .static_privates
-            .entry((label_id, key))
-            .or_insert_with(|| slot_from_def(def))
+            .get_or_insert_with(label_id, key, || slot_from_def(def))
             .set(indices, value)
     }
 }
@@ -3832,7 +4254,7 @@ fn resolve_ref_core(
         VarTarget::UserPrivate(name) => {
             let (frame, label_id, key, def) = private_ctx(state, program, idents, name)?;
             if def.is_ref {
-                bound_ref(frame, program.get_label(label_id), idents, &key)
+                bound_ref(frame, program.get_label(label_id), idents, key)
                     .cloned()
                     .ok_or_else(|| {
                         EmueraError::code(format!("参照型変数{name}は何も参照していません"))
@@ -3840,12 +4262,12 @@ fn resolve_ref_core(
             } else if def.scope == UserDefScope::PrivateDynamic && !def.is_const {
                 ResolvedRefTarget::UserPrivate {
                     frame_depth: state.frames().len() - 1,
-                    name: key,
+                    name: key.to_owned(),
                 }
             } else {
                 ResolvedRefTarget::StaticPrivate {
                     label: label_id,
-                    name: key,
+                    name: key.to_owned(),
                 }
             }
         }
@@ -4089,13 +4511,13 @@ fn ref_get(
             })
         }
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            match state.static_privates.get(&(*label, name.clone())) {
+            match state.static_privates.get(*label, name) {
                 Some(slot) => slot.get(indices),
                 None => {
                     let def = program.get_label(*label).private_vars.get(name).ok_or_else(|| {
                         EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
                     })?;
-                    slot_from_def(def).get(indices)
+                    def_default_get(def, indices)
                 }
             }
         }
@@ -4335,8 +4757,7 @@ fn ref_set(
             })?;
             state
                 .static_privates
-                .entry((*label, name.clone()))
-                .or_insert_with(|| slot_from_def(def))
+                .get_or_insert_with(*label, name, || slot_from_def(def))
                 .set(indices, value)
         }
         ResolvedRefTarget::UserPrivate { frame_depth, name } => state
@@ -4426,7 +4847,7 @@ fn ref_lengths(
             .map(|d| d.lengths.clone())
             .ok_or_else(|| EmueraError::exe("未登録キャラ変数")),
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            if let Some(slot) = state.static_privates.get(&(*label, name.clone())) {
+            if let Some(slot) = state.static_privates.get(*label, name) {
                 return Ok(slot.lengths.clone());
             }
             program
@@ -4457,6 +4878,7 @@ mod phase7_tests {
         let constant = ConstantData::default();
         let replace = ReplaceConfig::default();
         RuntimeGame {
+            setting: emuera_core::SettingJson::default(),
             contents: ContentStore::default(),
             var_data: VariableData::new(GameBase::default(), &constant, &replace),
             idents: IdentifierDictionary::new(&config, &constant),
@@ -4483,6 +4905,34 @@ mod phase7_tests {
             let expr = parse_expression_str(src, &mut parse)?;
             eval_int(&expr, ctx)
         })
+    }
+
+    #[test]
+    fn phase3_table_commands_preserve_auxiliary_results() {
+        let mut process = Process::new(game(), Box::new(HeadlessConsole::new()));
+        let execute = |process: &mut Process, code, text| {
+            let arg = process.with_eval_ctx(|ctx| emuera_script::build_instruction_arg(code, text, ctx, false))?;
+            exec_ops::exec_non_flow_instruction(&mut process.exec_env(), code, &arg)?;
+            Ok::<_, EmueraError>(())
+        };
+        let options = FunctionCode::DT_COLUMN_OPTIONS;
+        let method = FunctionCode::Method;
+        execute(&mut process, options, r#""missing","n",DEFAULT,4"#).unwrap();
+        assert_eq!(eval(&mut process, "RESULT:0").unwrap(), 0);
+        execute(&mut process, method, r#"DT_CREATE "t""#).unwrap();
+        execute(&mut process, method, r#"DT_COLUMN_ADD "t","n","int16",0"#).unwrap();
+        assert!(execute(&mut process, options, r#""t","id",DEFAULT,5"#).unwrap_err()
+            .to_string().contains("DTCanNotEditIdColumn"));
+        assert!(execute(&mut process, options, r#""t","n",DEFAULT,"bad""#).is_err());
+        execute(&mut process, options, r#""t","n",DEFAULT,42"#).unwrap();
+        execute(&mut process, method, r#"DT_ROW_ADD "t""#).unwrap();
+        let row = eval(&mut process, "RESULT:0").unwrap();
+        execute(&mut process, method, r#"DT_SELECT "t","n = 42""#).unwrap();
+        assert_eq!(eval(&mut process, "RESULT:0").unwrap(), 1);
+        assert_eq!(eval(&mut process, "RESULT:1").unwrap(), row);
+        execute(&mut process, method, r#"DT_TOXML "t""#).unwrap();
+        assert_eq!(eval(&mut process, r#"DT_FROMXML("copy",RESULTS:1,RESULTS:0)"#).unwrap(), 1);
+        assert_eq!(eval(&mut process, r#"DT_CELL_GET("copy",0,"n")"#).unwrap(), 42);
     }
 
     #[test]

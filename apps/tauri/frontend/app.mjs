@@ -4,9 +4,17 @@
 import {
   createConsoleState, stateFromSnapshot, applyFrontendEvents, extractPlainLog,
   createLineRenderer, renderCbg, rgbCss, buttonInputText, cbgButtonTooltip,
+  renderBgImages, renderHtmlIsland,
 } from "./renderer.mjs";
 import { InputHistory, createMacroController, resolveMacroKey } from "./macros.mjs";
-import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog } from "./dialogs.mjs";
+import { createSoundPlayer } from "./sound.mjs";
+import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog, showLlmDialog, showRemoteConfirmDialog } from "./dialogs.mjs";
+import {
+  MAX_DIAGNOSTICS, LEVEL_LABEL, diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition,
+  waitChip, resolveAppShortcut, stepZoom, clampZoom, findMatches, relativeTime, isLoopbackUrl, isUnsafeForAiAuto, nextRequestId, callWithRemoteConfirm,
+} from "./ui.mjs";
+
+export { callWithRemoteConfirm };
 
 export function detectInvoke(g = globalThis) {
   const f = g.__TAURI_INTERNALS__?.invoke ?? g.__TAURI__?.core?.invoke;
@@ -41,12 +49,17 @@ export function firstCodePoint(s) {
   return cp ?? "";
 }
 
-export function createSessionController({ invoke, timers = defaultTimers(), onChange = () => {}, onNotify = () => {} }) {
+export function createSessionController({
+  invoke, timers = defaultTimers(), onChange = () => {}, onNotify = () => {}, onBeforeInput = () => {}, confirmRemote,
+}) {
   if (typeof invoke !== "function") throw new Error("invoke is required");
   const s = {
     snapshot: null,
     console: createConsoleState(),
     pending: null,
+    pending_async: null,
+    epoch: null,
+    asyncStreamText: "",
     assetBaseUrl: "http://emuera.localhost",
     assetVersion: 0,
     mesSkip: false,
@@ -56,7 +69,10 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     error: null,
     countdown: null, // { requestId, remainingMs, displayTime }
     history: new InputHistory(),
+    diagnostics: [], // [{ level, message, position, source }] — warnings + errors, newest last
+    recent: [], // launcher entries from get_recent_games
   };
+  let asyncWork = null;
   let continueTimer = null;
   let timeoutTimer = null;
   let countdownTimer = null;
@@ -114,8 +130,15 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     }
   }
 
+  function addDiagnostics(added) {
+    if (!added.length) return;
+    s.diagnostics = [...s.diagnostics, ...added].slice(-MAX_DIAGNOSTICS);
+    onNotify({ kind: "diagnostics", added: added.length });
+  }
+
   function fail(e) {
     s.error = String(e?.message ?? e);
+    addDiagnostics([errorDiagnostic(s.error)]);
     onNotify({ kind: "error", message: s.error });
     emit();
   }
@@ -123,6 +146,49 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
   function applyAssets(o) {
     if (o?.asset_version != null) s.assetVersion = o.asset_version;
     if (o?.asset_base_url) s.assetBaseUrl = o.asset_base_url;
+  }
+
+  function setPendingAsync(update) {
+    const pending = update.pending_async ?? null;
+    const epoch = update.epoch ?? s.epoch;
+    const changed = pending?.request_id !== s.pending_async?.request_id || epoch !== s.epoch;
+    s.epoch = epoch;
+    s.pending_async = pending;
+    if (!changed) return;
+    const previous = asyncWork;
+    if (previous) {
+      previous.abort.abort();
+      previous.cancelled = invoke("cancel_llm_request", { request_id: "async-" + previous.id }).catch(() => {});
+    }
+    asyncWork = null;
+    s.asyncStreamText = "";
+    if (!pending) return;
+
+    const work = { id: pending.request_id, epoch, abort: new AbortController() };
+    asyncWork = work;
+    work.done = Promise.resolve().then(async () => {
+      // A newer epoch can retain the same request. Let the previous resolver release its registration.
+      if (previous?.id === work.id) await Promise.all([previous.done, previous.cancelled]);
+      if (work.abort.signal.aborted) return;
+      const result = await callWithRemoteConfirm(
+        (args) => invoke("resolve_async_llm", args),
+        (allow_remote, confirm_token) => ({ request_id: work.id, allow_remote, ...(confirm_token && { confirm_token }) }),
+        { confirmRemote, signal: work.abort.signal },
+      );
+      if (asyncWork !== work || work.abort.signal.aborted) return;
+      if (result === null) {
+        await ctrl.cancelAsync("declined");
+      } else if (result.epoch === work.epoch && result.data) {
+        ctrl.applyBatch(result.data);
+      } else if (!result.needs_confirmation) {
+        await ctrl.init();
+      }
+    }).catch(async (error) => {
+      if (asyncWork === work && !work.abort.signal.aborted) {
+        fail(error);
+        await ctrl.init().catch(() => {});
+      }
+    });
   }
 
   function resetForSnapshot() {
@@ -134,7 +200,10 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
     return exclusive(async () => {
       s.busy = true;
       clearContinue();
-      try { return ctrl.applyBatch(await invoke(cmd, args)); }
+      try {
+        if (cmd.startsWith("submit_")) onBeforeInput();
+        return ctrl.applyBatch(await invoke(cmd, args));
+      }
       finally { s.busy = false; emit(); }
     });
   }
@@ -157,35 +226,81 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
   const ctrl = {
     state: s,
     get tickMs() { return Math.max(0, Math.round(timers.now() - t0)); },
-    get canInput() { return !!s.pending && !s.busy; },
+    get canInput() { return !!s.pending && !s.pending_async && !s.busy; },
+
+    async cancelAsync(reason = "user_cancel") {
+      const pending = s.pending_async;
+      if (!pending || asyncWork?.cancelling) return null;
+      const work = asyncWork;
+      if (work) {
+        work.cancelling = true;
+        work.abort.abort();
+      }
+      try {
+        const batch = await invoke("cancel_async_llm", { request_id: pending.request_id, reason });
+        if (asyncWork === work) return ctrl.applyBatch(batch);
+      } catch (error) {
+        if (asyncWork === work) {
+          if (work) work.cancelling = false;
+          // The server may have committed a result just before this cancellation arrived.
+          await ctrl.init();
+          if (asyncWork === work) fail(error);
+        }
+      }
+      return null;
+    },
+
+    onAsyncChunk({ request_id, delta_content, epoch } = {}) {
+      if (epoch !== s.epoch || request_id !== s.pending_async?.request_id
+          || !s.pending_async?.stream || asyncWork?.abort.signal.aborted || !delta_content) return false;
+      s.asyncStreamText += delta_content;
+      emit("async_chunk");
+      return true;
+    },
 
     applySnapshot(snap) {
+      if (snap.epoch != null && s.epoch != null && snap.epoch < s.epoch) return snap;
       resetForSnapshot();
       s.snapshot = snap;
       s.console = stateFromSnapshot(snap);
       s.pending = snap.pending_input ?? null;
+      s.aiInputSensitive = snap.ai_input_sensitive;
+      setPendingAsync(snap);
       s.quit = !!snap.quit;
       s.error = snap.error ?? null;
       s.cbgHit = -1;
       applyAssets(snap);
       t0 = timers.now();
       setAnime(snap.anime_timer_ms ?? 0);
-      if (snap.warnings?.length) onNotify({ kind: "warnings", warnings: snap.warnings });
+      // The snapshot carries the full list: replace (load / reboot start a fresh list).
+      s.diagnostics = diagnosticsFrom(snap.warnings, "load").slice(-MAX_DIAGNOSTICS);
+      if (snap.error) s.diagnostics.push(errorDiagnostic(snap.error));
+      if (s.diagnostics.length) onNotify({ kind: "diagnostics", added: s.diagnostics.length });
       armTimeout();
-      if (snap.running && !s.pending) scheduleContinue(0);
+      if (snap.running && !s.pending && !s.pending_async) scheduleContinue(0);
       emit();
       return snap;
     },
 
     /** Apply a StepBatch and schedule continuation. */
     applyBatch(batch) {
-      if (!batch) return batch;
+      if (!batch || (batch.epoch != null && s.epoch != null && batch.epoch < s.epoch)) return batch;
       applyAssets(batch);
       if (batch.events?.length) s.console = applyFrontendEvents(s.console, batch.events, maxLog());
+      // EM+EE PLAYSOUND / PLAYBGM...: side effects, handled by the DOM layer's sound player.
+      for (const ev of batch.events ?? []) {
+        if (ev && typeof ev === "object" && "Sound" in ev) onNotify({ kind: "sound", cmd: ev.Sound });
+      }
       if (batch.anime_timer_ms != null) s.console.animeTimerMs = batch.anime_timer_ms;
       if (s.console.animeTimerMs !== animeMs) setAnime(s.console.animeTimerMs);
       s.pending = batch.pending_input ?? null;
+      s.aiInputSensitive = batch.ai_input_sensitive;
+      setPendingAsync(batch);
       if (batch.rejected) onNotify({ kind: "rejected" });
+      const added = diagnosticsFrom(batch.warnings, "runtime");
+      // A rejected input's message (e.g. "数値を入力してください") is feedback, not a diagnostic.
+      if (batch.error && !batch.rejected) added.push(errorDiagnostic(batch.error));
+      addDiagnostics(added);
       if (batch.error) { s.error = batch.error; onNotify({ kind: "error", message: batch.error }); }
       if (batch.quit) { s.quit = true; clearContinue(); clearInputTimers(); onNotify({ kind: "quit" }); }
       else {
@@ -195,7 +310,7 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
           armTimeout();
         }
         if (batch.await_ms != null && batch.await_ms >= 0) scheduleContinue(batch.await_ms);
-        else if (batch.step_limit_reached && !s.pending) scheduleContinue(0);
+        else if (batch.step_limit_reached && !s.pending && !s.pending_async) scheduleContinue(0);
       }
       emit();
       return batch;
@@ -227,7 +342,7 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
 
     // ---- stepping (serialised)
     async submitText(text, { mesSkip = false, byMouse = false } = {}) {
-      if (!s.pending) return null;
+      if (!s.pending || s.pending_async) return null;
       s.history.push(text);
       const args = { text };
       if (mesSkip || s.mesSkip) args.mes_skip = true;
@@ -363,6 +478,22 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
       return null;
     },
 
+    clearDiagnostics() { s.diagnostics = []; emit("diagnostics"); },
+
+    // ---- launcher
+    async loadRecent() {
+      try { s.recent = (await invoke("get_recent_games", {})) ?? []; } catch { s.recent = []; }
+      emit("recent");
+      return s.recent;
+    },
+    async removeRecent(path) {
+      s.recent = (await invoke("remove_recent_game", { path })) ?? [];
+      emit("recent");
+      return s.recent;
+    },
+    /** Dropped path → game folder, or null when it is not a game. */
+    async resolveDroppedDir(path) { return invoke("resolve_game_dir", { path }); },
+
     plainLog() { return extractPlainLog(s.console.lines); },
     dispose() { clearContinue(); clearInputTimers(); setAnime(0); if (hostTimer != null) timers.clearTimeout(hostTimer); },
   };
@@ -381,24 +512,136 @@ export function createSessionController({ invoke, timers = defaultTimers(), onCh
 
 // ====================================================================== DOM wiring
 
-export function bootDom({ window: win = globalThis.window, invoke = detectInvoke(win), confirmFn } = {}) {
+/** `listen` from the global Tauri API (`app.withGlobalTauri`), or null outside Tauri. */
+export function detectListen(g = globalThis) {
+  const f = g.__TAURI__?.event?.listen;
+  return typeof f === "function" ? f.bind(g.__TAURI__.event) : null;
+}
+
+function canSendAutoSubtitle(config) {
+  if (config?.remote_policy === "allow_remote") return true;
+  const translateUrl = config?.profiles?.translate?.base_url;
+  return isLoopbackUrl(translateUrl ?? config?.base_url);
+}
+
+export function canAutoSubtitle(state, config) {
+  return !!(state.snapshot?.loaded && state.pending && !state.busy && !state.quit
+    && !isUnsafeForAiAuto(state.pending, state.aiInputSensitive) && config?.enabled
+    && canSendAutoSubtitle(config));
+}
+
+const ZOOM_STORAGE_KEY = "emuera.zoom";
+
+function choiceFilterBlock(state) {
+  if (!state.snapshot?.loaded) return "ゲームを開くと選択肢を絞り込めます。";
+  if (state.busy) return "ゲームの処理が終わるまでお待ちください。";
+  if (isUnsafeForAiAuto(state.pending, state.aiInputSensitive)) return "時間制限付き入力・待機中、またはマウス／キー入力待ちでは絞り込めません。";
+  return "";
+}
+
+function appendAiText(doc, parent, tag, text) {
+  const node = doc.createElement(tag);
+  node.textContent = text;
+  parent.appendChild(node);
+  return node;
+}
+
+function renderChoiceMatches(doc, output, data, input, focusInput) {
+  appendAiText(doc, output, "p", data.summary);
+  const list = appendAiText(doc, output, "ul", "");
+  for (const match of data.matches ?? []) {
+    const row = appendAiText(doc, list, "li", "");
+    appendAiText(doc, row, "strong", `${match.label} (${match.value})`);
+    appendAiText(doc, row, "p", match.reason);
+    const button = appendAiText(doc, row, "button", "入力欄にセット");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      input.value = String(match.value);
+      focusInput();
+    });
+  }
+}
+
+function renderSemanticHits(doc, output, data, result, selectHit) {
+  if (result.fallback_used === "keyword_ngram" || data.mode === "keyword_ngram") {
+    appendAiText(doc, output, "p", "キーワード検索（代替処理）");
+  }
+  if (!data.hits?.length) appendAiText(doc, output, "p", "0 件");
+  for (const hit of data.hits ?? []) {
+    const button = appendAiText(doc, output, "button", hit.preview);
+    button.type = "button";
+    button.addEventListener("click", () => selectHit(hit.line_index));
+  }
+}
+
+export function bootDom({ window: win = globalThis.window, invoke = detectInvoke(win), listen = detectListen(win), confirmFn } = {}) {
   const doc = win.document;
   const $ = (id) => doc.getElementById(id);
   const confirmUi = confirmFn ?? ((m) => (win.confirm ? win.confirm(m) : true));
   const root = doc.documentElement;
   if (!invoke) {
-    $("empty-state")?.classList.remove("hidden");
+    $("launcher")?.classList.remove("hidden");
     $("empty-msg") && ($("empty-msg").textContent = "Tauri バックエンドに接続できません (invoke が見つかりません)。");
     return null;
   }
 
   const viewportBox = $("viewport");
+  const stageFrame = $("stage-frame") ?? viewportBox;
+  const stage = $("stage");
   const viewport = $("console-viewport");
   const lines = $("lines");
   const input = $("input");
   const status = $("status");
   const countdownEl = $("countdown");
   const tooltipEl = $("tooltip");
+  const chipEl = $("wait-chip");
+  const chipLabel = doc.createElement("span");
+  const asyncCancelButton = doc.createElement("button");
+  asyncCancelButton.type = "button";
+  chipEl.replaceChildren(chipLabel);
+  const asyncStream = doc.createElement("div");
+  asyncStream.className = "line";
+  asyncStream.style.whiteSpace = "pre-wrap";
+  asyncStream.hidden = true;
+  viewport.append(asyncStream);
+  const launcher = $("launcher");
+  const diagPanel = $("diag-panel");
+  const diagBadge = $("diag-badge");
+  const searchBar = $("searchbar");
+  const searchInput = $("search-input");
+  const jumpBtn = $("jump-latest");
+  const zoomEl = $("zoom-indicator");
+  // VVII 版 Emuera.NET の absolute-lefttop / absolute-leftbottom の div は表示領域を原点に固定配置し、
+  // その行が画面内にある間だけ見せる (Emuera.NET は表示中の行の要素だけを描く)。
+  const clientDivRows = new WeakMap();
+  const syncClientRect = () => {
+    const r = viewport.getBoundingClientRect?.();
+    if (!r) return;
+    root.style.setProperty("--em-client-left", `${r.left}px`);
+    root.style.setProperty("--em-client-top", `${r.top}px`);
+    root.style.setProperty("--em-client-bottom", `${r.bottom}px`);
+  };
+  const clientDivObserver = win?.IntersectionObserver
+    ? new win.IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          // HTML_PRINT_ISLAND の行は表示領域の外 (常に表示)。
+          const visible = entry.isIntersecting || !viewport.contains(entry.target);
+          for (const el of clientDivRows.get(entry.target) ?? []) el.style.visibility = visible ? "" : "hidden";
+        }
+      }, { root: viewport })
+    : null;
+  if (win?.ResizeObserver) new win.ResizeObserver(syncClientRect).observe(viewport);
+  win?.addEventListener?.("resize", syncClientRect);
+  const trackClientDiv = (row, el) => {
+    syncClientRect();
+    if (!clientDivObserver) return;
+    const list = clientDivRows.get(row);
+    if (list) list.push(el);
+    else {
+      clientDivRows.set(row, [el]);
+      clientDivObserver.observe(row);
+    }
+  };
   let composing = false;
   let lastLength = 0;
   let renderer = null;
@@ -407,31 +650,403 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   let tipHide = null;
   let tipSource = null; // "button" | "cbg" | null
   let lastMouseClient = { x: 0, y: 0 };
+  let statusTimer = null;
+  let launcherOverlay = false; // launcher opened from the menu while a game is loaded
+  let recentFetched = false;
+  let loading = false;
+  let menuKey = "";
+  let zoom = 1;
+  let zoomTimer = null;
+  let searchHits = [];
+  let searchIdx = -1;
+  let semanticSearch = false;
 
   const macros = createMacroController(invoke);
-  const toast = (msg) => { status.textContent = msg; };
+  const sound = createSoundPlayer({
+    getAssetBaseUrl: () => ctrl.state.assetBaseUrl,
+    onLog: (msg) => console.warn(`[sound] ${msg}`),
+  });
+  const toast = (msg, ms = 6000) => {
+    status.textContent = msg;
+    win.clearTimeout(statusTimer);
+    if (ms > 0) statusTimer = win.setTimeout(() => { status.textContent = ""; }, ms);
+  };
 
   const ctrl = createSessionController({
     invoke,
-    onChange: (c, what) => render(what),
+    confirmRemote: ({ endpoint, preview }, signal) => showRemoteConfirmDialog({ doc, endpoint, preview, signal }),
+    onChange: (c, what) => {
+      render(what);
+      if (what === "state") syncAiState();
+    },
+    onBeforeInput: () => {
+      cancelAi("subtitle");
+      for (const [channel, request] of aiRequests) {
+        if (request.confirming) cancelAi(channel);
+      }
+      selectionChip.classList.add("hidden");
+    },
     onNotify: (n) => {
-      if (n.kind === "error") toast(`エラー: ${n.message}`);
-      else if (n.kind === "quit") toast("ゲームが終了しました");
-      else if (n.kind === "warnings") toast(`警告 ${n.warnings.length} 件`);
+      if (n.kind === "error") toast(`エラー: ${n.message}`, 10000);
+      else if (n.kind === "quit") { sound.stopAll(); toast("ゲームが終了しました", 0); }
+      else if (n.kind === "sound") sound.handle(n.cmd);
+      else if (n.kind === "diagnostics") { renderDiagnostics(); diagBadge.classList.add("pulse"); win.setTimeout(() => diagBadge.classList.remove("pulse"), 1200); }
     },
   });
 
-  const isBacklog = () => viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 2;
-  const updateBacklogClass = () => viewport.classList.toggle("is-backlog", isBacklog());
-  const snapBottom = () => { viewport.scrollTop = viewport.scrollHeight; updateBacklogClass(); };
-  const viewportCoords = (e) => {
-    const rect = viewportBox.getBoundingClientRect();
-    return {
-      x: Math.round(e.clientX - rect.left),
-      y: Math.round(e.clientY - rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
+  asyncCancelButton.addEventListener("click", () => ctrl.cancelAsync());
+
+  // ---------- AI assist
+  const drawer = $("ai-drawer");
+  const selectionChip = $("ai-selection-chip");
+  const tabButtons = [...drawer.querySelectorAll("[data-ai-tab]")];
+  const aiRequests = new Map();
+  const diagnosticControls = new WeakMap();
+  let selectedText = "";
+  let chipText = "";
+  let activeTab = "term";
+  let aiConfig = null;
+  let subtitleToggleVersion = 0;
+  let liveSubtitle = false;
+  let lastTranslatedLine = 0;
+  let lastSubtitleAttempt = null;
+  let aiSnapshot = null;
+  let bookmarkRead = 0;
+
+  function aiStatus(message) {
+    $("ai-status").textContent = message;
+    $("ai-cancel").disabled = aiRequests.size === 0;
+  }
+
+  function invokeAi(command, args, { signal, id = nextRequestId(command), automatic, request } = {}) {
+    const cancel = () => invoke("cancel_llm_request", { request_id: id }).catch(() => {});
+    signal?.addEventListener("abort", cancel, { once: true });
+    return callWithRemoteConfirm(
+      (payload) => invoke(command, payload),
+      (allow_remote, confirm_token) => ({ ...args, request_id: id, allow_remote, ...(confirm_token && { confirm_token }) }),
+      {
+        signal,
+        confirmRemote: automatic ? undefined : async ({ endpoint, preview }) => {
+          if (request) request.confirming = true;
+          try { return await showRemoteConfirmDialog({ doc, endpoint, preview, signal }); }
+          finally { if (request) request.confirming = false; }
+        },
+      },
+    ).finally(() => signal?.removeEventListener("abort", cancel));
+  }
+
+  function cancelAi(channel) {
+    const request = aiRequests.get(channel);
+    if (!request) return;
+    aiRequests.delete(channel);
+    request.abort.abort();
+    if (request.output) request.output.textContent = "中断しました";
+    aiStatus(aiRequests.size ? "実行中" : "中断しました");
+  }
+
+  async function runAi(channel, command, feature, args, { output, automatic, onData } = {}) {
+    cancelAi(channel);
+    const request = { id: nextRequestId(feature ?? command), feature, output, abort: new AbortController() };
+    aiRequests.set(channel, request);
+    if (output) output.textContent = "";
+    aiStatus("実行中");
+    let statusMessage = "完了";
+    try {
+      const result = await invokeAi(command, args, { signal: request.abort.signal, id: request.id, automatic, request });
+      if (request.abort.signal.aborted) return;
+      if (!result || result.cancelled || (request.epoch != null && result.epoch !== request.epoch)) {
+        statusMessage = "中断しました";
+        if (output) output.textContent = statusMessage;
+        return;
+      }
+      if (result.blocked_remote) throw new Error("ローカル限定設定により外部送信をブロックしました");
+      if (result.needs_confirmation) throw new Error("字幕の外部送信には設定画面での許可が必要です");
+      if (!result.ok) throw new Error(result.error ?? "AI リクエストに失敗しました");
+      onData?.(result.data, result);
+      if (result.fallback_used) statusMessage = "完了（代替処理）";
+    } catch (e) {
+      if (request.abort.signal.aborted) return;
+      statusMessage = "エラー";
+      const message = String(e?.message ?? e);
+      if (output) output.textContent = message;
+      toast(message);
+    } finally {
+      if (aiRequests.get(channel) === request) {
+        aiRequests.delete(channel);
+        aiStatus(aiRequests.size ? "実行中" : statusMessage);
+      }
+    }
+  }
+
+  function onAiStream({ request_id, feature, delta_content, epoch, done }) {
+    const request = [...aiRequests.values()].find((item) => item.id === request_id);
+    const streamFeature = feature === "translate_text" ? "translate" : feature;
+    if (!request?.output || streamFeature !== request.feature || request.done) return;
+    if (request.epoch != null && request.epoch !== epoch) return;
+    request.epoch = epoch;
+    if (delta_content) request.output.textContent += delta_content;
+    request.done = done;
+  }
+
+  function openAiTab(tab = activeTab) {
+    activeTab = tab;
+    drawer.classList.remove("hidden");
+    for (const button of tabButtons) {
+      const key = button.dataset.aiTab;
+      button.setAttribute("aria-pressed", String(tab === key));
+      $("ai-" + key).hidden = tab !== key;
+    }
+    if (tab === "story") refreshBookmarks();
+  }
+
+  function renderBookmarks(bookmarks) {
+    const summary = bookmarks?.rolling_summary ?? "";
+    $("ai-story-summary").textContent = summary || "あらすじはまだありません。";
+    $("ai-story-slots").replaceChildren(...Object.entries(bookmarks?.slots ?? {}).map(([key, slot]) => {
+      const item = doc.createElement("li");
+      item.className = "ai-result";
+      item.textContent = (slot.slot_key ?? key) + " " + (slot.summary ?? "");
+      return item;
+    }));
+    const banner = $("ai-launcher-bookmark");
+    banner.classList.toggle("hidden", !summary);
+    banner.textContent = summary ? (bookmarks.game_title || "あらすじ") + "\n" + summary : "";
+  }
+
+  async function refreshBookmarks() {
+    const read = ++bookmarkRead;
+    try {
+      const bookmarks = await invoke("get_story_bookmarks", {});
+      if (read === bookmarkRead) renderBookmarks(bookmarks);
+    } catch { /* Bookmark lookup must not block the launcher. */ }
+  }
+
+  function maybeTranslate() {
+    if (!liveSubtitle || !canAutoSubtitle(ctrl.state, aiConfig) || aiRequests.has("subtitle")) return;
+    const consoleState = ctrl.state.console;
+    const plainText = ctrl.plainLog();
+    const count = plainText ? plainText.split("\n").length : 0;
+    if (count < lastTranslatedLine) lastTranslatedLine = 0;
+    if (count <= lastTranslatedLine || lastSubtitleAttempt === consoleState.version) return;
+    const version = consoleState.version;
+    const output = $("ai-subtitle-result");
+    lastSubtitleAttempt = version;
+    runAi("subtitle", "translate_text", "translate", {
+      since_line: lastTranslatedLine, target_lang: "ja",
+    }, {
+      output, automatic: true,
+      onData: (data) => {
+        lastTranslatedLine = data.total_lines ?? count;
+        output.textContent = data.translated_text ?? "";
+      },
+    });
+  }
+
+  function syncChoiceFilter() {
+    const reason = choiceFilterBlock(ctrl.state);
+    $("ai-choice-filter").disabled = !!reason;
+    $("ai-choice-status").textContent = reason;
+  }
+
+  $("ai-choice-filter").addEventListener("click", () => {
+    syncChoiceFilter();
+    if (choiceFilterBlock(ctrl.state)) return;
+    const goal = $("ai-choice-goal").value.trim();
+    if (!goal) return;
+    const output = $("ai-choice-results");
+    return runAi("choices", "filter_choices", undefined, { goal }, {
+      output,
+      onData: (data) => renderChoiceMatches(doc, output, data, input, focusInput),
+    });
+  });
+
+  function syncAiState() {
+    const state = ctrl.state;
+    syncChoiceFilter();
+    if (choiceFilterBlock(state)) {
+      cancelAi("choices");
+      $("ai-choice-results").replaceChildren();
+    }
+    if (aiSnapshot !== state.snapshot) {
+      aiSnapshot = state.snapshot;
+      for (const channel of aiRequests.keys()) cancelAi(channel);
+      resetSemanticSearch();
+      $("ai-choice-results").replaceChildren();
+      lastTranslatedLine = 0;
+      lastSubtitleAttempt = null;
+      selectedText = "";
+      chipText = "";
+      $("ai-explain").disabled = $("ai-translate").disabled = true;
+      $("ai-story-update").disabled = !state.snapshot?.loaded;
+      $("ai-term-source").textContent = "ゲーム画面で文字を選択してください。";
+      $("ai-term-result").textContent = $("ai-subtitle-result").textContent = "";
+      selectionChip.classList.add("hidden");
+      renderBookmarks(null);
+      refreshBookmarks();
+    }
+    if (!canAutoSubtitle(state, aiConfig)) {
+      cancelAi("subtitle");
+    }
+    if (!state.pending || state.busy || isUnsafeForAiAuto(state.pending, state.aiInputSensitive)) {
+      selectionChip.classList.add("hidden");
+    }
+    maybeTranslate();
+  }
+
+  async function toggleSubtitle() {
+    liveSubtitle = !liveSubtitle;
+    const version = ++subtitleToggleVersion;
+    const button = $("ai-subtitle-toggle");
+    button.textContent = "リアルタイム字幕 " + (liveSubtitle ? "ON" : "OFF");
+    button.setAttribute("aria-pressed", String(liveSubtitle));
+    if (!liveSubtitle) { cancelAi("subtitle"); return; }
+    openAiTab("subtitle");
+    lastSubtitleAttempt = null;
+    aiConfig = null;
+    const config = await invoke("get_llm_config", {});
+    if (version !== subtitleToggleVersion) return;
+    aiConfig = config;
+    if (!aiConfig.enabled) toast("LLM 接続設定で AI を有効にしてください");
+    else if (!canSendAutoSubtitle(aiConfig)) toast("字幕の外部送信には設定画面での許可が必要です");
+    maybeTranslate();
+  }
+
+  function updateSelectionChip() {
+    selectionChip.classList.add("hidden");
+    if (ctrl.state.busy || isUnsafeForAiAuto(ctrl.state.pending, ctrl.state.aiInputSensitive)) return;
+    const selection = win.getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    if (!viewport.contains(range.commonAncestorContainer)) return;
+    const text = selection.toString().trim();
+    if (!text || text.length > 400) return;
+    chipText = text;
+    const rect = range.getBoundingClientRect();
+    selectionChip.classList.remove("hidden");
+    selectionChip.style.left = Math.max(4, Math.min(rect.left, win.innerWidth - selectionChip.offsetWidth - 4)) + "px";
+    selectionChip.style.top = Math.max(4, rect.top - selectionChip.offsetHeight - 5) + "px";
+  }
+
+  function explainSelection(translate = false) {
+    if (!selectedText) return;
+    const output = $("ai-term-result");
+    if (translate) {
+      runAi("term", "translate_text", "translate", { text_override: selectedText, target_lang: "ja" }, {
+        output, onData: (data) => { output.textContent = data.translated_text ?? ""; },
+      });
+    } else {
+      runAi("term", "explain_term", "explain_term", { selected_text: selectedText }, {
+        output, onData: (data) => { output.textContent = data.text ?? ""; },
+      });
+    }
+  }
+
+  viewportBox.addEventListener("mouseup", updateSelectionChip);
+  viewportBox.addEventListener("keyup", (e) => { if (e.key !== "Escape") updateSelectionChip(); });
+  const keepInputFocus = (e) => {
+    if (e.target.closest("button, summary") && doc.activeElement === input) e.preventDefault();
+  };
+  drawer.addEventListener("mousedown", keepInputFocus);
+  selectionChip.addEventListener("mousedown", (e) => e.preventDefault());
+  selectionChip.addEventListener("click", () => {
+    selectionChip.classList.add("hidden");
+    if (!chipText || isUnsafeForAiAuto(ctrl.state.pending, ctrl.state.aiInputSensitive)) return;
+    selectedText = chipText;
+    $("ai-term-source").textContent = selectedText;
+    $("ai-explain").disabled = $("ai-translate").disabled = false;
+    openAiTab("term");
+    explainSelection();
+  });
+  for (const button of tabButtons) button.addEventListener("click", () => openAiTab(button.dataset.aiTab));
+  $("ai-close").addEventListener("click", () => drawer.classList.add("hidden"));
+  $("ai-cancel").addEventListener("click", () => { for (const channel of aiRequests.keys()) cancelAi(channel); });
+  $("ai-explain").addEventListener("click", () => explainSelection());
+  $("ai-translate").addEventListener("click", () => explainSelection(true));
+  $("ai-subtitle-toggle").addEventListener("click", () => guarded(toggleSubtitle));
+  $("ai-story-update").addEventListener("click", () => runAi("story", "update_story_bookmark", null, {}, {
+    onData: (data) => { ++bookmarkRead; renderBookmarks(data); },
+  }));
+
+  function diagnosticAiControls(d) {
+    if (diagnosticControls.has(d)) return diagnosticControls.get(d);
+    const make = (tag, text) => {
+      const element = doc.createElement(tag);
+      element.textContent = text;
+      if (tag === "button") element.type = "button";
+      return element;
     };
+    const controls = make("div", "");
+    const explain = make("button", "AI 解説");
+    const cancel = make("button", "中断");
+    const copy = make("button", "パッチをコピー");
+    const card = make("details", "");
+    const result = make("div", "");
+    const feedback = make("p", "");
+    feedback.setAttribute("role", "status");
+    cancel.disabled = copy.disabled = card.hidden = true;
+    card.className = "ai-diag-result";
+    card.append(make("summary", "AI 解析 (推定)"), result, feedback, copy);
+    controls.append(explain, cancel, card);
+    controls.addEventListener("mousedown", keepInputFocus);
+    let patch = "";
+    explain.addEventListener("click", async () => {
+      explain.disabled = copy.disabled = true;
+      cancel.disabled = card.hidden = false;
+      card.open = true;
+      result.replaceChildren();
+      await runAi(d, "explain_diagnostic", "explain_diagnostic", {
+        level: d.level, message: d.message, position: d.position ?? null,
+      }, {
+        output: feedback,
+        onData: (data) => {
+          feedback.textContent = "";
+          patch = data.patch_snippet ?? "";
+          const snippet = make("pre", patch);
+          snippet.className = "ai-result";
+          result.append(
+            make("p", "概要 " + (data.summary ?? "")),
+            make("p", "原因 " + (data.root_cause ?? "")),
+            snippet,
+            make("p", "注意点 " + (Array.isArray(data.cautions) ? data.cautions.join(" / ") : (data.cautions ?? ""))),
+          );
+          copy.disabled = !patch;
+        },
+      });
+      explain.disabled = false;
+      cancel.disabled = true;
+    });
+    cancel.addEventListener("click", () => cancelAi(d));
+    copy.addEventListener("click", () => guarded(async () => {
+      await win.navigator.clipboard.writeText(patch);
+      toast("パッチをコピーしました", 3000);
+    }));
+    diagnosticControls.set(d, controls);
+    return controls;
+  }
+
+  // ---------- coordinates & scrolling (game pixels = CSS px inside the zoomed stage)
+  const isBacklog = () => viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 2;
+  const updateBacklogUi = () => {
+    const back = isBacklog();
+    viewport.classList.toggle("is-backlog", back);
+    jumpBtn.classList.toggle("hidden", !back || !ctrl.state.snapshot?.loaded);
+    if (!back) jumpBtn.classList.remove("has-new");
+  };
+  const snapBottom = () => { viewport.scrollTop = viewport.scrollHeight; updateBacklogUi(); };
+  const stageRect = () => stageFrame.getBoundingClientRect();
+  const viewportCoords = (e) => {
+    const rect = stageRect();
+    return {
+      x: Math.round((e.clientX - rect.left) / zoom),
+      y: Math.round((e.clientY - rect.top) / zoom),
+      width: Math.round(rect.width / zoom),
+      height: Math.round(rect.height / zoom),
+    };
+  };
+  const sendClientSize = () => {
+    if (!ctrl.state.snapshot?.loaded) return;
+    const rect = stageRect();
+    ctrl.updateHostInput({ client_width: Math.round(rect.width / zoom), client_height: Math.round(rect.height / zoom) });
   };
 
   function applyTheme(snap) {
@@ -442,7 +1057,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     set("--focus", rgbCss(snap.focus_color, "#ff0"));
     set("--log", rgbCss(snap.log_color, rgbCss(snap.fore_color, "#c0c0c0")));
     set("--window-x", `${snap.window_x ?? 760}px`);
-    if (snap.font_name) set("--font-family", `"${snap.font_name}", "MS Gothic", "Meiryo", monospace`);
+    if (snap.font_name) {
+      const safeFont = String(snap.font_name).replace(/["\\]/g, "");
+      if (safeFont) set("--font-family", `"${safeFont}", "MS Gothic", "Meiryo", monospace`);
+    }
     set("--font-size", `${snap.font_size ?? 18}px`);
     set("--line-height", `${snap.line_height ?? 19}px`);
   }
@@ -468,14 +1086,23 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     }, tip.delay_ms ?? 500);
   }
 
+  // ---------- render
   function render(what) {
     const st = ctrl.state;
     const snap = st.snapshot;
+    if (what === "recent") { renderLauncher(); if (st.recent.length) refreshBookmarks(); return; }
+    if (what === "diagnostics") { renderDiagnostics(); return; }
     if (!snap) return;
+    if (what === "async_chunk") {
+      const wasBottom = !isBacklog();
+      renderAsyncStream();
+      if (wasBottom) snapBottom();
+      return;
+    }
     const c = st.console;
-    $("empty-state").classList.toggle("hidden", !!snap.loaded);
-    $("menubar").classList.toggle("hidden", snap.use_menu === false);
-    $("menu-debug").classList.toggle("hidden", !snap.debug_mode);
+    doc.body.dataset.loaded = snap.loaded ? "1" : "0";
+    syncMenu(snap);
+    showLauncher(!snap.loaded || launcherOverlay);
     doc.title = c.title || snap.title || "Emuera";
     applyTheme(snap);
     if (what === "countdown") { renderCountdown(); return; }
@@ -486,7 +1113,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       doc, assetBaseUrl: st.assetBaseUrl, assetVersion: st.assetVersion,
       tickMs: c.animeTimerMs > 0 ? ctrl.tickMs : 0,
       lineHeight: snap.line_height, focusColor: rgbCss(snap.focus_color, "#ff0"),
+      fontSize: snap.font_size,
       cbgHit: st.cbgHit,
+      // EM+EE MOUSEB: tell the runtime which button is under the mouse.
+      onButtonHover: (b, on) => ctrl.updateHostInput({ hovered_button: on ? buttonInputText(b) : "" }),
       onButtonClick: (b, e) => {
         if (e.button === 0) {
           e.stopPropagation();
@@ -495,6 +1125,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
         }
       },
       onTooltip: (text, e, on) => showTooltip(text, e.clientX, e.clientY, on, "button"),
+      trackClientDiv,
     };
     if (!renderer) renderer = createLineRenderer(lines, ctx);
     if (what === "cbg_hit") {
@@ -512,15 +1143,21 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     }
     const wasBottom = !isBacklog();
     if (c.version !== lastVersion || what === "state") {
+      const grew = c.version !== lastVersion && lastVersion !== -1;
       renderer.render(c.lines, ctx);
       lastVersion = c.version;
       renderCbg(doc, $("cbg-bg"), $("cbg-fg"), c.cbg, { ...ctx, clientHeight: viewport.clientHeight });
+      if (grew && !wasBottom) jumpBtn.classList.add("has-new");
+      if (!searchBar.classList.contains("hidden")) runSearch({ keepIndex: true, scroll: false });
     }
+    renderEmLayers(c, ctx);
+    renderAsyncStream();
     if (wasBottom) snapBottom();
-    else updateBacklogClass();
+    else updateBacklogUi();
     renderCountdown();
+    renderChip();
     const p = st.pending;
-    input.disabled = false;
+    input.disabled = !!st.pending_async;
     input.placeholder = p ? placeholderFor(p) : (st.quit ? "終了" : "実行中…");
     doc.body.dataset.wait = p?.input_type ?? "none";
     if (!p) { lastLength = 0; }
@@ -531,6 +1168,62 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     return p.one_input ? `${t} (1文字)` : t;
   }
 
+  // EM+EE layers: SETBGIMAGE backgrounds, HTML_PRINT_ISLAND overlay, SETTEXTBOX, tooltip font.
+  let lastBgImages = null;
+  let lastIsland = null;
+  let lastTextBoxVersion = 0;
+  function renderEmLayers(c, ctx) {
+    if (c.bgImages !== lastBgImages) {
+      lastBgImages = c.bgImages;
+      renderBgImages(doc, $("bg-images"), c.bgImages ?? [], ctx);
+    }
+    if (c.htmlIsland !== lastIsland) {
+      lastIsland = c.htmlIsland;
+      renderHtmlIsland(doc, $("html-island"), c.htmlIsland ?? [], ctx);
+    }
+    // MOVETEXTBOX applies only while INPUT / INPUTS waits; afterwards the box returns.
+    const place = c.textBoxPlace;
+    const waitsText = ["IntValue", "StrValue", "AnyValue"].includes(ctrl.state.pending?.input_type);
+    if (place && waitsText && !isBacklog()) {
+      const z = zoom || 1;
+      input.classList.add("moved");
+      input.style.left = `${place[0] * z}px`;
+      input.style.bottom = `${place[1] * z}px`;
+      input.style.width = `${Math.max(16, place[2] * z)}px`;
+    } else if (input.classList.contains("moved")) {
+      input.classList.remove("moved");
+      input.style.left = input.style.bottom = input.style.width = "";
+    }
+    if ((c.textBoxVersion ?? 0) !== lastTextBoxVersion) {
+      lastTextBoxVersion = c.textBoxVersion ?? 0;
+      input.value = c.textBox ?? "";
+      lastLength = input.value.length;
+    }
+    const tip = c.tooltip ?? {};
+    tooltipEl.style.fontFamily = tip.font_name ? `"${String(tip.font_name).replace(/["\\]/g, "")}", var(--ui-font)` : "";
+    tooltipEl.style.fontSize = tip.font_size > 0 ? `${tip.font_size}px` : "";
+  }
+
+  function renderChip() {
+    const st = ctrl.state;
+    const chip = waitChip({ loaded: !!st.snapshot?.loaded, pending: st.pending, pendingAsync: st.pending_async,
+      busy: st.busy, quit: st.quit, error: st.error });
+    chipLabel.textContent = chip.text;
+    if (chip.cancelText && asyncCancelButton.parentNode !== chipEl) {
+      asyncCancelButton.textContent = chip.cancelText;
+      chipEl.append(asyncCancelButton);
+    } else if (!chip.cancelText) {
+      asyncCancelButton.remove();
+    }
+    chipEl.dataset.kind = chip.kind;
+    chipEl.classList.toggle("hidden", !chip.text);
+  }
+
+  function renderAsyncStream() {
+    asyncStream.textContent = ctrl.state.asyncStreamText;
+    asyncStream.hidden = !ctrl.state.asyncStreamText;
+  }
+
   function renderCountdown() {
     const cd = ctrl.state.countdown;
     if (cd && cd.displayTime) {
@@ -539,46 +1232,323 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     } else countdownEl.classList.add("hidden");
   }
 
+  function syncMenu(snap) {
+    const visible = snap.use_menu !== false;
+    const debug = !!snap.debug_mode;
+    const key = `${visible}|${debug}`;
+    if (key === menuKey) return;
+    menuKey = key;
+    invoke("sync_menu", { visible, debug }).catch(() => {});
+  }
+
+  // ---------- launcher
+  function showLauncher(on) {
+    const wasHidden = launcher.classList.contains("hidden");
+    launcher.classList.toggle("hidden", !on);
+    launcher.classList.toggle("overlay", on && !!ctrl.state.snapshot?.loaded);
+    $("launcher-close").classList.toggle("hidden", !ctrl.state.snapshot?.loaded);
+    const msg = $("empty-msg");
+    const err = ctrl.state.snapshot && !ctrl.state.snapshot.loaded ? ctrl.state.snapshot.error : null;
+    msg.textContent = loading ? "読み込み中…" : (err ? `読み込みに失敗しました: ${err}` : "ゲームフォルダを選んでください。");
+    msg.classList.toggle("error", !!err && !loading);
+    launcher.classList.toggle("busy", loading);
+    // Refresh whenever the launcher appears (and once at startup, when it is visible from the start).
+    if (on && (wasHidden || !recentFetched)) { recentFetched = true; ctrl.loadRecent(); }
+  }
+
+  function renderLauncher() {
+    const list = $("recent-list");
+    const items = ctrl.state.recent ?? [];
+    const now = Math.floor(Date.now() / 1000);
+    list.replaceChildren(...items.map((g) => {
+      const li = doc.createElement("li");
+      li.className = "recent-item" + (g.exists ? "" : " missing");
+      const open = doc.createElement("button");
+      open.type = "button";
+      open.className = "recent-open";
+      open.title = g.exists ? `${g.path} を開く` : "フォルダが見つかりません";
+      const title = doc.createElement("span"); title.className = "recent-title"; title.textContent = g.title || g.path;
+      const path = doc.createElement("span"); path.className = "recent-path"; path.textContent = g.path;
+      const when = doc.createElement("span"); when.className = "recent-when"; when.textContent = g.exists ? relativeTime(g.last_played, now) : "見つかりません";
+      open.append(title, path, when);
+      open.addEventListener("click", () => {
+        if (!g.exists) { toast("フォルダが見つかりません。移動または削除された可能性があります。"); return; }
+        openGame(String(g.path));
+      });
+      const del = doc.createElement("button");
+      del.type = "button"; del.className = "recent-remove x"; del.textContent = "×";
+      del.title = "一覧から削除"; del.setAttribute("aria-label", `${g.title || g.path} を一覧から削除`);
+      del.addEventListener("click", (e) => { e.stopPropagation(); guarded(() => ctrl.removeRecent(g.path)); });
+      li.append(open, del);
+      return li;
+    }));
+    $("recent-empty").classList.toggle("hidden", items.length > 0);
+  }
+
+  // ---------- diagnostics panel
+  function renderDiagnostics() {
+    const list = ctrl.state.diagnostics;
+    const sum = diagnosticsSummary(list);
+    diagBadge.classList.toggle("hidden", sum.count === 0);
+    diagBadge.dataset.level = sum.worst ?? "";
+    diagBadge.textContent = sum.errors > 0 ? `✕ ${sum.errors}${sum.warnings ? `  ⚠ ${sum.warnings}` : ""}` : `⚠ ${sum.count}`;
+    diagBadge.title = `警告・エラー ${sum.count} 件（Ctrl+Shift+W）`;
+    $("diag-title").textContent = `警告・エラー（${sum.count}）`;
+    const ul = $("diag-list");
+    ul.replaceChildren(...[...list].reverse().map((d) => {
+      const li = doc.createElement("li");
+      li.className = `diag-item lvl-${d.level.toLowerCase()}`;
+      const lvl = doc.createElement("span"); lvl.className = "diag-lvl"; lvl.textContent = LEVEL_LABEL[d.level] ?? d.level;
+      const body = doc.createElement("div"); body.className = "diag-body";
+      const where = formatPosition(d.position);
+      if (where) { const pos = doc.createElement("code"); pos.className = "diag-pos"; pos.textContent = where; body.appendChild(pos); }
+      const msg = doc.createElement("div"); msg.className = "diag-msg"; msg.textContent = d.message;
+      const label = doc.createElement("strong");
+      label.textContent = "元警告 (確定情報)";
+      body.prepend(label);
+      body.append(msg, diagnosticAiControls(d));
+      li.append(lvl, body);
+      return li;
+    }));
+    ul.classList.toggle("hidden", sum.count === 0);
+    $("diag-empty").classList.toggle("hidden", sum.count > 0);
+  }
+  function toggleDiagnostics(force) {
+    const on = force ?? diagPanel.classList.contains("hidden");
+    diagPanel.classList.toggle("hidden", !on);
+    if (on) { renderDiagnostics(); $("diag-close").focus(); } else focusInput();
+  }
+  diagBadge.addEventListener("click", () => toggleDiagnostics());
+  $("diag-close").addEventListener("click", () => toggleDiagnostics(false));
+  $("diag-clear").addEventListener("click", () => ctrl.clearDiagnostics());
+  $("diag-copy").addEventListener("click", () => guarded(async () => {
+    await win.navigator?.clipboard?.writeText(diagnosticsText(ctrl.state.diagnostics));
+    toast("警告・エラーをコピーしました", 3000);
+  }));
+  diagPanel.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); toggleDiagnostics(false); } });
+
+  // ---------- log search (Ctrl+F)
+  function clearSearchMarks() {
+    for (const el of lines.querySelectorAll(".search-hit")) el.classList.remove("search-hit", "search-current");
+    searchHits = [];
+  }
+  function runSearch({ keepIndex = false, scroll = true } = {}) {
+    if (semanticSearch) return;
+    const prevCurrent = searchHits[searchIdx];
+    clearSearchMarks();
+    const q = searchInput.value;
+    if (!q) { searchIdx = -1; $("search-count").textContent = ""; return; }
+    const rows = [...lines.children];
+    searchHits = findMatches(rows.map((r) => r.textContent), q).map((i) => rows[i]);
+    for (const el of searchHits) el.classList.add("search-hit");
+    if (keepIndex && prevCurrent && searchHits.includes(prevCurrent)) searchIdx = searchHits.indexOf(prevCurrent);
+    else searchIdx = searchHits.length - 1; // start from the newest match
+    focusHit(scroll);
+  }
+  function focusHit(scroll = true) {
+    const n = searchHits.length;
+    $("search-count").textContent = n ? `${searchIdx + 1} / ${n}` : "0 件";
+    searchBar.classList.toggle("no-hit", !!searchInput.value && n === 0);
+    searchHits.forEach((el, i) => el.classList.toggle("search-current", i === searchIdx));
+    if (scroll && n) { searchHits[searchIdx].scrollIntoView({ block: "center" }); updateBacklogUi(); }
+  }
+  function moveHit(dir) {
+    if (!searchHits.length) { runSearch(); return; }
+    searchIdx = (searchIdx + dir + searchHits.length) % searchHits.length;
+    focusHit();
+  }
+  function openSearch() {
+    if (!ctrl.state.snapshot?.loaded) return;
+    searchBar.classList.remove("hidden");
+    searchInput.focus();
+    searchInput.select();
+    if (searchInput.value) runSearch({ keepIndex: true });
+  }
+  function closeSearch() {
+    searchBar.classList.add("hidden");
+    resetSemanticSearch();
+    clearSearchMarks();
+    searchIdx = -1;
+    focusInput();
+  }
+  function resetSemanticSearch() {
+    cancelAi("search");
+    const results = $("search-ai-results");
+    results.replaceChildren();
+    results.hidden = true;
+    if (semanticSearch) clearSearchMarks();
+  }
+
+  function setSearchMode(ai) {
+    resetSemanticSearch();
+    semanticSearch = ai;
+    clearSearchMarks();
+    $("search-mode-exact").setAttribute("aria-pressed", String(!ai));
+    $("search-mode-ai").setAttribute("aria-pressed", String(ai));
+    $("search-run-ai").hidden = !ai;
+    $("search-prev").hidden = $("search-next").hidden = ai;
+    $("search-count").textContent = "";
+    searchBar.classList.remove("no-hit");
+    if (!ai) runSearch();
+    searchInput.focus();
+  }
+
+  function runSemanticSearch() {
+    resetSemanticSearch();
+    const query = searchInput.value.trim();
+    if (!semanticSearch || !query || !ctrl.state.snapshot?.loaded) return;
+    const output = $("search-ai-results");
+    output.hidden = false;
+    const rows = Array.from(lines.children);
+    return runAi("search", "semantic_search_log", undefined, { query, max_results: 20 }, {
+      output,
+      onData: (data, result) => renderSemanticHits(doc, output, data, result, (index) => {
+        const row = rows[index];
+        if (!row || row.parentNode !== lines) return;
+        clearSearchMarks();
+        row.classList.add("search-hit", "search-current");
+        row.scrollIntoView({ block: "center" });
+        updateBacklogUi();
+      }),
+    });
+  }
+
+  $("search-mode-exact").addEventListener("click", () => setSearchMode(false));
+  $("search-mode-ai").addEventListener("click", () => setSearchMode(true));
+  $("search-run-ai").addEventListener("click", runSemanticSearch);
+  searchBar.addEventListener("keydown", (e) => {
+    if (semanticSearch && e.key === "Escape" && !e.isComposing) { e.stopPropagation(); closeSearch(); }
+  });
+  searchInput.addEventListener("input", () => semanticSearch ? resetSemanticSearch() : runSearch());
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") { e.preventDefault(); if (semanticSearch) runSemanticSearch(); else moveHit(e.shiftKey ? 1 : -1); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeSearch(); }
+  });
+  $("search-prev").addEventListener("click", () => moveHit(-1));
+  $("search-next").addEventListener("click", () => moveHit(1));
+  $("search-close").addEventListener("click", closeSearch);
+
+  // ---------- zoom (CSS zoom on the stage keeps the game's pixel layout intact)
+  function setZoom(z, { announce = true } = {}) {
+    const wasBottom = !isBacklog();
+    zoom = clampZoom(z);
+    stage.style.zoom = String(zoom);
+    try { win.localStorage?.setItem(ZOOM_STORAGE_KEY, String(zoom)); } catch { /* storage unavailable */ }
+    sendClientSize();
+    if (wasBottom) snapBottom(); else updateBacklogUi();
+    if (announce) {
+      zoomEl.textContent = `${Math.round(zoom * 100)}%`;
+      zoomEl.classList.remove("hidden");
+      win.clearTimeout(zoomTimer);
+      zoomTimer = win.setTimeout(() => zoomEl.classList.add("hidden"), 1200);
+    }
+  }
+  try { setZoom(Number(win.localStorage?.getItem(ZOOM_STORAGE_KEY) ?? 1) || 1, { announce: false }); } catch { setZoom(1, { announce: false }); }
+
   function focusInput() { if (!isTextSelected()) input.focus(); }
   function isTextSelected() { const sel = win.getSelection?.(); return !!sel && !sel.isCollapsed && viewport.contains(sel.anchorNode); }
 
-  async function guarded(f) { try { return await f(); } catch (e) { toast(`エラー: ${e?.message ?? e}`); } }
+  async function guarded(f) { try { return await f(); } catch (e) { toast(`エラー: ${e?.message ?? e}`, 10000); } }
 
-  // ---------- startup states / menu
-  async function openGame(path) {
-    await guarded(async () => { path ? await ctrl.loadGame(path) : await ctrl.pickAndLoad(); await macros.refresh(); });
+  // ---------- opening games
+  async function openGame(path, { confirmed = false } = {}) {
+    await guarded(async () => {
+      if (!path) {
+        path = await invoke("pick_game_dir", {});
+        if (!path) return;
+      }
+      const running = !!ctrl.state.snapshot?.loaded && !ctrl.state.quit;
+      if (running && !confirmed && !confirmUi("現在のゲームを終了して開きますか？")) return;
+      loading = true;
+      showLauncher(true);
+      try {
+        const snap = await ctrl.loadGame(path);
+        if (snap?.loaded) launcherOverlay = false;
+      } finally {
+        loading = false;
+        render("state");
+      }
+      await macros.refresh();
+      focusInput();
+    });
   }
   $("open-btn").addEventListener("click", () => openGame());
   $("load-btn").addEventListener("click", () => { const v = $("path-input").value.trim(); if (v) openGame(v); });
   $("path-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) $("load-btn").click(); });
+  $("launcher-close").addEventListener("click", () => { launcherOverlay = false; render("state"); focusInput(); });
+  launcher.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && launcherOverlay) { e.stopPropagation(); launcherOverlay = false; render("state"); focusInput(); }
+  });
 
+  async function openDropped(path) {
+    const dir = await ctrl.resolveDroppedDir(path);
+    if (!dir) { toast("ゲームフォルダではありません（csv と erb フォルダが必要です）"); return; }
+    await openGame(String(dir));
+  }
+
+  // ---------- actions (native menu ids and shortcuts share these keys)
   const actions = {
     open: () => openGame(),
+    launcher: () => { launcherOverlay = true; render("state"); },
     title: () => confirmUi("タイトルへ戻りますか？") && guarded(() => ctrl.gotoTitle()),
     reload: () => confirmUi("ERBを再読込しますか？") && guarded(() => ctrl.reloadErb()),
     reboot: () => confirmUi("ゲームを再起動しますか？") && guarded(() => ctrl.rebootGame()),
     savelog: () => guarded(async () => { const r = await ctrl.outputLog(); toast(`ログを保存しました: ${r?.saved_path ?? ""}`); }),
     cliplog: () => guarded(() => showClipboardDialog({ doc, invoke, onError: (e) => toast(String(e)) })),
     config: () => guarded(() => showConfigDialog({ doc, invoke, onSaved: (snap) => ctrl.applySnapshot(snap), onError: (e) => toast(String(e)) })),
-    macro: () => showMacroDialog({ doc, macros, onError: (e) => toast(String(e)) }),
-    debug: () => showDebugDialog({ doc, invoke, onError: (e) => toast(String(e)) }),
+    macro: () => showMacroDialog({ doc, macros, invokeAi, onError: (e) => toast(String(e)) }),
+    llm: () => guarded(() => showLlmDialog({ doc, invoke, onSaved: (config) => {
+      ++subtitleToggleVersion;
+      aiConfig = config;
+      lastSubtitleAttempt = null;
+      syncAiState();
+      toast("LLM 接続設定を保存しました", 3000);
+    }, onError: (e) => toast(String(e), 10000) })),
+    "ai-drawer": () => {
+      if (drawer.classList.contains("hidden")) openAiTab();
+      else drawer.classList.add("hidden");
+    },
+    "ai-subtitle": () => guarded(toggleSubtitle),
+    debug: () => ctrl.state.snapshot?.debug_mode && showDebugDialog({ doc, invoke, invokeAi, onError: (e) => toast(String(e)) }),
+    search: () => openSearch(),
+    latest: () => snapBottom(),
+    warnings: () => toggleDiagnostics(),
+    "zoom-in": () => setZoom(stepZoom(zoom, 1)),
+    "zoom-out": () => setZoom(stepZoom(zoom, -1)),
+    "zoom-reset": () => setZoom(1),
   };
-  doc.querySelectorAll("[data-action]").forEach((b) => b.addEventListener("click", (e) => { e.preventDefault(); actions[b.dataset.action]?.(); doc.activeElement?.blur?.(); }));
-  const groupMenu = $("macro-group-menu");
-  if (groupMenu) {
-    for (let g = 0; g < 10; g++) {
-      const b = doc.createElement("button");
-      b.type = "button"; b.textContent = `マクログループ ${g}`;
-      b.addEventListener("click", () => { macros.setActiveGroup(g); toast(`マクログループ ${g}`); });
-      groupMenu.appendChild(b);
-    }
-    for (let f = 1; f <= 12; f++) {
-      const b = doc.createElement("button");
-      b.type = "button"; b.textContent = `F${f}`;
-      b.addEventListener("click", () => { input.value = macros.getMacro(f - 1); input.focus(); });
-      groupMenu.appendChild(b);
-    }
+  function runAction(id) {
+    const m = /^macro-group-(\d)$/.exec(String(id));
+    if (m) { macros.setActiveGroup(Number(m[1])); toast(`マクログループ ${m[1]}`, 3000); return; }
+    actions[id]?.();
   }
+  jumpBtn.addEventListener("click", () => { snapBottom(); focusInput(); });
+
+  if (listen) {
+    listen("llm-async-chunk", (e) => ctrl.onAsyncChunk(e.payload)).catch(() => {});
+    listen("llm-stream", (e) => onAiStream(e.payload)).catch(() => {});
+    listen("menu-action", (e) => runAction(e.payload)).catch(() => {});
+    const overlay = $("drop-overlay");
+    listen("tauri://drag-enter", () => overlay.classList.remove("hidden")).catch(() => {});
+    listen("tauri://drag-leave", () => overlay.classList.add("hidden")).catch(() => {});
+    listen("tauri://drag-drop", (e) => {
+      overlay.classList.add("hidden");
+      const path = e.payload?.paths?.[0];
+      if (path) guarded(() => openDropped(path));
+    }).catch(() => {});
+  }
+  invoke("get_ui_env", {}).then((env) => { if (env?.mica) root.dataset.mica = "1"; }).catch(() => {});
+
+  // App shortcuts run in the capture phase so they win over the input box and the game.
+  win.addEventListener("keydown", (e) => {
+    if (doc.querySelector(".modal-overlay")) return;
+    const id = resolveAppShortcut(e, { waitingPrimitive: ctrl.state.pending?.input_type === "PrimitiveMouseKey" });
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    runAction(id);
+  }, true);
 
   // ---------- input bar
   input.addEventListener("compositionstart", () => { composing = true; });
@@ -591,6 +1561,8 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (p) { input.value = ""; lastLength = 0; p.catch(() => {}); } else lastLength = Math.min(lastLength, input.value.length);
   }
   input.addEventListener("input", (e) => {
+    // EM+EE GETTEXTBOX reads the live input-box contents.
+    ctrl.updateHostInput({ text_box: input.value });
     if (e.isComposing || composing) return;
     afterInput();
   });
@@ -609,7 +1581,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       e.preventDefault();
       if (action.type === "fill") { input.value = action.text; input.setSelectionRange(input.value.length, input.value.length); }
       else if (action.type === "save") { macros.setMacro(action.fkey, action.text).catch((err) => toast(String(err))); }
-      else if (action.type === "group") { macros.setActiveGroup(action.group); toast(`マクログループ ${action.group}`); }
+      else if (action.type === "group") { macros.setActiveGroup(action.group); toast(`マクログループ ${action.group}`, 3000); }
       else if (action.type === "clipboard") actions.cliplog();
       else if (action.type === "minimize") ctrl.minimizeWindow().catch(() => {});
       return;
@@ -634,7 +1606,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   input.addEventListener("keyup", () => ctrl.state.mesSkip && (ctrl.state.mesSkip = false));
 
   // ---------- console mouse & wheel
-  viewport.addEventListener("scroll", updateBacklogClass);
+  viewport.addEventListener("scroll", updateBacklogUi);
   viewportBox.addEventListener("contextmenu", (e) => e.preventDefault());
   viewport.addEventListener("mousedown", (e) => {
     const onButton = !!e.target.closest?.(".btn");
@@ -644,6 +1616,12 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (r.snapToBottom) snapBottom();
     focusInput();
   });
+  viewportBox.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setZoom(stepZoom(zoom, e.deltaY < 0 ? 1 : -1));
+  }, { passive: false, capture: true });
   viewport.addEventListener("wheel", (e) => {
     const pos = viewportCoords(e);
     if (ctrl.onConsoleWheel({ deltaY: e.deltaY, x: pos.x, y: pos.y })) e.preventDefault();
@@ -659,15 +1637,34 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   win.addEventListener("blur", () => ctrl.updateHostInput({ is_active: false }, { immediate: true }));
   win.addEventListener("keydown", (e) => ctrl.updateHostInput({ vk: e.keyCode, key_down: true, mes_skip: !!ctrl.state.mesSkip }));
   win.addEventListener("keyup", (e) => ctrl.updateHostInput({ vk: e.keyCode, key_down: false }));
-  win.addEventListener("resize", () => render("state"));
+  win.addEventListener("resize", () => {
+    sendClientSize();
+    render("state");
+  });
   doc.addEventListener("keydown", (e) => {
-    if (doc.activeElement === input || doc.querySelector(".modal-overlay")) return;
+    if (doc.querySelector(".modal-overlay")) return;
+    if (e.key === "Escape") {
+      if (drawer.contains(doc.activeElement)) {
+        drawer.classList.add("hidden");
+        e.preventDefault();
+        return;
+      }
+      if (!selectionChip.classList.contains("hidden")) {
+        selectionChip.classList.add("hidden");
+        e.preventDefault();
+        return;
+      }
+    }
+    if (drawer.contains(e.target) || e.target === selectionChip || (semanticSearch && searchBar.contains(e.target))) return;
+    // Leave typing in any text field (game input, log search, config) alone.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(doc.activeElement?.tagName ?? "")) return;
     if (ctrl.onPrimitiveKey(e)) { e.preventDefault(); return; }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) input.focus();
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && ctrl.state.snapshot?.loaded) input.focus();
   });
 
-  ctrl.init().then(() => macros.refresh().catch(() => {})).then(() => input.focus());
-  return { ctrl, macros, actions };
+  syncChoiceFilter();
+  ctrl.init().then(() => macros.refresh().catch(() => {})).then(() => focusInput());
+  return { ctrl, macros, actions, runAction };
 }
 
 // Auto-boot in a browser/WebView (skipped in Node tests: no `window`).

@@ -1,3 +1,5 @@
+mod ai_playtest;
+
 use emuera_core::{
     Config, DiagnosticSink, EmueraError, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937,
     Warning, WarningLevel,
@@ -117,7 +119,7 @@ fn load_game(
     };
 
     let game_base = GameBase::load_from_csv(&csv_dir.join("GAMEBASE.CSV"), &config, &mut diag)?;
-    let constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
+    let mut constant = ConstantData::load_data(&csv_dir, &config, &mut diag)?;
     let mut var_data = VariableData::new(game_base, &constant, &replace);
     let mut idents = IdentifierDictionary::new(&config, &constant);
     let erh_result = HeaderFileLoader::load_header_files(
@@ -130,6 +132,10 @@ fn load_game(
         &mut idents,
         &mut diag,
     )?;
+
+    if !erh_result.had_error && config.use_erd {
+        HeaderFileLoader::load_erd_files(&csv_dir, &erb_dir, &config, &var_data, &mut constant, &mut diag)?;
+    }
 
     Ok(LoadedGame {
         config,
@@ -161,11 +167,27 @@ fn new_empty_game() -> LoadedGame {
     }
 }
 
+// Windows 既定ヒープは小さな確保・解放が多いインタプリタで遅い (解放処理だけで実行時間の約半分を占めていた)。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
+    // 数千行を行連結した1つの式は式木が深く、メインスレッドの既定 1MB では溢れるので大きいスタックで動かす。
+    std::thread::Builder::new()
+        .name("emuera-main".into())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("failed to spawn main thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_usage();
         print_run_usage();
+        ai_playtest::usage();
         return ExitCode::SUCCESS;
     }
 
@@ -174,6 +196,7 @@ fn main() -> ExitCode {
         "eval" => run_eval_cmd(&args[1..]),
         "check" => run_check_cmd(&args[1..]),
         "run" => run_cmd(&args[1..]),
+        "ai-playtest" | "replay" => ai_playtest::command(&args[1..], args[0] == "replay"),
         other => {
             eprintln!("Unknown subcommand: {other}");
             print_usage();
@@ -206,7 +229,7 @@ fn run_inspect_cmd(args: &[String]) -> ExitCode {
                     eprintln!("Multiple <game_dir> arguments provided");
                     return ExitCode::from(2);
                 }
-                game_dir = Some(PathBuf::from(path));
+                game_dir = Some(emuera_core::resolve_game_dir(Path::new(path)));
             }
         }
     }
@@ -248,7 +271,7 @@ fn run_eval_cmd(args: &[String]) -> ExitCode {
                     eprintln!("Missing directory argument for --game");
                     return ExitCode::from(2);
                 };
-                game_dir = Some(PathBuf::from(dir));
+                game_dir = Some(emuera_core::resolve_game_dir(Path::new(dir)));
             }
             "--add-chara" => {
                 i += 1;
@@ -527,7 +550,7 @@ fn run_check_cmd(args: &[String]) -> ExitCode {
             }
             other => {
                 if game_dir.is_none() {
-                    game_dir = Some(PathBuf::from(other));
+                    game_dir = Some(emuera_core::resolve_game_dir(Path::new(other)));
                 } else {
                     eprintln!("Unexpected argument: {other}");
                     return ExitCode::from(2);
@@ -721,7 +744,7 @@ impl RunOptions {
                     }
                 }
                 flag if flag.starts_with('-') => return Err(format!("Unknown flag: {flag}")),
-                path if game_dir.is_none() => game_dir = Some(PathBuf::from(path)),
+                path if game_dir.is_none() => game_dir = Some(emuera_core::resolve_game_dir(Path::new(path))),
                 other => return Err(format!("Unexpected argument: {other}")),
             }
         }
@@ -769,7 +792,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let mut report = RunReport::default();
     if let Err(err) = run_game(&mut options, &mut report) {
         report.outcome = "Error";
-        report.error = Some(err.to_string());
+        // 実行時エラーはスクリプトの位置も添える。
+        let position = err
+            .downcast_ref::<emuera_core::EmueraError>()
+            .and_then(|e| e.position())
+            .map(|p| format!(" ({}:{})", p.filename, p.line_no))
+            .unwrap_or_default();
+        report.error = Some(format!("{err}{position}"));
     }
     if options.json {
         match serde_json::to_string_pretty(&report) {
@@ -813,6 +842,7 @@ fn run_game(options: &mut RunOptions, report: &mut RunReport) -> Result<(), Box<
     let console = CapturedConsole {
         inner: HeadlessConsole::new(),
         output: Rc::clone(&output),
+        button_generation: None,
     };
     let mut process = Process::new(game, Box::new(console));
     let result = drive_process(&mut process, options, report);
@@ -837,12 +867,24 @@ fn drive_process(
         match process.run(remaining_steps)? {
             RunOutcome::Quit => report.outcome = "Quit",
             RunOutcome::StepLimitReached { .. } => report.outcome = "StepLimitReached",
+            RunOutcome::AwaitAsync(req) => {
+                process.submit_async_llm_result(emuera_runtime::AsyncLlmResponse::offline(
+                    req.request_id, "CLI legacy run mode does not support async LLM",
+                ));
+                continue;
+            }
             RunOutcome::Await { .. } if options.auto_wait => continue,
             RunOutcome::Await { ms } => {
                 report.outcome = "Await";
                 report.await_ms = Some(ms);
             }
             RunOutcome::WaitInput(request) => {
+                // --auto-wait: timed inputs (TINPUT / timed INPUTMOUSEKEY ...) expire immediately
+                // like the GUI timer, without consuming a queued input.
+                if options.auto_wait && request.timelimit >= 0 {
+                    process.submit_input(InputResponse::Timeout)?;
+                    continue;
+                }
                 if let Some(response) = next_response(request.input_type, &mut options.inputs, options.auto_wait)? {
                     process.submit_input(response)?;
                     continue;
@@ -868,7 +910,21 @@ fn next_response(
         return Ok((auto_wait || inputs.pop_front().is_some()).then_some(key));
     }
     if input_type == InputType::PrimitiveMouseKey {
-        return Ok(None);
+        // INPUTMOUSEKEY: `key:<キーコード>` でキー入力 (RESULT:0=3)、`click` で左クリック (RESULT:0=1)。
+        let Some(value) = inputs.front() else { return Ok(None) };
+        let value = value.trim();
+        let (result0, result1) = if let Some(code) = value.strip_prefix("key:") {
+            (3, code.trim().parse::<i64>().map_err(|_| format!("Expected key:<code> for INPUTMOUSEKEY, got {value:?}"))?)
+        } else if value == "click" {
+            (1, 1)
+        } else {
+            return Ok(None);
+        };
+        inputs.pop_front();
+        let result2 = if result0 == 3 { result1 } else { 0 };
+        return Ok(Some(InputResponse::MouseKey {
+            result0, result1, result2, result3: 0, result4: 0, result5: 0, results: None,
+        }));
     }
     let Some(value) = inputs.pop_front() else {
         return Ok(None);
@@ -891,6 +947,7 @@ fn next_response(
 struct CapturedConsole {
     inner: HeadlessConsole,
     output: Rc<Cell<Option<HeadlessConsole>>>,
+    button_generation: Option<Rc<Cell<i64>>>,
 }
 
 impl Drop for CapturedConsole {
@@ -972,12 +1029,51 @@ impl ConsoleQuery for CapturedConsole {
         emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
         emit_set_tooltip_delay(self: &mut Self, ms: i32);
         emit_set_tooltip_duration(self: &mut Self, ms: i32);
-        emit_set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+        emit_set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
         emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
     }
 }
 
 impl RuntimeConsole for CapturedConsole {
+    fn on_wait_input(&mut self, request: &InputRequest) {
+        self.inner.on_wait_input(request);
+        if let Some(generation) = &self.button_generation {
+            generation.set(self.inner.virtual_console().last_button_generation());
+        }
+    }
+
+    fn display_lines(&self) -> &[emuera_runtime::DisplayLine] { self.inner.display_lines() }
+    fn plain_log_text(&self) -> String { self.inner.plain_log_text() }
+
+    // トレイトのデフォルト実装 (常に false / 空) に落ちないよう、ボタン判定・入力状態系を内側へ委譲する。
+    // 未委譲だと BINPUT が常に「選択可能なボタンが存在しません」になる。
+    fn flush_pending_line(&mut self) { self.inner.flush_pending_line() }
+    fn has_active_button(&self, int_only: bool) -> bool { self.inner.has_active_button(int_only) }
+    fn matches_active_int_button(&self, val: i64) -> bool { self.inner.matches_active_int_button(val) }
+    fn matches_active_str_button(&self, val: &str) -> bool { self.inner.matches_active_str_button(val) }
+    fn last_button_generation(&self) -> i64 { self.inner.last_button_generation() }
+    fn html_island(&self) -> &[emuera_runtime::DisplayLine] { self.inner.html_island() }
+    fn bg_images(&self) -> &[emuera_runtime::BackgroundImageLayer] { self.inner.bg_images() }
+    fn pending_display_line(&self) -> Option<emuera_runtime::DisplayLine> { self.inner.pending_display_line() }
+    fn print_html_island_with_sprites(
+        &mut self,
+        html: &str,
+        no_newline: bool,
+        sprites: Option<&dyn emuera_runtime::SpriteLookup>,
+    ) -> Result<(), EmueraError> {
+        self.inner.print_html_island_with_sprites(html, no_newline, sprites)
+    }
+    fn set_hovered_button(&mut self, text: String) { self.inner.set_hovered_button(text) }
+    fn set_text_box_from_host(&mut self, text: String) { self.inner.set_text_box_from_host(text) }
+    fn current_text_box(&self) -> &str { self.inner.current_text_box() }
+    fn flow_input_state(&self) -> emuera_runtime::FlowInputState { self.inner.flow_input_state() }
+    fn set_mouse_pos(&mut self, x: i32, y: i32) { self.inner.set_mouse_pos(x, y) }
+    fn set_client_size(&mut self, width: i32, height: i32) { self.inner.set_client_size(width, height) }
+    fn set_active(&mut self, active: bool) { self.inner.set_active(active) }
+    fn set_messkip(&mut self, skip: bool) { self.inner.set_messkip(skip) }
+    fn set_key_state(&mut self, vk: i32, down: bool) { self.inner.set_key_state(vk, down) }
+    fn debug_console_log(&self) -> String { self.inner.debug_console_log() }
+
     forward_console! {
         print_html_with_sprites(self: &mut Self, html: &str, no_newline: bool, sprites: Option<&dyn emuera_runtime::SpriteLookup>) -> Result<(), EmueraError>;
         print_img_with_sprites(self: &mut Self, name: &str, sprites: Option<&dyn emuera_runtime::SpriteLookup>);
@@ -1013,11 +1109,10 @@ impl RuntimeConsole for CapturedConsole {
         set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
         set_tooltip_delay(self: &mut Self, ms: i32);
         set_tooltip_duration(self: &mut Self, ms: i32);
-        set_position(self: &mut Self, position: Option<ScriptPosition>, function: &str);
+        set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
         output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
         last_line_is_temporary(self: &Self) -> bool;
         configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);
-        on_wait_input(self: &mut Self, req: &InputRequest);
         print_button_c(self: &mut Self, text: &str, value: ButtonValue, right_align: bool, config: &Config);
     }
 }

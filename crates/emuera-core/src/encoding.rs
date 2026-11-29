@@ -14,8 +14,7 @@ pub fn default_encoding(lang: UseLanguage) -> &'static Encoding {
     }
 }
 
-/// Decode file bytes using BOM detection (UTF-8, UTF-32LE/BE, UTF-16LE/BE) with fallback to `default_lang`.
-/// Mirrors .NET `StreamReader` BOM detection (`detectEncodingFromByteOrderMarks = true`).
+/// Decode text by checking for a Unicode BOM, then unmarked UTF-8, then the configured codepage.
 pub fn decode_era_bytes(bytes: &[u8], default_lang: UseLanguage) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let (cow, _) = UTF_8.decode_without_bom_handling(rest);
@@ -44,6 +43,12 @@ pub fn decode_era_bytes(bytes: &[u8], default_lang: UseLanguage) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let (cow, _) = UTF_16BE.decode_without_bom_handling(rest);
         return cow.into_owned();
+    }
+    if bytes.iter().any(|&byte| byte >= 0x80)
+        && let Ok(utf8) = std::str::from_utf8(bytes)
+        && !utf8.chars().any(|ch| ('\u{0080}'..='\u{009F}').contains(&ch))
+    {
+        return utf8.to_owned();
     }
     let enc = default_encoding(default_lang);
     let (cow, _) = enc.decode_without_bom_handling(bytes);
@@ -83,6 +88,20 @@ pub fn read_era_file(path: &Path, default_lang: UseLanguage) -> Result<String, E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_without_bom_detects_utf8_and_keeps_shift_jis_fallback() {
+        for text in ["日本語のテキスト", "ASCII"] {
+            assert_eq!(decode_era_bytes(text.as_bytes(), UseLanguage::Japanese), text);
+        }
+        let sjis_text = "日本語ｶﾀｶﾅ";
+        let (encoded, _, _) = SHIFT_JIS.encode(sjis_text);
+        assert_eq!(decode_era_bytes(&encoded, UseLanguage::Japanese), sjis_text);
+        assert_eq!(
+            decode_era_bytes(&[0xC2, 0x80], UseLanguage::Japanese),
+            "ﾂ\u{80}"
+        );
+    }
 
     #[test]
     fn decode_shift_jis_without_bom() {

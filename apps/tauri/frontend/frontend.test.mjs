@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
 import {
@@ -11,11 +12,15 @@ import {
 } from "./macros.mjs";
 import {
   CONFIG_FIELDS, CONFIG_TABS, createConfigModel, createDebugModel, createClipboardModel, coerceFieldValue,
-  colorToHex, hexToColor,
+  colorToHex, hexToColor, fieldMatches, LLM_PRESETS, createLlmModel, showDebugDialog, showMacroDialog,
 } from "./dialogs.mjs";
 import {
+  diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition, waitChip,
+  resolveAppShortcut, stepZoom, clampZoom, ZOOM_STEPS, findMatches, relativeTime, MAX_DIAGNOSTICS,
+} from "./ui.mjs";
+import {
   createSessionController, detectInvoke, PRIMITIVE_KIND_MOUSE, PRIMITIVE_KIND_WHEEL, PRIMITIVE_KIND_KEY,
-  MOUSE_BUTTON_MASK, keyModifiersMask,
+  MOUSE_BUTTON_MASK, keyModifiersMask, bootDom,
 } from "./app.mjs";
 
 // ------------------------------------------------------------------ helpers
@@ -152,6 +157,7 @@ test("stateFromSnapshot / helpers", () => {
   assert.equal(buttonInputText({ is_integer: true, input_int: 42, input_str: "x" }), "42");
   assert.equal(buttonInputText({ is_integer: false, input_int: 0, input_str: "abc" }), "abc");
   assert.deepEqual(fontStyleCss(1 | 2 | 4 | 8), { "font-weight": "bold", "font-style": "italic", "text-decoration": "underline line-through" });
+  assert.deepEqual(fontStyleCss(0, undefined, 15), { "font-size": "15px" });
 });
 
 // ------------------------------------------------------------------ renderer: URLs & geometry
@@ -588,7 +594,8 @@ const RUST_CONFIG_EDITABLE_KEYS = [
   "compati_function_noignore_case", "system_allow_full_space", "system_save_in_utf8", "compati_linefeed_as_1739", "use_language",
   "allow_long_input_by_mouse", "compati_call_event", "compati_sp_chara", "system_save_in_binary", "compati_func_arg_optional",
   "compati_func_arg_auto_convert", "system_ignore_triple_symbol", "times_not_rigorous_calculation", "system_no_target",
-  "system_ignore_string_set",
+  "system_ignore_string_set", "forbid_update_check", "use_erd", "varsize_dim_config", "check_duplicate_identifier",
+  "replace_continuation_br", "valid_extension", "zip_save_data",
 ];
 
 function sampleConfig() {
@@ -612,6 +619,13 @@ test("ConfigDialog schema: 4 tabs, covers every editable Config field exactly on
   assert.equal(code.fps, "FPS");
   assert.equal(code.compati_callname, "CompatiCALLNAME");
   assert.equal(code.system_save_in_utf8, "SystemSaveInUTF8");
+  assert.equal(code.use_erd, "UseERD");
+  assert.equal(code.varsize_dim_config, "VarsizeDimConfig");
+  assert.equal(code.check_duplicate_identifier, "CheckDuplicateIdentifier");
+  assert.equal(code.replace_continuation_br, "ReplaceContinuationBR");
+  assert.equal(code.valid_extension, "ValidExtension");
+  assert.equal(code.forbid_update_check, "ForbidUpdateCheck");
+  assert.equal(code.zip_save_data, "ZipSaveData");
 });
 
 test("ConfigDialog model: fixed_keys fields are protected; save_config reboot true/false; derived fields pass through", async () => {
@@ -695,4 +709,705 @@ test("DebugDialog model: watch add/edit/delete, get_debug_state, run_debug_comma
   assert.deepEqual(d.watches.map((w) => w.expr), ["A", "B:1"]);
   assert.equal(await d.saveWatchList(), true);
   assert.deepEqual(invoke.of("save_watch_list"), [{ exprs: ["A", "B:1"] }]);
+});
+
+// ------------------------------------------------------------------ app chrome (ui.mjs, launcher, diagnostics)
+
+const kev = (k, mods = {}) => ({ key: k, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
+
+test("resolveAppShortcut: menu shortcuts, no clash with key macros, disabled during INPUTMOUSEKEY", () => {
+  const C_ = { ctrlKey: true };
+  assert.equal(resolveAppShortcut(kev("o", C_)), "open");
+  assert.equal(resolveAppShortcut(kev("O", { ...C_, shiftKey: true })), null);
+  assert.equal(resolveAppShortcut(kev("t", C_)), "title");
+  assert.equal(resolveAppShortcut(kev("r", C_)), "reload");
+  assert.equal(resolveAppShortcut(kev("R", { ...C_, shiftKey: true })), "reboot");
+  assert.equal(resolveAppShortcut(kev("s", C_)), "savelog");
+  assert.equal(resolveAppShortcut(kev("f", C_)), "search");
+  assert.equal(resolveAppShortcut(kev(",", C_)), "config");
+  assert.equal(resolveAppShortcut(kev("W", { ...C_, shiftKey: true })), "warnings");
+  assert.equal(resolveAppShortcut(kev("w", C_)), null);
+  assert.equal(resolveAppShortcut(kev("End", C_)), "latest");
+  for (const k of ["+", "=", ";"]) assert.equal(resolveAppShortcut(kev(k, C_)), "zoom-in");
+  assert.equal(resolveAppShortcut(kev("+", { ...C_, shiftKey: true })), "zoom-in", "Shift is needed for + on many layouts");
+  assert.equal(resolveAppShortcut(kev("-", C_)), "zoom-out");
+  // key-macro shortcuts stay with resolveMacroKey
+  for (const k of ["0", "5", "9", "b", "c", "Insert", "F1"]) assert.equal(resolveAppShortcut(kev(k, C_)), null, k);
+  assert.equal(resolveAppShortcut(kev("o")), null, "Ctrl is required");
+  assert.equal(resolveAppShortcut(kev("o", { ...C_, altKey: true })), null, "AltGr / Alt combos are ignored");
+  assert.equal(resolveAppShortcut(kev("o", C_), { waitingPrimitive: true }), null);
+});
+
+test("waitChip: describes what the game waits for", () => {
+  assert.deepEqual(waitChip({ loaded: false }), { kind: "idle", text: "" });
+  assert.equal(waitChip({ loaded: true, quit: true }).kind, "quit");
+  assert.deepEqual(waitChip({ loaded: true, pending: null }), { kind: "run", text: "実行中" });
+  assert.equal(waitChip({ loaded: true, pending: req(), busy: true }).kind, "run");
+  assert.equal(waitChip({ loaded: true, pending: null, error: "x" }).kind, "error");
+  assert.deepEqual(waitChip({ loaded: true, pending: req({ input_type: "EnterKey" }) }), { kind: "enter", text: "Enter で続行" });
+  assert.equal(waitChip({ loaded: true, pending: req({ input_type: "IntValue", one_input: true }) }).text, "数値入力・1文字");
+  assert.equal(waitChip({ loaded: true, pending: req({ input_type: "StrValue", timelimit: 3000 }) }).text, "文字列入力・時間制限");
+  assert.equal(waitChip({ loaded: true, pending: req({ input_type: "PrimitiveMouseKey" }) }).kind, "mouse");
+});
+
+test("zoom steps clamp to the ladder; 0 resets", () => {
+  assert.equal(stepZoom(1, 1), 1.1);
+  assert.equal(stepZoom(1, -1), 0.9);
+  assert.equal(stepZoom(1.2, 1), 1.25, "between steps snaps to the next one");
+  assert.equal(stepZoom(ZOOM_STEPS.at(-1), 1), ZOOM_STEPS.at(-1));
+  assert.equal(stepZoom(ZOOM_STEPS[0], -1), ZOOM_STEPS[0]);
+  assert.equal(stepZoom(2, 0), 1);
+  assert.equal(clampZoom("abc"), 1);
+  assert.equal(clampZoom(9), ZOOM_STEPS.at(-1));
+  assert.equal(clampZoom(0.1), ZOOM_STEPS[0]);
+});
+
+test("findMatches / relativeTime / formatPosition", () => {
+  assert.deepEqual(findMatches(["Alpha", "beta", "ALPHABET", ""], "alpha"), [0, 2]);
+  assert.deepEqual(findMatches(["a"], ""), []);
+  const now = 1_700_000_000;
+  assert.equal(relativeTime(0, now), "");
+  assert.equal(relativeTime(now - 5, now), "たった今");
+  assert.equal(relativeTime(now - 125, now), "2分前");
+  assert.equal(relativeTime(now - 7200, now), "2時間前");
+  assert.equal(relativeTime(now - 86400 * 3, now), "3日前");
+  assert.match(relativeTime(now - 86400 * 90, now), /^\d{4}\/\d{2}\/\d{2}$/);
+  assert.equal(formatPosition({ filename: "A.ERB", line_no: 12 }), "A.ERB:12");
+  assert.equal(formatPosition({ filename: "A.ERB", line_no: 0 }), "A.ERB");
+  assert.equal(formatPosition(null), "");
+});
+
+test("diagnostics helpers: mapping, summary and copy text", () => {
+  const list = [
+    ...diagnosticsFrom([{ message: "w", level: "Warn", position: { filename: "X.ERB", line_no: 3 } }, { message: "odd", level: "?" }], "load"),
+    errorDiagnostic("boom"),
+  ];
+  assert.equal(list[1].level, "Warn", "unknown levels fall back to Warn");
+  assert.deepEqual(diagnosticsSummary(list), { count: 3, errors: 1, warnings: 2, worst: "Error" });
+  assert.deepEqual(diagnosticsSummary([]), { count: 0, errors: 0, warnings: 0, worst: null });
+  assert.equal(diagnosticsText(list), "[警告] X.ERB:3 w\n[警告] odd\n[エラー] boom");
+});
+
+test("controller diagnostics: snapshot replaces, batches append new warnings and errors, rejected input is not logged", async () => {
+  const notes = [];
+  const timers = fakeTimers();
+  const invoke = mockInvoke({
+    get_session_state: snapshot({ warnings: [{ message: "load", level: "Warn", position: null }], pending_input: req() }),
+    submit_text_input: (a) => (a.text === "bad"
+      ? batch({ rejected: true, error: "数値を入力してください", pending_input: req() })
+      : batch({ warnings: [{ message: "rt", level: "Warn", position: null }], error: "runtime boom", pending_input: req({ id: 2 }) })),
+  });
+  const ctrl = createSessionController({ invoke, timers, onNotify: (n) => notes.push(n) });
+  await ctrl.init();
+  assert.deepEqual(ctrl.state.diagnostics.map((d) => d.message), ["load"]);
+  await ctrl.submitText("bad");
+  assert.equal(ctrl.state.diagnostics.length, 1, "rejected input feedback is not a diagnostic");
+  await ctrl.submitText("1");
+  assert.deepEqual(ctrl.state.diagnostics.map((d) => [d.level, d.message, d.source]),
+    [["Warn", "load", "load"], ["Warn", "rt", "runtime"], ["Error", "runtime boom", "error"]]);
+  assert.ok(notes.some((n) => n.kind === "diagnostics" && n.added === 2));
+  ctrl.clearDiagnostics();
+  assert.equal(ctrl.state.diagnostics.length, 0);
+  ctrl.applySnapshot(snapshot({ warnings: [] }));
+  assert.equal(ctrl.state.diagnostics.length, 0);
+  const many = Array.from({ length: MAX_DIAGNOSTICS + 10 }, (_, i) => ({ message: `m${i}`, level: "Warn" }));
+  ctrl.applyBatch(batch({ warnings: many }));
+  assert.equal(ctrl.state.diagnostics.length, MAX_DIAGNOSTICS, "capped, newest kept");
+  assert.equal(ctrl.state.diagnostics.at(-1).message, `m${MAX_DIAGNOSTICS + 9}`);
+  ctrl.dispose();
+});
+
+test("controller launcher IPC: get_recent_games / remove_recent_game / resolve_game_dir", async () => {
+  const entry = { path: "E:/g", title: "G", last_played: 1, exists: true };
+  const { ctrl, invoke } = makeController({
+    get_recent_games: [entry],
+    remove_recent_game: [],
+    resolve_game_dir: (a) => (a.path.endsWith("Emuera.exe") ? "E:/g" : null),
+  });
+  assert.deepEqual(await ctrl.loadRecent(), [entry]);
+  assert.deepEqual(await ctrl.removeRecent("E:/g"), []);
+  assert.deepEqual(invoke.of("remove_recent_game"), [{ path: "E:/g" }]);
+  assert.equal(await ctrl.resolveDroppedDir("E:/g/Emuera.exe"), "E:/g");
+  assert.equal(await ctrl.resolveDroppedDir("E:/x.txt"), null);
+  const failing = makeController({ get_recent_games: () => { throw new Error("io"); } });
+  assert.deepEqual(await failing.ctrl.loadRecent(), [], "launcher still renders when the list cannot be read");
+});
+
+test("ConfigDialog model: defaults, change tracking, reset to default (fixed fields untouched), search", async () => {
+  const cfg = sampleConfig();
+  const defaults = { ...sampleConfig(), max_log: 5000, fore_color: C(192, 192, 192), window_maximized: true };
+  const invoke = mockInvoke({ get_config: { config: cfg, fixed_keys: ["WindowMaximixed"], defaults } });
+  const m = createConfigModel(invoke);
+  await m.load();
+  assert.ok(m.hasDefaults);
+  assert.equal(m.isChanged("max_log"), false);
+  assert.ok(m.differsFromDefault("max_log"));
+  assert.ok(m.set("max_log", "77"));
+  assert.ok(m.isChanged("max_log"));
+  assert.ok(m.resetToDefault("max_log"));
+  assert.equal(m.get("max_log"), 5000);
+  assert.equal(m.differsFromDefault("max_log"), false);
+  assert.ok(m.set("fore_color", "#010203"));
+  assert.ok(m.differsFromDefault("window_maximized"), "fixed field differs…");
+  const changed = m.resetAllToDefault();
+  assert.ok(changed.includes("fore_color"));
+  assert.ok(!changed.includes("window_maximized"), "…but stays as _fixed.config set it");
+  assert.equal(m.get("window_maximized"), cfg.window_maximized);
+  assert.deepEqual(m.get("fore_color"), C(192, 192, 192));
+  assert.equal(m.resetToDefault("window_maximized"), false);
+
+  const noDefaults = createConfigModel(mockInvoke({ get_config: { config: sampleConfig(), fixed_keys: [] } }));
+  await noDefaults.load();
+  assert.equal(noDefaults.hasDefaults, false);
+  assert.equal(noDefaults.differsFromDefault("max_log"), false);
+  assert.equal(noDefaults.resetToDefault("max_log"), false);
+
+  const f = (k) => CONFIG_FIELDS.find((x) => x.key === k);
+  assert.ok(fieldMatches(f("max_log"), "履歴"), "label");
+  assert.ok(fieldMatches(f("max_log"), "maxlog"), "code name, case-insensitive");
+  assert.ok(fieldMatches(f("scroll_height"), "ホイール"), "description");
+  assert.ok(!fieldMatches(f("max_log"), "フォント"));
+  assert.ok(fieldMatches(f("max_log"), "  "), "blank query matches everything");
+});
+
+test("LlmDialog model: load, validation/coercion, presets, fetchModels, testConnection, save", async () => {
+  const initial = {
+    enabled: false, base_url: "http://localhost:1234/v1", api_key: "", model: "",
+    reasoning_effort: "none", temperature: 0.7, max_tokens: 512, timeout_secs: 60, system_prompt: "",
+  };
+  const invoke = mockInvoke({
+    get_llm_config: initial,
+    list_llm_models: [{ id: "gemma4-12b-qat-uncensored-hauhaucs-balanced", owned_by: "organization_owner" }],
+    test_llm_connection: (a) => ({
+      ok: true, endpoint: a.config.base_url, model: a.config.model, reply: "接続OK",
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }, models_count: 1, elapsed_ms: 42, error: null,
+    }),
+    save_llm_config: (a) => a.config,
+  });
+
+  const m = createLlmModel(invoke);
+  assert.equal(LLM_PRESETS.length, 3);
+  await m.load();
+  assert.equal(m.dirty, false);
+
+  assert.equal(m.set("temperature", "2.5"), false, "temperature out of range");
+  assert.equal(m.set("max_tokens", "0"), false, "max_tokens < 1");
+  assert.equal(m.set("timeout_secs", "0"), false, "timeout < 1");
+  assert.equal(m.set("reasoning_effort", "invalid"), false);
+
+  assert.ok(m.applyPreset("openai"));
+  assert.equal(m.config.base_url, "https://api.openai.com/v1");
+  assert.equal(m.config.reasoning_effort, null);
+  assert.ok(m.set("api_key", "sk-secret"));
+  assert.ok(m.applyPreset("lmstudio"));
+  assert.equal(m.config.base_url, "http://localhost:1234/v1");
+  assert.equal(m.config.api_key, "", "local preset clears cloud api_key");
+  assert.equal(m.config.reasoning_effort, "none");
+
+  const models = await m.fetchModels();
+  assert.equal(models.length, 1);
+  assert.ok(m.set("model", models[0].id));
+  assert.ok(m.set("enabled", true));
+  assert.ok(m.set("temperature", ""));
+  assert.equal(m.config.temperature, null);
+  assert.ok(m.dirty);
+
+  const testRes = await m.testConnection("  テスト  ");
+  assert.ok(testRes.ok);
+  assert.equal(testRes.reply, "接続OK");
+  assert.equal(invoke.of("test_llm_connection")[0].prompt, "テスト");
+
+  await m.save();
+  assert.equal(m.dirty, false);
+  assert.equal(invoke.of("save_llm_config")[0].config.enabled, true);
+
+  assert.ok(m.set("model", "other"));
+  m.reset();
+  assert.equal(m.dirty, false);
+  assert.equal(m.config.model, "gemma4-12b-qat-uncensored-hauhaucs-balanced");
+});
+
+
+test("AI helpers identify loopback endpoints and unsafe input modes", async () => {
+  const { isLoopbackUrl, isUnsafeForAiAuto, LLM_PROFILE_KEYS, LLM_PROFILE_LABELS, nextRequestId } = await import("./ui.mjs");
+  for (const url of ["http://localhost:1234/v1", "http://127.42.0.1", "http://[::1]:1234"]) {
+    assert.equal(isLoopbackUrl(url), true, url);
+  }
+  for (const url of ["localhost", "http://x.localhost", "http://localhost.", "ftp://localhost", "https://127.example.com", "https://localhost.example.com", "https://localhost@remote.example", "http://[::2]"]) {
+    assert.equal(isLoopbackUrl(url), false, url);
+  }
+  for (const pending of [null, req(), req({ timelimit: -1 })]) {
+    assert.equal(isUnsafeForAiAuto(pending), false);
+  }
+  for (const pending of [req({ timelimit: 0 }), req({ timelimit: 100 }), req({ input_type: "PrimitiveMouseKey" }),
+    req({ input_type: "EnterKey" }), req({ input_type: "AnyKey" }), req({ input_type: "Void" })]) {
+    assert.equal(isUnsafeForAiAuto(pending), true);
+  }
+  assert.deepEqual(LLM_PROFILE_KEYS, ["fast_ui", "translate", "deep_debug", "structured_json", "embedding", "story"]);
+  assert.deepEqual(Object.keys(LLM_PROFILE_LABELS), LLM_PROFILE_KEYS);
+  const first = nextRequestId("translate");
+  const second = nextRequestId("translate");
+  assert.match(first, /^translate-\d+-\d+$/);
+  assert.equal(Number(second.split("-").at(-1)), Number(first.split("-").at(-1)) + 1);
+});
+
+test("LLM policy, profile overrides and remote connection opt-in preserve legacy settings", async () => {
+  const initial = { enabled: true, base_url: "http://localhost:1234/v1" };
+  const invoke = mockInvoke({
+    get_llm_config: initial,
+    save_llm_config: ({ config }) => config,
+    list_llm_models: { ok: true, data: [{ id: "model" }] },
+    test_llm_connection: { ok: true, data: { ok: true, reply: "ok" } },
+  });
+  const m = await createLlmModel(invoke).load();
+  assert.deepEqual(m.config, initial);
+  assert.equal(m.dirty, false);
+  assert.equal(m.setProfileField("translate", "max_tokens", "128"), true);
+  assert.equal(m.setProfileField("translate", "max_tokens", "1.5"), false);
+  assert.equal(m.setProfileField("translate", "temperature", "2.1"), false);
+  assert.equal(m.setProfileField("translate", "timeout_secs", "601"), false);
+  assert.equal(m.setProfileField("translate", "reasoning_effort", "invalid"), false);
+  assert.equal(m.setProfileField("invalid", "model", "test"), false);
+  assert.equal(m.setProfileField("translate", "enabled", true), false);
+  assert.equal(m.setProfileField("translate", "base_url", "invalid"), false);
+  assert.equal(m.setProfileField("story", "base_url", "https://example.com/v1"), true);
+  m.clearProfile("story");
+  assert.deepEqual(m.config.profiles, { translate: { max_tokens: 128 } });
+  m.setProfileField("translate", "max_tokens", "");
+  assert.deepEqual(m.config, initial);
+  assert.equal(m.dirty, false);
+  m.setProfileField("embedding", "model", "embedder");
+  assert.equal(m.clearProfile("embedding"), true);
+  assert.equal(m.dirty, false);
+  assert.equal(m.set("remote_policy", "invalid"), false);
+  assert.equal(m.set("remote_policy", "confirm_remote"), true);
+  assert.equal(m.set("mask_sensitive", false), true);
+  m.setProfileField("translate", "model", "translator");
+  await m.save();
+  assert.equal(m.dirty, false);
+  assert.equal(m.config.remote_policy, "confirm_remote");
+  assert.equal(m.config.mask_sensitive, false);
+  assert.deepEqual(m.config.profiles.translate, { model: "translator" });
+  assert.deepEqual(await m.fetchModels(), [{ id: "model" }]);
+  assert.equal(Object.hasOwn(invoke.of("list_llm_models")[0], "allow_remote"), false);
+  assert.equal((await m.testConnection("確認", true)).reply, "ok");
+  assert.equal(invoke.of("test_llm_connection")[0].allow_remote, true);
+});
+
+test("settings model retries a backend confirmation with its token and original draft", async () => {
+  const draft = { base_url: "https://remote.example", enabled: true, remote_policy: "confirm_remote" };
+  const needed = { endpoint: draft.base_url, preview: "テスト", confirm_token: "settings-token" };
+  const invoke = mockInvoke({
+    get_llm_config: draft,
+    list_llm_models: (args) => args.confirm_token === needed.confirm_token
+      ? { ok: true, data: [{ id: "model" }] } : { needs_confirmation: needed },
+  });
+  const model = await createLlmModel(invoke, async (confirmation) => {
+    assert.deepEqual(confirmation, needed);
+    model.set("base_url", "https://new.example");
+    return true;
+  }).load();
+  assert.deepEqual(await model.fetchModels(), [{ id: "model" }]);
+  assert.deepEqual(invoke.of("list_llm_models"), [
+    { config: draft },
+    { config: draft, allow_remote: true, confirm_token: "settings-token" },
+  ]);
+});
+
+test("automatic subtitles require safe pending input, an enabled LLM and an authorized endpoint", async () => {
+  const { canAutoSubtitle } = await import("./app.mjs");
+  const state = { snapshot: { loaded: true }, pending: req() };
+  const config = { enabled: true, base_url: "http://localhost:1234" };
+  assert.equal(canAutoSubtitle(state, config), true);
+  for (const pending of [null, req({ timelimit: 0 }), req({ input_type: "PrimitiveMouseKey" })]) {
+    assert.equal(canAutoSubtitle({ ...state, pending }, config), false);
+  }
+  assert.equal(canAutoSubtitle({ ...state, busy: true }, config), false);
+  assert.equal(canAutoSubtitle(state, { ...config, enabled: false }), false);
+  const remote = { ...config, profiles: { translate: { base_url: "https://remote.example" } } };
+  assert.equal(canAutoSubtitle(state, { ...remote, remote_policy: "confirm_remote" }), false);
+  assert.equal(canAutoSubtitle(state, { ...remote, remote_policy: "allow_remote" }), true);
+});
+
+test("AI remote confirmation retries only after approval and respects cancellation", async () => {
+  const { callWithRemoteConfirm } = await import("./app.mjs");
+  const confirmation = { endpoint: "https://remote.example", preview: "masked", confirm_token: "token-1" };
+  const args = (allow_remote, confirm_token) => ({ request_id: "test", allow_remote, confirm_token });
+  const calls = [];
+  const invoke = async (payload) => {
+    calls.push(payload);
+    return payload.allow_remote && payload.confirm_token === confirmation.confirm_token
+      ? { ok: true } : { needs_confirmation: confirmation };
+  };
+  assert.deepEqual(await callWithRemoteConfirm(invoke, args, { confirmRemote: async (details) => {
+    assert.deepEqual(details, confirmation);
+    return true;
+  } }), { ok: true });
+  assert.deepEqual(calls, [args(false), args(true, "token-1")]);
+  calls.length = 0;
+  assert.equal(await callWithRemoteConfirm(invoke, args, { confirmRemote: async () => false }), null);
+  const abort = new AbortController();
+  assert.equal(await callWithRemoteConfirm(invoke, args, { signal: abort.signal, confirmRemote: async () => {
+    abort.abort();
+    return true;
+  } }), null);
+  assert.deepEqual(calls, [args(false), args(false)]);
+});
+
+class TestElement {
+  constructor(tag, doc) {
+    this.tagName = tag.toUpperCase();
+    this.doc = doc;
+    this.children = [];
+    this.listeners = new Map();
+    this.dataset = {};
+    this.style = { setProperty() {} };
+    this.value = "";
+    this.className = "";
+    this.ownText = "";
+    this.classList = {
+      contains: (name) => this.className.split(" ").includes(name),
+      toggle: (name, force = !this.classList.contains(name)) => {
+        const names = this.className.split(" ").filter((n) => n && n !== name);
+        if (force) names.push(name);
+        this.className = names.join(" ");
+      },
+      add: (...names) => names.forEach((name) => this.classList.toggle(name, true)),
+      remove: (...names) => names.forEach((name) => this.classList.toggle(name, false)),
+    };
+  }
+  get textContent() { return this.ownText + this.children.map((child) => child.textContent).join(""); }
+  set textContent(text) { this.replaceChildren(); this.ownText = String(text ?? ""); }
+  get lastChild() { return this.children.at(-1); }
+  appendChild(child) { this.append(child); return child; }
+  append(...children) { for (const child of children) { child.parentNode = this; this.children.push(child); } }
+  prepend(child) { child.parentNode = this; this.children.unshift(child); }
+  removeChild(child) { this.children.splice(this.children.indexOf(child), 1); child.parentNode = null; }
+  remove() { this.parentNode?.removeChild(this); }
+  replaceChildren(...children) { while (this.lastChild) this.lastChild.remove(); this.ownText = ""; this.append(...children); }
+  setAttribute(key, value) {
+    if (key === "data-ai-tab") this.dataset.aiTab = value;
+    this[key] = ["disabled", "hidden"].includes(key) ? true : value;
+  }
+  addEventListener(name, listener) {
+    const listeners = this.listeners.get(name) ?? [];
+    listeners.push(listener);
+    this.listeners.set(name, listeners);
+  }
+  dispatch(name, event = {}) {
+    return Promise.all((this.listeners.get(name) ?? []).map((fn) =>
+      fn({ target: this, preventDefault() {}, stopPropagation() {}, ...event })));
+  }
+  click() { if (!this.disabled) return this.dispatch("click"); }
+  focus() { this.doc.activeElement = this; }
+  select() {}
+  scrollIntoView(options) { this.scrolled = options; }
+  getBoundingClientRect() { return { width: 760, height: 480 }; }
+  findAll(predicate) {
+    return this.children.flatMap((child) => [...(predicate(child) ? [child] : []), ...child.findAll(predicate)]);
+  }
+  querySelectorAll(selector) {
+    if (selector === "[data-ai-tab]") return this.findAll((node) => node.dataset.aiTab);
+    if (selector.startsWith(".")) return this.findAll((node) => node.classList.contains(selector.slice(1)));
+    return [];
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+}
+
+function testDocument() {
+  const doc = {};
+  doc.createElement = (tag) => new TestElement(tag, doc);
+  doc.createTextNode = (text) => Object.assign(doc.createElement("#text"), { textContent: text });
+  doc.documentElement = doc.createElement("html");
+  doc.body = doc.createElement("body");
+  doc.documentElement.append(doc.body);
+  doc.getElementById = (id) => doc.body.findAll((node) => node.id === id)[0];
+  doc.querySelector = (selector) => doc.body.querySelector(selector);
+  doc.addEventListener = () => {};
+  return doc;
+}
+
+function buttonByText(root, label) {
+  const button = root.findAll((node) => node.tagName === "BUTTON" && node.textContent === label).at(-1);
+  assert.ok(button, label);
+  return button;
+}
+
+test("debug AI previews validated watches and adds them without executing debug commands", async () => {
+  const calls = [];
+  const doc = testDocument();
+  const { model, modal } = showDebugDialog({ doc, invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    return {};
+  }, invokeAi: async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { ok: true, data: { summary: "候補", suggestions: [
+      { expr: "FLAG:0", label: "進行状況", reason: "条件分岐", valid: true, preview_value: 0 },
+      { expr: "BAD", valid: false, validation_error: "未定義" },
+    ] } };
+  } });
+  doc.getElementById("dbg-ai-goal").value = "条件を調べたい";
+  await buttonByText(modal.body, "AI 提案").click();
+  assert.deepEqual(calls.find(([cmd]) => cmd === "suggest_debug_watches")[1], { goal: "条件を調べたい" });
+  assert.match(modal.body.textContent, /FLAG:0進行状況条件分岐0/);
+  assert.match(modal.body.textContent, /無効: 未定義/);
+  const buttons = modal.body.findAll((n) => n.tagName === "BUTTON" && n.textContent === "追加");
+  const [valid, invalid] = buttons;
+  assert.equal(invalid.disabled, true);
+  invalid.click();
+  assert.deepEqual(model.watches, []);
+  await valid.click();
+  assert.deepEqual(model.watches.map((w) => w.expr), ["FLAG:0"]);
+  assert.deepEqual(calls.at(-1), ["get_debug_state", { watch_exprs: ["FLAG:0"] }]);
+  assert.ok(!calls.some(([cmd]) => cmd === "run_debug_command"));
+});
+
+test("debug cause analysis and LLM traces render structured fields", async () => {
+  const calls = [];
+  const doc = testDocument();
+  const { model, modal } = showDebugDialog({ doc, invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "get_llm_traces") return [{
+      feature: "分析", profile: "deep_debug", model: "モデル", is_remote: true, elapsed_ms: 32,
+      fallback_reason: "代替理由", error: "失敗理由", prompt_summary: "要約", raw_snippet: "<raw>",
+      validated_snippet: "検証済み",
+    }];
+    if (cmd === "analyze_debug_trace") return { ok: true, data: {
+      summary: "調査結果", hypotheses: [{ cause: "条件分岐", evidence: "記録の根拠", confidence: 0.8 }],
+      cautions: ["要確認"], suggested_watches: [{ expr: "FLAG:1", valid: true, preview_value: 42 },
+        { expr: "ERR", valid: false, validation_error: "無効な式" }],
+    } };
+    return {};
+  } });
+  model.addWatch("FLAG:0");
+  await buttonByText(modal.body, "トレース").click();
+  doc.getElementById("dbg-trace-question").value = "なぜ止まった？";
+  await buttonByText(modal.body, "AI 原因分析").click();
+  const [, args] = calls.find(([cmd]) => cmd === "analyze_debug_trace");
+  assert.deepEqual({ ...args, request_id: undefined }, {
+    question: "なぜ止まった？", watch_exprs: ["FLAG:0"], allow_remote: false, request_id: undefined,
+  });
+  assert.ok(args.request_id);
+  assert.match(modal.body.textContent, /調査結果条件分岐確信度: 0.8記録の根拠要確認/);
+  const [valid, invalid] = modal.body.findAll((n) => n.textContent === "ウォッチに追加" && n.tagName === "BUTTON");
+  assert.equal(invalid.disabled, true);
+  await valid.click();
+  assert.deepEqual(model.watches.map((w) => w.expr), ["FLAG:0", "FLAG:1"]);
+  await buttonByText(modal.body, "LLM トレース").click();
+  await buttonByText(modal.body, "更新").click();
+  assert.deepEqual(calls.filter(([cmd]) => cmd === "get_llm_traces"), [["get_llm_traces", {}], ["get_llm_traces", {}]]);
+  for (const text of ["分析", "deep_debug", "モデル", "リモート", "32 ms", "代替理由", "失敗理由", "要約", "<raw>", "検証済み"]) {
+    assert.ok(modal.body.textContent.includes(text), text);
+  }
+  assert.equal(modal.body.findAll((n) => n.tagName === "DETAILS").length, 1);
+});
+
+test("macro draft only writes the explicitly selected key", async () => {
+  const doc = testDocument();
+  const calls = [];
+  const macros = { groups: [], activeGroup: 0, getMacro: () => "", setMacro: (...args) => calls.push(args) };
+  const { modal } = showMacroDialog({ doc, macros, invokeAi: async (cmd, args) => {
+    assert.equal(cmd, "draft_key_macro");
+    assert.deepEqual(args, { goal: "二つの操作" });
+    return { ok: true, data: { summary: "下書き", sequence: "1\\n2", explanation: "順に入力", cautions: ["順序を確認"] } };
+  } });
+  doc.getElementById("macro-ai-goal").value = "二つの操作";
+  await buttonByText(modal.body, "AI 下書き").click();
+  assert.ok(modal.body.textContent.includes("1\\n2順に入力順序を確認"));
+  assert.deepEqual(calls, []);
+  const [key] = modal.body.findAll((n) => n["aria-label"] === "反映先のキー");
+  assert.deepEqual(key.children.map((n) => n.textContent), Array.from({ length: 12 }, (_, i) => `F${i + 1}`));
+  key.value = "11";
+  await buttonByText(modal.body, "キーに反映").click();
+  assert.deepEqual(calls, [[11, "1\\n2"]]);
+});
+
+async function testBoot(handlers) {
+  const doc = testDocument();
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const sourceTags = html.matchAll(/<([a-z]+)\b([^<>]*)>/gi);
+  for (const [, tag, attrs] of sourceTags) {
+    const id = attrs.match(/\bid="([^"]+)"/)?.[1];
+    const tab = attrs.match(/\bdata-ai-tab="([^"]+)"/)?.[1];
+    if (!id && !tab) continue;
+    const node = doc.createElement(tag);
+    node.id = id;
+    node.className = attrs.match(/\bclass="([^"]+)"/)?.[1] ?? "";
+    node.hidden = /\shidden(?:\s|$)/.test(attrs);
+    node.disabled = /\sdisabled(?:\s|$)/.test(attrs);
+    if (tab) node.dataset.aiTab = tab;
+    (tab ? doc.getElementById("ai-drawer") : doc.body).append(node);
+  }
+  const calls = [];
+  const keys = doc.createElement("window");
+  const win = { document: doc, addEventListener: keys.addEventListener.bind(keys), setTimeout: () => 1, clearTimeout() {} };
+  const app = bootDom({ window: win, invoke: async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "get_session_state") return snapshot({ lines: [line("森に入った"), line("町へ戻った")] });
+    return handlers[cmd]?.(args);
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  return { ...app, calls, doc, keys, $: doc.getElementById };
+}
+
+test("choices tab blocks timed and primitive waits and only sets the input field", async () => {
+  const { ctrl, calls, doc, $ } = await testBoot({ filter_choices: () => ({ ok: true, data: {
+    summary: "候補", matches: [{ value: 0, label: "町へ", reason: "安全な道", score: 0.9 }],
+  } }) });
+  await $("ai-drawer").findAll((node) => node.dataset.aiTab === "choices")[0].click();
+  assert.equal($("ai-choices").hidden, false);
+  $("ai-choice-goal").value = "安全な道";
+  for (const pending of [
+    req({ timelimit: 0 }), req({ input_type: "PrimitiveMouseKey" }),
+    ...["TINPUT", "INPUTMOUSEKEY", "TWAIT"].map((input_type) => req({ input_type })),
+  ]) {
+    ctrl.applySnapshot(snapshot({ pending_input: pending }));
+    assert.equal($("ai-choice-filter").disabled, true);
+    assert.match($("ai-choice-status").textContent, /絞り込めません/);
+    await $("ai-choice-filter").dispatch("click");
+  }
+  assert.ok(!calls.some(([cmd]) => cmd === "filter_choices"));
+  ctrl.applySnapshot(snapshot({ pending_input: req({ one_input: true }) }));
+  await $("ai-choice-filter").click();
+  const [, args] = calls.find(([cmd]) => cmd === "filter_choices");
+  assert.equal(args.goal, "安全な道");
+  assert.equal(args.allow_remote, false);
+  assert.match($("ai-choice-results").textContent, /町へ \(0\)安全な道/);
+  await buttonByText($("ai-choice-results"), "入力欄にセット").click();
+  assert.equal($("input").value, "0");
+  assert.equal(doc.activeElement, $("input"));
+  assert.ok(!calls.some(([cmd]) => cmd.startsWith("submit_")));
+});
+
+test("Ctrl+F exact search and semantic search with fallback and hit navigation", async () => {
+  const { ctrl, calls, keys, $ } = await testBoot({ semantic_search_log: () => ({ ok: true, fallback_used: "keyword_ngram",
+    data: { mode: "keyword_ngram", hits: [{ line_index: 1, preview: "町へ戻った", score: 0.8 }] },
+  }) });
+  await keys.dispatch("keydown", { key: "f", ctrlKey: true });
+  assert.equal($("searchbar").classList.contains("hidden"), false);
+  const [first, second] = $("lines").children;
+  const input = $("search-input");
+  input.value = "森";
+  await input.dispatch("input");
+  assert.equal($("search-count").textContent, "1 / 1");
+  assert.ok(first.classList.contains("search-current"));
+  assert.ok(!second.classList.contains("search-hit"));
+  assert.ok(!calls.some(([cmd]) => cmd === "semantic_search_log"));
+  await $("search-mode-ai").click();
+  assert.equal($("search-mode-exact")["aria-pressed"], "false");
+  assert.equal($("search-mode-ai")["aria-pressed"], "true");
+  input.value = "帰還";
+  await input.dispatch("keydown", { key: "Enter" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const [, args] = calls.find(([cmd]) => cmd === "semantic_search_log");
+  assert.equal(args.query, "帰還");
+  assert.equal(args.allow_remote, false);
+  assert.ok(args.request_id && args.max_results > 0);
+  assert.match($("search-ai-results").textContent, /キーワード検索（代替処理）/);
+  await buttonByText($("search-ai-results"), "町へ戻った").click();
+  assert.deepEqual(second.scrolled, { block: "center" });
+  assert.ok(second.classList.contains("search-hit") && second.classList.contains("search-current"));
+  assert.ok(!first.classList.contains("search-hit"));
+  ctrl.applySnapshot(snapshot());
+  assert.equal($("search-ai-results").hidden, true);
+  assert.equal($("search-ai-results").textContent, "");
+});
+
+test("semantic search cancels replaced and closed requests and ignores late results", async () => {
+  const inflight = [];
+  const { calls, actions, $ } = await testBoot({
+    semantic_search_log: (args) => new Promise((resolve) => inflight.push({ args, resolve })),
+  });
+  actions.search();
+  await $("search-mode-ai").click();
+  $("search-input").value = "帰還";
+  const first = $("search-run-ai").click();
+  const second = $("search-run-ai").click();
+  await $("search-input").dispatch("keydown", { key: "Escape" });
+  assert.deepEqual(calls.filter(([cmd]) => cmd === "cancel_llm_request").map(([, args]) => args.request_id),
+    inflight.map(({ args }) => args.request_id));
+  assert.equal(inflight.length, 2);
+  for (const { resolve } of inflight) resolve({ ok: true, data: { hits: [{ line_index: 0, preview: "古い結果" }] } });
+  await Promise.all([first, second]);
+  assert.equal($("search-ai-results").hidden, true);
+  assert.equal($("search-ai-results").textContent, "");
+});
+
+
+test("script LLM IPC failure refreshes and clears the async wait", async () => {
+  const invoke = mockInvoke({
+    resolve_async_llm: async () => { throw new Error("IPC disconnected"); },
+    get_session_state: snapshot({ epoch: 2, pending_input: req() }),
+    cancel_llm_request: true,
+  });
+  const ctrl = createSessionController({ invoke });
+  ctrl.applySnapshot(snapshot({ epoch: 1, pending_async: { request_id: 42, kind: "chat" } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctrl.state.pending_async, null);
+  assert.equal(ctrl.state.epoch, 2);
+  assert.equal(invoke.of("get_session_state").length, 1);
+  assert.deepEqual(invoke.of("cancel_llm_request"), [{ request_id: "async-42" }]);
+});
+
+test("script LLM confirmation decline cancels the request and resumes from its batch", async () => {
+  const pending_async = { request_id: 17, kind: "chat", prompt_preview: "質問", stream: false };
+  const invoke = mockInvoke({
+    resolve_async_llm: { epoch: 7, needs_confirmation: { endpoint: "https://example.invalid", preview: "質問" } },
+    cancel_async_llm: batch({ epoch: 8, pending_input: req() }),
+  });
+  const ctrl = createSessionController({
+    invoke, timers: fakeTimers(), confirmRemote: async (details) => {
+      assert.equal(details.preview, "質問");
+      return false;
+    },
+  });
+  ctrl.applySnapshot(snapshot({ epoch: 7, pending_async, pending_input: req() }));
+  assert.equal(ctrl.state.pending_async, pending_async);
+  assert.equal(ctrl.canInput, false);
+  assert.equal(await ctrl.submitText("42"), null);
+  await flush();
+  assert.deepEqual(invoke.calls, [
+    { cmd: "resolve_async_llm", args: { request_id: 17, allow_remote: false } },
+    { cmd: "cancel_async_llm", args: { request_id: 17, reason: "declined" } },
+    { cmd: "cancel_llm_request", args: { request_id: "async-17" } },
+  ]);
+  assert.equal(ctrl.state.pending_async, null);
+  assert.equal(ctrl.canInput, true);
+});
+
+test("script LLM wait chip streams live text and its cancel button discards stale events", async () => {
+  let resolve;
+  const inference = new Promise((done) => { resolve = done; });
+  const { ctrl, calls, $ } = await testBoot({
+    resolve_async_llm: () => inference,
+    cancel_async_llm: () => batch({ epoch: 10, pending_input: req() }),
+  });
+  const pending_async = { request_id: 22, kind: "stream", prompt_preview: "物語", stream: true };
+  ctrl.applyBatch(batch({ epoch: 9, pending_async }));
+  const chip = $("wait-chip");
+  assert.match(chip.textContent, /AI 生成中…/);
+  assert.equal($("input").disabled, true);
+  assert.equal(ctrl.onAsyncChunk({ request_id: 22, epoch: 8, delta_content: "古い" }), false);
+  assert.equal(ctrl.onAsyncChunk({ request_id: 22, epoch: 9, delta_content: "続き" }), true);
+  assert.equal($("console-viewport").textContent, "続き");
+  await buttonByText(chip, "中断").click();
+  assert.deepEqual(calls.find(([name]) => name === "cancel_async_llm"), [
+    "cancel_async_llm", { request_id: 22, reason: "user_cancel" },
+  ]);
+  assert.equal($("input").disabled, false);
+  assert.equal(ctrl.state.asyncStreamText, "");
+  assert.equal(ctrl.onAsyncChunk({ request_id: 22, epoch: 9, delta_content: "古い" }), false);
+  resolve({ epoch: 9, data: batch({ epoch: 10, quit: true }) });
+  ctrl.applySnapshot(snapshot({ epoch: 9, pending_async }));
+  await flush();
+  assert.equal(ctrl.state.pending_async, null);
+  assert.equal(ctrl.state.quit, false);
+});
+
+test("positioned rows let clicks through to overflowing EM+EE <div> buttons", () => {
+  // erablue_resort: <div> の高さが行高を超えて後続の空行に重なる。後続の .line.positioned が
+  // div より上に積まれてもクリックを奪わないこと (行は素通し、中身の .btn/.seg のみヒット)。
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.line\.positioned\s*\{\s*pointer-events:\s*none;\s*\}/);
+  assert.match(css, /\.line\.positioned > \.btn, \.line\.positioned > \.seg\s*\{\s*pointer-events:\s*auto;\s*\}/);
 });

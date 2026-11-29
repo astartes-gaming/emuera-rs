@@ -147,7 +147,20 @@ fn set_state(proc: &mut Process, state: SystemStateCode) {
 
 /// `setWaitInput`: numeric system input.
 fn wait_int(proc: &mut Process) -> StepResult {
-    let req = proc.new_request(InputType::IntValue);
+    let flow = proc.console.flow_input_state();
+    if (flow.active || flow.is_str) && (flow.force_skip || (flow.can_skip && proc.console.messkip())) {
+        if flow.is_str {
+            proc.game.var_data.set_results(flow.def_str);
+        }
+        proc.state.pending_input_kind = Some(PendingScriptInput::System);
+        proc.last_response = Some(crate::console::InputResponse::Int(flow.def_int));
+        return StepResult::Continue;
+    }
+    let mut req = proc.new_request(if flow.is_str { InputType::StrValue } else { InputType::IntValue });
+    req.has_def_value = flow.active;
+    req.def_int_value = flow.def_int;
+    req.def_str_value = flow.def_str;
+    req.mouse_input = flow.mouse_input;
     proc.request_system_input(req)
 }
 
@@ -161,8 +174,23 @@ fn wait_any_key(proc: &mut Process) -> StepResult {
 /// Consumes the answer of a pending system input.
 fn take_system_int(proc: &mut Process) -> Option<i64> {
     proc.state.pending_input_kind = None;
-    match proc.take_response() {
-        Some(crate::console::InputResponse::Int(v)) => Some(v),
+    use crate::console::InputResponse;
+    let flow = proc.console.flow_input_state();
+    match proc.take_response()? {
+        InputResponse::Int(value) => Some(value),
+        InputResponse::IntMouse { value, mouse_button, modifiers } => {
+            crate::process::store_mouse_input(&mut proc.game.var_data, mouse_button, modifiers);
+            Some(value)
+        }
+        InputResponse::Str(value) if flow.is_str => {
+            proc.game.var_data.set_results(value);
+            Some(flow.def_int)
+        }
+        InputResponse::StrMouse { value, mouse_button, modifiers } if flow.is_str => {
+            proc.game.var_data.set_results(value);
+            crate::process::store_mouse_input(&mut proc.game.var_data, mouse_button, modifiers);
+            Some(flow.def_int)
+        }
         _ => None,
     }
 }
@@ -728,7 +756,12 @@ fn save_current_to(proc: &mut Process, slot: i64) -> Result<(), EmueraError> {
     let base = proc.save_base_dir().to_path_buf();
     let text = proc.game.var_data.savedata_text().to_string();
     let g = &proc.game;
-    save_load::save_to(&base, slot, &text, &g.config, &g.constant, &g.var_data)
+    save_load::save_to(&base, slot, &text, &g.config, &g.constant, &g.var_data)?;
+    if g.idents.llm_enabled() {
+        let path = save_load::save_file_path(&base, &g.config, slot)?;
+        proc.llm_state.save_memory(&path);
+    }
+    Ok(())
 }
 
 fn end_auto_save_call_save_info(proc: &mut Process) -> Step {
@@ -1027,6 +1060,8 @@ fn load_game_wait_input(proc: &mut Process, result: i64, opening: bool) -> Step 
     );
     proc.state.temp_load_slot = -1;
     loaded?;
+    let path = save_load::save_file_path(&base, &g.config, result)?;
+    proc.llm_state.load_memory(&path, g.idents.llm_enabled());
     proc.state.reset_static_privates();
     delete_prev_state(proc);
     begin_data_loaded(proc)

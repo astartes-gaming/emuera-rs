@@ -31,20 +31,17 @@ pub fn check_args(
 
         BuiltinMethodId::SaveText => {
             check_min_max(name, args, 2, 4)?;
-            let expected = [
-                ValueType::Str,
-                ValueType::Int,
-                ValueType::Int,
-                ValueType::Int,
-            ];
-            for (i, ty) in expected.iter().enumerate().take(args.len()) {
-                require_arg(name, args, i, *ty)?;
+            require_arg(name, args, 0, ValueType::Str)?;
+            require_file_arg(name, args, 1)?;
+            for i in 2..args.len() {
+                require_arg(name, args, i, ValueType::Int)?;
             }
             Ok(())
         }
         BuiltinMethodId::LoadText => {
             check_min_max(name, args, 1, 3)?;
-            for i in 0..args.len() {
+            require_file_arg(name, args, 0)?;
+            for i in 1..args.len() {
                 require_arg(name, args, i, ValueType::Int)?;
             }
             Ok(())
@@ -54,6 +51,42 @@ pub fn check_args(
             "system::check_args called with non-system method {name}"
         ))),
     }
+}
+
+/// SAVETEXT/LOADTEXT file argument: a text-file number, or (EM+EE) a path string.
+fn require_file_arg(name: &str, args: &[Option<Expr>], idx: usize) -> Result<(), EmueraError> {
+    match args.get(idx).and_then(Option::as_ref).map(Expr::value_type) {
+        Some(ValueType::Str) => Ok(()),
+        _ => require_arg(name, args, idx, ValueType::Int),
+    }
+}
+
+/// Resolves the SAVETEXT/LOADTEXT target: `textXX.txt` for a number, or a path relative to the game
+/// folder for a string (EM+EE). Paths with `..`, absolute paths and extensions outside
+/// `ValidExtension` (default `txt`) are refused (`None`).
+fn text_file_target(
+    args: &[Option<Expr>],
+    idx: usize,
+    force_savdir: bool,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Option<PathBuf>, EmueraError> {
+    let expr = args[idx].as_ref().unwrap();
+    if expr.value_type() == ValueType::Str {
+        let rel = eval_str(expr, ctx)?;
+        let ext = std::path::Path::new(&rel)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !ctx.config.valid_extensions().contains(&ext) {
+            return Ok(None);
+        }
+        return Ok(crate::methods::reflect::game_relative_path(ctx, &rel));
+    }
+    let no = eval_int(expr, ctx)?;
+    if !(0..=i64::from(i32::MAX)).contains(&no) {
+        return Ok(None);
+    }
+    resolve_text_file_path(no, force_savdir, ctx).map(Some)
 }
 
 pub fn eval(
@@ -128,22 +161,16 @@ pub fn eval(
                     "COLOR_FROMNAME関数にTransparentを指定することはできません",
                 ));
             }
-            let Some(rgb) = emuera_core::lookup_named_color(&name) else {
-                return Err(EmueraError::code(format!(
-                    "色名\"{name}\"を解釈できません"
-                )));
-            };
-            Ok(Value::Int(i64::from(rgb)))
+            // C# ColorFromNameMethod: unknown names return -1 (the throwing line is commented out).
+            Ok(Value::Int(emuera_core::lookup_named_color(&name).map_or(-1, i64::from)))
         }
         BuiltinMethodId::SaveText => {
             let text = eval_str(args[0].as_ref().unwrap(), ctx)?;
-            let no = eval_int(args[1].as_ref().unwrap(), ctx)?;
-            if !(0..=i64::from(i32::MAX)).contains(&no) {
-                return Ok(Value::Int(0));
-            }
             let force_savdir = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
             let force_utf8 = opt_int(args, 3, ctx)?.unwrap_or(0) != 0;
-            let path = resolve_text_file_path(no, force_savdir, ctx)?;
+            let Some(path) = text_file_target(args, 1, force_savdir, ctx)? else {
+                return Ok(Value::Int(0));
+            };
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -160,13 +187,11 @@ pub fn eval(
             }
         }
         BuiltinMethodId::LoadText => {
-            let no = eval_int(args[0].as_ref().unwrap(), ctx)?;
-            if !(0..=i64::from(i32::MAX)).contains(&no) {
-                return Ok(Value::Str(String::new()));
-            }
             let force_savdir = opt_int(args, 1, ctx)?.unwrap_or(0) != 0;
             let force_utf8 = opt_int(args, 2, ctx)?.unwrap_or(0) != 0;
-            let path = resolve_text_file_path(no, force_savdir, ctx)?;
+            let Some(path) = text_file_target(args, 0, force_savdir, ctx)? else {
+                return Ok(Value::Str(String::new()));
+            };
             if !path.is_file() {
                 return Ok(Value::Str(String::new()));
             }

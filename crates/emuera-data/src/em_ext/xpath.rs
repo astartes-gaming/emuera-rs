@@ -1,0 +1,466 @@
+use super::xml::{EmXmlDoc, NodeKind, XmlError, XmlTarget};
+use std::collections::HashSet;
+
+/// A parsed XPath expression for selecting nodes and attributes.
+#[derive(Debug, Clone)]
+pub struct XPathExpr {
+    paths: Vec<Path>,
+}
+
+#[derive(Debug, Clone)]
+struct Path {
+    absolute: bool,
+    steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone)]
+struct Step {
+    descendants: bool,
+    test: NodeTest,
+    predicates: Vec<Predicate>,
+}
+
+#[derive(Debug, Clone)]
+enum NodeTest {
+    SelfNode,
+    Parent,
+    Element(String),
+    Attribute(String),
+    Text,
+    Any,
+}
+
+#[derive(Debug, Clone)]
+enum Predicate {
+    Truth(Operand),
+    Compare(Operand, Comparison, Operand),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+    Contains(Operand, Operand),
+    StartsWith(Operand, Operand),
+}
+
+#[derive(Debug, Clone)]
+enum Operand {
+    Path(XPathExpr),
+    String(String),
+    Number(f64),
+    Position,
+    Last,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+fn invalid(message: &str) -> XmlError {
+    XmlError::new(format!("invalid XPath: {message}"))
+}
+
+impl XPathExpr {
+    /// Parses a selection expression and its predicates.
+    pub fn parse(input: &str) -> Result<Self, XmlError> {
+        let paths = split_outside(input, "|", false)?
+            .into_iter()
+            .map(Path::parse)
+            .collect::<Result<_, _>>()?;
+        Ok(Self { paths })
+    }
+
+    /// Selects unique targets in document order.
+    pub fn evaluate(&self, doc: &EmXmlDoc, context: XmlTarget) -> Vec<XmlTarget> {
+        if doc.node(context.0).is_none() || context.1.is_some_and(|index| index >= doc.attrs(context.0).len()) {
+            return Vec::new();
+        }
+        let selected: HashSet<_> = self.paths.iter()
+            .flat_map(|path| path.evaluate(doc, context))
+            .collect();
+        if selected.len() <= 1 {
+            return selected.into_iter().collect();
+        }
+        let mut result = Vec::with_capacity(selected.len());
+        let mut stack = vec![0];
+        while let Some(id) = stack.pop() {
+            let target = (id, None);
+            if selected.contains(&target) {
+                result.push(target);
+            }
+            for index in 0..doc.attrs(id).len() {
+                let target = (id, Some(index));
+                if selected.contains(&target) {
+                    result.push(target);
+                }
+            }
+            stack.extend(doc.node(id).unwrap().children.iter().rev().copied());
+        }
+        result
+    }
+}
+
+impl Path {
+    fn parse(input: &str) -> Result<Self, XmlError> {
+        let input = input.trim();
+        let absolute = input.starts_with('/');
+        if input == "/" {
+            return Ok(Self { absolute, steps: Vec::new() });
+        }
+        let mut parts = split_outside(input, "/", false)?.into_iter();
+        if absolute {
+            parts.next();
+        }
+        let mut steps = Vec::new();
+        let mut descendants = false;
+        for part in parts {
+            if part.is_empty() {
+                if descendants {
+                    return Err(invalid("consecutive empty path steps"));
+                }
+                descendants = true;
+            } else {
+                steps.push(Step::parse(part, descendants)?);
+                descendants = false;
+            }
+        }
+        if descendants || steps.is_empty() {
+            return Err(invalid("missing path step"));
+        }
+        Ok(Self { absolute, steps })
+    }
+
+    fn evaluate(&self, doc: &EmXmlDoc, target: XmlTarget) -> Vec<XmlTarget> {
+        let mut current = vec![if self.absolute { (0, None) } else { target }];
+        for step in &self.steps {
+            let mut seen = HashSet::new();
+            current = current.into_iter().flat_map(|context| step.evaluate(doc, context))
+                .filter(|target| seen.insert(*target)).collect();
+        }
+        current
+    }
+}
+
+impl Step {
+    fn parse(input: &str, descendants: bool) -> Result<Self, XmlError> {
+        let head = input.split_once('[').map_or(input, |(head, _)| head).trim();
+        if head.contains("::") {
+            return Err(invalid("unsupported XPath axis"));
+        }
+        let test = match head {
+            "." => NodeTest::SelfNode,
+            ".." => NodeTest::Parent,
+            "text()" => NodeTest::Text,
+            "node()" => NodeTest::Any,
+            _ => {
+                let (attribute, name) = head.strip_prefix('@').map_or((false, head), |name| (true, name));
+                if name != "*" {
+                    super::xml::check_name(name).map_err(|_| invalid("invalid node test"))?;
+                }
+                if attribute { NodeTest::Attribute(name.to_owned()) } else { NodeTest::Element(name.to_owned()) }
+            }
+        };
+        let mut suffix = input[head.len()..].trim();
+        let mut predicates = Vec::new();
+        while !suffix.is_empty() {
+            if !suffix.starts_with('[') {
+                return Err(invalid("unexpected characters after node test"));
+            }
+            let end = matching_end(suffix, '[', ']')?;
+            predicates.push(Predicate::parse(&suffix[1..end])?);
+            suffix = suffix[end + 1..].trim();
+        }
+        Ok(Self { descendants, test, predicates })
+    }
+
+    fn evaluate(&self, doc: &EmXmlDoc, context: XmlTarget) -> Vec<XmlTarget> {
+        let mut result = Vec::new();
+        let mut pending = vec![context];
+        while let Some(target) = pending.pop() {
+            result.extend(self.for_context(doc, target));
+            if self.descendants && target.1.is_none() {
+                pending.extend(doc.node(target.0).unwrap().children.iter().rev().map(|&child| (child, None)));
+            }
+        }
+        result
+    }
+
+    fn for_context(&self, doc: &EmXmlDoc, (id, attr): XmlTarget) -> Vec<XmlTarget> {
+        let node = doc.node(id).unwrap();
+        let mut candidates = match &self.test {
+            NodeTest::SelfNode => vec![(id, attr)],
+            NodeTest::Parent => {
+                if attr.is_some() {
+                    vec![(id, None)]
+                } else {
+                    node.parent.into_iter().map(|parent| (parent, None)).collect()
+                }
+            }
+            _ if attr.is_some() => Vec::new(),
+            NodeTest::Attribute(name) => doc.attrs(id).iter().enumerate()
+                .filter_map(|(index, (key, _))| (name == "*" || name == key).then_some((id, Some(index))))
+                .collect(),
+            test => node.children.iter().filter_map(|&child| {
+                let kind = &doc.node(child).unwrap().kind;
+                let matched = match test {
+                    NodeTest::Any => true,
+                    NodeTest::Element(name) => matches!(kind, NodeKind::Element { name: tag, .. } if name == "*" || name == tag),
+                    NodeTest::Text => matches!(kind, NodeKind::Text(_) | NodeKind::CData(_)),
+                    _ => unreachable!(),
+                };
+                matched.then_some((child, None))
+            }).collect(),
+        };
+        for predicate in &self.predicates {
+            let count = candidates.len();
+            let mut pos = 0;
+            candidates.retain(|&target| {
+                pos += 1;
+                predicate.matches(doc, target, pos, count, true)
+            });
+        }
+        candidates
+    }
+}
+
+fn matching_end(text: &str, open: char, close: char) -> Result<usize, XmlError> {
+    let mut quote = None;
+    let mut depth = 0;
+    for (index, ch) in text.char_indices() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(index);
+            }
+        }
+    }
+    Err(invalid("unclosed group"))
+}
+
+fn split_outside<'a>(text: &'a str, delimiter: &str, word: bool) -> Result<Vec<&'a str>, XmlError> {
+    let mut stack = Vec::new();
+    let mut quote = None;
+    let mut chunks = Vec::new();
+    let mut begin = 0;
+    for (index, ch) in text.char_indices() {
+        if index < begin {
+            continue;
+        }
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if stack.is_empty() && text[index..].starts_with(delimiter) {
+            let end = index + delimiter.len();
+            let is_word_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '@' | '/');
+            if !word || (!text[begin..index].trim().is_empty() && !text[end..].trim().is_empty() && !text[..index].chars().next_back().is_some_and(is_word_char) &&
+                !text[end..].chars().next().is_some_and(is_word_char)) {
+                chunks.push(text[begin..index].trim());
+                begin = end;
+                continue;
+            }
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' => stack.push(']'),
+            '(' => stack.push(')'),
+            ']' | ')' if stack.pop() != Some(ch) => return Err(invalid("unbalanced group")),
+            _ => {}
+        }
+    }
+    if quote.is_some() || !stack.is_empty() {
+        return Err(invalid("unclosed quote or group"));
+    }
+    chunks.push(text[begin..].trim());
+    Ok(chunks)
+}
+
+fn function<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let args = text.strip_prefix(name)?.trim_start();
+    if args.starts_with('(') && matching_end(args, '(', ')').ok()? == args.len() - 1 {
+        Some(&args[1..args.len() - 1])
+    } else {
+        None
+    }
+}
+
+impl Predicate {
+    fn parse(text: &str) -> Result<Self, XmlError> {
+        let text = text.trim();
+        if text.starts_with('(') && matching_end(text, '(', ')')? == text.len() - 1 {
+            return Self::parse(&text[1..text.len() - 1]);
+        }
+        for op in ["or", "and"] {
+            let mut parts = split_outside(text, op, true)?.into_iter();
+            let first = parts.next().unwrap();
+            if first == text {
+                continue;
+            }
+            let mut predicate = Self::parse(first)?;
+            for part in parts {
+                let left = Box::new(predicate);
+                let right = Box::new(Self::parse(part)?);
+                predicate = if op == "or" { Self::Or(left, right) } else { Self::And(left, right) };
+            }
+            return Ok(predicate);
+        }
+        for (spelling, comparison) in [
+            ("!=", Comparison::Ne), ("<=", Comparison::Le), (">=", Comparison::Ge), ("=", Comparison::Eq),
+            ("<", Comparison::Lt), (">", Comparison::Gt),
+        ] {
+            let parts = split_outside(text, spelling, false)?;
+            match parts.as_slice() {
+                [_] => {}
+                [left, right] => return Ok(Self::Compare(Operand::parse(left)?, comparison, Operand::parse(right)?)),
+                _ => return Err(invalid("too many comparison operators")),
+            }
+        }
+        if let Some(arg) = function(text, "not") {
+            return Ok(Self::Not(Box::new(Self::parse(arg)?)));
+        }
+        for name in ["contains", "starts-with"] {
+            if let Some(args) = function(text, name) {
+                let parts = split_outside(args, ",", false)?;
+                let [left, right] = parts.as_slice() else { return Err(invalid("expected two function arguments")); };
+                let (left, right) = (Operand::parse(left)?, Operand::parse(right)?);
+                return Ok(if name == "contains" { Self::Contains(left, right) } else { Self::StartsWith(left, right) });
+            }
+        }
+        Ok(Self::Truth(Operand::parse(text)?))
+    }
+
+    fn matches(
+        &self,
+        doc: &EmXmlDoc,
+        target: XmlTarget,
+        position: usize,
+        last: usize,
+        positional: bool,
+    ) -> bool {
+        let eval = |operand: &Operand| operand.evaluate(doc, target, position, last);
+        let matches = |predicate: &Self| predicate.matches(doc, target, position, last, false);
+        match self {
+            Self::Truth(operand) => match eval(operand) {
+                Value::Nodes(nodes) => !nodes.is_empty(),
+                Value::String(text) => !text.is_empty(),
+                Value::Number(value) if positional => value == position as f64,
+                Value::Number(value) => value != 0.0 && !value.is_nan(),
+            },
+            Self::Compare(left, op, right) => op.compare(&eval(left), &eval(right)),
+            Self::And(left, right) => matches(left) && matches(right),
+            Self::Or(left, right) => matches(left) || matches(right),
+            Self::Not(predicate) => !matches(predicate),
+            Self::Contains(left, right) => eval(left).string().contains(&eval(right).string()),
+            Self::StartsWith(left, right) => eval(left).string().starts_with(&eval(right).string()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Value {
+    Nodes(Vec<String>),
+    String(String),
+    Number(f64),
+}
+
+impl Value {
+    fn string(self) -> String {
+        match self {
+            Self::String(text) => text,
+            Self::Nodes(nodes) => nodes.into_iter().next().unwrap_or_default(),
+            Self::Number(value) => value.to_string(),
+        }
+    }
+
+    fn scalars(&self) -> Vec<Scalar<'_>> {
+        match self {
+            Self::Nodes(values) => values.iter().map(|value| Scalar::String(value)).collect(),
+            Self::String(text) => vec![Scalar::String(text)],
+            Self::Number(value) => vec![Scalar::Number(*value)],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scalar<'a> {
+    String(&'a str),
+    Number(f64),
+}
+
+impl Scalar<'_> {
+    fn number(self) -> f64 {
+        match self {
+            Self::Number(value) => value,
+            Self::String(text) => text.trim().parse().unwrap_or(f64::NAN),
+        }
+    }
+}
+
+impl Comparison {
+    fn compare(self, left: &Value, right: &Value) -> bool {
+        let right = right.scalars();
+        left.scalars().into_iter().any(|left| right.iter().any(|&right| {
+            if let (Scalar::String(left), Scalar::String(right)) = (left, right) {
+                match self {
+                    Self::Eq => return left == right,
+                    Self::Ne => return left != right,
+                    _ => {}
+                }
+            }
+            let (left, right) = (left.number(), right.number());
+            match self {
+                Self::Eq => left == right,
+                Self::Ne => left != right,
+                Self::Lt => left < right,
+                Self::Le => left <= right,
+                Self::Gt => left > right,
+                Self::Ge => left >= right,
+            }
+        }))
+    }
+}
+
+impl Operand {
+    fn parse(input: &str) -> Result<Self, XmlError> {
+        if let Some(delimiter @ ('\'' | '"')) = input.chars().next() {
+            let text = &input[1..];
+            let text = text.strip_suffix(delimiter).filter(|text| !text.contains(delimiter))
+                .ok_or_else(|| invalid("malformed string literal"))?;
+            return Ok(Self::String(text.to_owned()));
+        }
+        if let Ok(number) = input.parse::<f64>() && number.is_finite() {
+            return Ok(Self::Number(number));
+        }
+        if function(input, "position").is_some_and(|args| args.trim().is_empty()) {
+            return Ok(Self::Position);
+        }
+        if function(input, "last").is_some_and(|args| args.trim().is_empty()) {
+            return Ok(Self::Last);
+        }
+        Ok(Self::Path(XPathExpr::parse(input)?))
+    }
+
+    fn evaluate(&self, doc: &EmXmlDoc, target: XmlTarget, position: usize, last: usize) -> Value {
+        match self {
+            Self::Path(path) => Value::Nodes(path.evaluate(doc, target).into_iter().map(|node| doc.inner_text(node)).collect()),
+            Self::String(text) => Value::String(text.clone()),
+            Self::Number(number) => Value::Number(*number),
+            Self::Position => Value::Number(position as f64),
+            Self::Last => Value::Number(last as f64),
+        }
+    }
+}

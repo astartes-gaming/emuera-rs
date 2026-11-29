@@ -3,6 +3,7 @@ use crate::encoding::decode_era_bytes;
 use crate::error::{EmueraError, ScriptPosition};
 use crate::lexer::{LexOptions, LexicalAnalyzer};
 use crate::rename::RenameMap;
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 /// Split text on `\r\n`, `\n`, or standalone `\r`, matching .NET `StreamReader.ReadLine`.
@@ -167,6 +168,7 @@ pub struct EraStreamReader {
     cursor: usize,
     cur_no: i32,
     next_no: i32,
+    replace_continuation_br: String,
 }
 
 impl EraStreamReader {
@@ -197,7 +199,12 @@ impl EraStreamReader {
             cursor: 0,
             cur_no: 0,
             next_no: 0,
+            replace_continuation_br: " ".to_string(),
         }
+    }
+
+    pub fn set_replace_continuation_br(&mut self, s: impl Into<String>) {
+        self.replace_continuation_br = s.into();
     }
 
     pub fn filename(&self) -> &str {
@@ -301,7 +308,7 @@ impl EraStreamReader {
                 }
             }
             buf.push_str(&line);
-            buf.push(' ');
+            buf.push_str(&self.replace_continuation_br);
         }
         let mut st = StringStream::new(&buf);
         LexicalAnalyzer::skip_white_space(&mut st, lex_opts);
@@ -327,6 +334,35 @@ pub fn discover_files(
     search_subdir: bool,
     sort_with_filename: bool,
 ) -> std::io::Result<Vec<(String, PathBuf)>> {
+    discover_files_impl(root_dir, ext, prefix, search_subdir, sort_with_filename, false)
+}
+
+pub fn discover_files_prioritized(
+    dir: &Path,
+    extension: &str,
+    prefix: Option<&str>,
+    search_subdirectory: bool,
+    sort_with_filename: bool,
+    prioritize_hash_dirs: bool,
+) -> Result<Vec<(String, PathBuf)>, EmueraError> {
+    Ok(discover_files_impl(
+        dir,
+        extension,
+        prefix,
+        search_subdirectory,
+        sort_with_filename,
+        prioritize_hash_dirs,
+    )?)
+}
+
+fn discover_files_impl(
+    root_dir: &Path,
+    ext: &str,
+    prefix: Option<&str>,
+    search_subdir: bool,
+    sort_with_filename: bool,
+    prioritize_hash_dirs: bool,
+) -> std::io::Result<Vec<(String, PathBuf)>> {
     let ext_upper = ext.trim_start_matches('.').to_ascii_uppercase();
     let prefix_upper = prefix.map(|p| p.to_ascii_uppercase());
     let mut out = Vec::new();
@@ -336,7 +372,7 @@ pub fn discover_files(
         &ext_upper,
         prefix_upper.as_deref(),
         search_subdir,
-        sort_with_filename,
+        (sort_with_filename, prioritize_hash_dirs),
         &mut out,
     )?;
     Ok(out)
@@ -348,7 +384,7 @@ fn collect_files(
     ext_upper: &str,
     prefix_upper: Option<&str>,
     search_subdir: bool,
-    sort: bool,
+    ordering: (bool, bool),
     out: &mut Vec<(String, PathBuf)>,
 ) -> std::io::Result<()> {
     if !dir.is_dir() {
@@ -370,9 +406,14 @@ fn collect_files(
         }
     }
 
+    let (sort, prioritize_hash_dirs) = ordering;
     if sort {
         subdirs.sort_by_key(|a| a.0.to_ascii_lowercase());
         files.sort_by_key(|a| a.0.to_ascii_lowercase());
+    }
+
+    if prioritize_hash_dirs {
+        subdirs.sort_by_key(|(name, _)| !name.contains('#'));
     }
 
     if search_subdir {
@@ -388,7 +429,7 @@ fn collect_files(
                 ext_upper,
                 prefix_upper,
                 search_subdir,
-                sort,
+                ordering,
                 out,
             )?;
         }
@@ -412,9 +453,72 @@ fn collect_files(
     Ok(())
 }
 
+/// Compare files in sorted, subdirectory-first discovery order with hash directory priority.
+pub fn compare_erb_paths_hash_priority(a: &Path, b: &Path, base_dir: &Path) -> Ordering {
+    let mut a = a.strip_prefix(base_dir).unwrap_or(a).components().peekable();
+    let mut b = b.strip_prefix(base_dir).unwrap_or(b).components().peekable();
+    while let (Some(left), Some(right)) = (a.next(), b.next()) {
+        let left_is_dir = a.peek().is_some();
+        let right_is_dir = b.peek().is_some();
+        let left = left.as_os_str().to_string_lossy();
+        let right = right.as_os_str().to_string_lossy();
+        let order = right_is_dir
+            .cmp(&left_is_dir)
+            .then_with(|| {
+                if left_is_dir && right_is_dir {
+                    right.contains('#').cmp(&left.contains('#'))
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .then_with(|| left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase()));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emee_active_comment_and_continuation_separator() {
+        let opts = LexOptions::default();
+        let mut reader = EraStreamReader::from_str("  ;^; PRINT hello", "test.erb", false);
+        let line = reader.read_enabled_line(false, None, &opts).unwrap().unwrap();
+        assert_eq!(line.substring_from_current(), "PRINT hello");
+        for (separator, expected) in [("", "ab"), (" ", "a b "), (",", "a,b,")] {
+            let mut reader = EraStreamReader::from_str("{\na\nb\n}", "test.erb", false);
+            reader.set_replace_continuation_br(separator);
+            let line = reader.read_enabled_line(false, None, &opts).unwrap().unwrap();
+            assert_eq!(line.substring_from_current(), expected);
+        }
+    }
+
+    #[test]
+    fn hash_directory_discovery_matches_path_order() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("emuera_hash_dirs_{nanos}"));
+        let paths = ["z#/z.erb", "z#/a.ERB", "a/y#/z.erb", "a/b/z.erb", "a/a.erb", "A.erb"];
+        let expected: Vec<_> = paths.into_iter().map(|path| dir.join(path)).collect();
+        for path in &expected {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let original = discover_files(&dir, "erb", None, true, true).unwrap();
+        assert_eq!(original, discover_files_prioritized(&dir, "erb", None, true, true, false).unwrap());
+        let mut sorted: Vec<_> = original.into_iter().map(|(_, path)| path).collect();
+        sorted.sort_by(|a, b| compare_erb_paths_hash_priority(a, b, &dir));
+        let discovered: Vec<_> = discover_files_prioritized(&dir, "erb", None, true, true, true)
+            .unwrap().into_iter().map(|(_, path)| path).collect();
+        let mut expected = expected;
+        expected.swap(0, 1);
+        assert_eq!(discovered, expected);
+        assert_eq!(sorted, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
