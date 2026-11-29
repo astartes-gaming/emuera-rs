@@ -2265,3 +2265,14 @@ SIF VARSIZE("rMenu") != 3
     );
     quit(&mut process);
 }
+
+#[test]
+fn string_assignment_keeps_leading_fullwidth_space() {
+    // C# skips only half-width spaces after `=` in a string assignment (SinEraTenseiP map tiles).
+    let (_root, _saves, mut process) = fixture(
+        "@SYSTEM_TITLE\nRESULTS = \u{3000}\nSIF RESULTS != \"\u{3000}\"\n    THROW len={STRLENS(RESULTS)}\nRESULTS =   a b  \nSIF RESULTS != \"a b\"\n    THROW trim [%RESULTS%]\nQUIT\n",
+        "",
+        false,
+    );
+    quit(&mut process);
+}

@@ -1961,7 +1961,15 @@ fn build_set_arg(
     }
     let lhs = expect_writable_var(lhs_expr, true, None, "代入文の左辺", ctx)?;
 
-    LexicalAnalyzer::skip_white_space(&mut st, &opts);
+    if op == OperatorCode::Assignment && lhs.value_type == ValueType::Str && !ctx.config.system_ignore_string_set {
+        // C# `SkipHalfSpace`: a string assignment skips only half-width spaces, so
+        // `RESULTS = 　` keeps its full-width space (SinEraTenseiP blank map tiles).
+        while st.current() == ' ' {
+            st.shift_next();
+        }
+    } else {
+        LexicalAnalyzer::skip_white_space(&mut st, &opts);
+    }
 
     if matches!(op, OperatorCode::Increment | OperatorCode::Decrement) {
         if lhs.value_type != ValueType::Int {
@@ -2049,7 +2057,15 @@ fn build_set_arg(
                 lhs.name
             )));
         }
-        let sf = parse_form_str_stream(&mut st, FormStrEndWith::EoL, ctx, debug_mode)?;
+        let mut sf = parse_form_str_stream(&mut st, FormStrEndWith::EoL, ctx, debug_mode)?;
+        // `AnalyseFormattedString(.., trim: true)`: eramaker-style trim of half-width spaces
+        // and tabs only (a full-width space stays).
+        if let Some(first) = sf.literals.first_mut() {
+            *first = first.trim_start_matches([' ', '\t']).to_string();
+        }
+        if let Some(last) = sf.literals.last_mut() {
+            *last = last.trim_end_matches([' ', '\t']).to_string();
+        }
         return Ok(InstructionArg::Set {
             lhs,
             op,

@@ -105,6 +105,15 @@ impl PrintStringBuffer {
         }
     }
 
+    /// `HTML_PRINT str, <non-zero>` (EM+EE `Html2ButtonList` → `AppendButton`, VVII
+    /// `lineEnd == false`): HTML buttons join the pending line instead of ending it.
+    /// `None` entries are `<br>` line breaks, like `AppendButton(null)`.
+    pub fn append_buttons(&mut self, buttons: Vec<Option<DisplayButton>>, generation: i64) {
+        self.pending_generation = generation;
+        self.flush_parts_to_buttons(generation);
+        self.buttons.extend(buttons);
+    }
+
     pub fn append_button_int(
         &mut self,
         text: &str,

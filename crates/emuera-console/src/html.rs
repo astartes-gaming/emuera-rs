@@ -381,7 +381,21 @@ pub fn html_to_display_lines_with_sprites(
     generation: i64,
     sprites: Option<&dyn SpriteLookup>,
 ) -> Result<Vec<DisplayLine>, EmueraError> {
-    parse_display_lines(html, measure, cfg, generation, sprites, false)
+    parse_display_lines(html, measure, cfg, generation, sprites, false, None)
+}
+
+/// `Html2ButtonList` (EM+EE `HTML_PRINT str, <non-zero>`): the HTML's buttons for the print
+/// buffer, with `None` marking each `<br>` line break.
+pub fn html_to_button_list_with_sprites(
+    html: &str,
+    measure: &dyn StringMeasure,
+    cfg: &ConsoleConfig,
+    generation: i64,
+    sprites: Option<&dyn SpriteLookup>,
+) -> Result<Vec<Option<DisplayButton>>, EmueraError> {
+    let mut out = Vec::new();
+    parse_display_lines(html, measure, cfg, generation, sprites, false, Some(&mut out))?;
+    Ok(out)
 }
 
 fn parse_display_lines(
@@ -391,6 +405,7 @@ fn parse_display_lines(
     generation: i64,
     sprites: Option<&dyn SpriteLookup>,
     in_div: bool,
+    buttons_out: Option<&mut Vec<Option<DisplayButton>>>,
 ) -> Result<Vec<DisplayLine>, EmueraError> {
     let gen_value = generation;
     let mut css: Vec<DisplayPart> = Vec::new();
@@ -471,7 +486,7 @@ fn parse_display_lines(
                         .sum::<i64>();
                     let inner_w = (i64::from(div.width) - horizontal).clamp(1, i64::from(i32::MAX)) as i32;
                     let sub_cfg = ConsoleConfig { drawable_width: inner_w, window_x: inner_w, ..cfg.clone() };
-                    div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true)?;
+                    div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true, None)?;
                 }
             }
         }
@@ -513,6 +528,10 @@ fn parse_display_lines(
                 "alignがleftでない行ではpos属性は使用できません",
             ));
         }
+    }
+    if let Some(out) = buttons_out {
+        *out = buttons;
+        return Ok(Vec::new());
     }
     let mut lines = buttons_to_display_lines(buttons, measure, cfg, state.flag_nobr, false);
     for line in &mut lines {
@@ -848,7 +867,7 @@ fn layout_div_vvii(
     // 子要素は折り返さない。
     let wide = i32::MAX / 4;
     let sub_cfg = ConsoleConfig { drawable_width: wide, window_x: wide, ..cfg.clone() };
-    div.children = parse_display_lines(inner, measure, &sub_cfg, generation, sprites, true)?;
+    div.children = parse_display_lines(inner, measure, &sub_cfg, generation, sprites, true, None)?;
     let pad = div.box_model.padding;
     if div.width == VVII_DIV_AUTO {
         let content = div

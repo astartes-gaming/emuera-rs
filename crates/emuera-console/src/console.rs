@@ -280,10 +280,24 @@ impl VirtualConsole {
     pub fn print_html_with_sprites(
         &mut self,
         html: &str,
-        _no_newline: bool,
+        no_newline: bool,
         sprites: Option<&dyn SpriteLookup>,
     ) -> Result<(), EmueraError> {
         if html.is_empty() {
+            return Ok(());
+        }
+        if no_newline {
+            // `HTML_PRINT str, <non-zero>` (EM+EE `Html2ButtonList` → `AppendButton`): the
+            // buttons join the pending line; `<br>` breaks stay as line-break markers, so a
+            // following PRINT/PRINTL continues (and ends) the last line.
+            let buttons = html::html_to_button_list_with_sprites(
+                html,
+                self.measure.as_ref(),
+                &self.config,
+                self.generation,
+                sprites,
+            )?;
+            self.buffer.append_buttons(buttons, self.generation);
             return Ok(());
         }
         self.print_flush(false);
@@ -1144,6 +1158,24 @@ fn line_has_button(line: &DisplayLine, matches: &impl Fn(&DisplayButton) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_print_with_non_zero_second_arg_continues_the_line() {
+        // SinEraTenseiP dungeon map: `HTML_PRINT row, -1` then side text and `PRINTL`.
+        let mut c = VirtualConsole::new();
+        c.print("x");
+        c.print_html("<font color='#FF0000'>■</font>　■", true).unwrap();
+        c.print("side");
+        c.new_line();
+        c.print_html("a<br>b", true).unwrap();
+        c.new_line();
+        // erablue command list: a trailing `<br>` ends the line, so the next PRINT starts a new one.
+        c.print_html("cmd<br>", true).unwrap();
+        c.print("-----");
+        c.new_line();
+        c.print_html("plain", false).unwrap();
+        assert_eq!(c.plain_lines(), vec!["x■　■side", "a", "b", "cmd", "-----", "plain"]);
+    }
 
     fn console_with(f: impl FnOnce(&mut ConsoleConfig)) -> VirtualConsole {
         let mut cfg = ConsoleConfig::default();
