@@ -105,7 +105,7 @@ impl StyledStringPart {
         self.width = measure.measure_text(
             &self.text,
             self.style.effective_font_name(cfg),
-            cfg.font_size,
+            self.style.effective_font_size(cfg),
             self.style.font_style,
         );
         self.x_subpixel = sub_pixel;

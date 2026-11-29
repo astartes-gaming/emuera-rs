@@ -258,6 +258,9 @@ pub struct StringStyle {
     pub color_changed: bool,
     pub font_style: i64,
     pub font_name: Option<String>,
+    /// VVII 版 Emuera.NET `<font size>`: 文字サイズ (px)。`None` はコンフィグのフォントサイズ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<i32>,
 }
 
 impl StringStyle {
@@ -291,6 +294,7 @@ impl StringStyle {
             color_changed,
             font_style,
             font_name: Some(name.to_string()),
+            font_size: None,
         }
     }
 
@@ -302,6 +306,11 @@ impl StringStyle {
     /// Font name with `None` resolved against the config font.
     pub fn effective_font_name<'a>(&'a self, cfg: &'a ConsoleConfig) -> &'a str {
         self.font_name.as_deref().unwrap_or(&cfg.font_name)
+    }
+
+    /// Font size in px with `None` resolved against the config font size.
+    pub fn effective_font_size(&self, cfg: &ConsoleConfig) -> i32 {
+        self.font_size.unwrap_or(cfg.font_size)
     }
 }
 
@@ -319,6 +328,7 @@ impl PartialEq for StringStyle {
             && self.button_color == other.button_color
             && self.color_changed == other.color_changed
             && self.font_style == other.font_style
+            && self.font_size == other.font_size
             && a.to_lowercase() == b.to_lowercase()
     }
 }

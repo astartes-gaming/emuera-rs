@@ -2241,3 +2241,27 @@ RETURNF 100
     );
     quit(&mut process);
 }
+
+#[test]
+fn varsize_function_on_ref_parameter_uses_bound_array() {
+    // SinEraTenseiP MOUSE_UI_STORE: `FOR LOCAL, 0, VARSIZE("rMenu")` with `#DIMS REF rMenu, 0`.
+    // A constant-string VARSIZE must not be folded at load time for a private/REF variable.
+    let (_root, _saves, mut process) = fixture(
+        r#"@SYSTEM_TITLE
+CALL OUTER
+QUIT
+@OUTER
+#DIMS lMenu = "a", "b", "c"
+SIF VARSIZE("lMenu") != 3
+    THROW outer={VARSIZE("lMenu")}
+CALL INNER(lMenu)
+@INNER(rMenu)
+#DIMS REF rMenu, 0
+SIF VARSIZE("rMenu") != 3
+    THROW ref={VARSIZE("rMenu")}
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+}

@@ -354,7 +354,7 @@ fn divide_index(
                 if measure.measure_text(
                     &text.text[..byte],
                     text.style.effective_font_name(cfg),
-                    cfg.font_size,
+                    text.style.effective_font_size(cfg),
                     text.style.font_style,
                 ) > limit - part.point_x() {
                     break;

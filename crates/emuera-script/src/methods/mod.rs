@@ -287,7 +287,9 @@ pub fn unique_restructure_builtin(
                 || matches!(args[1], Some(Expr::Int(_)));
             if arg0_const && arg1_const {
                 if let Some(Some(Expr::Str(name))) = args.first()
-                    && let Ok(Some(resolved)) = ctx.idents.resolve_variable(name, None, None)
+                    // Private variables (incl. `REF` parameters, whose size comes from the
+                    // bound array) are resolved at run time; EE never folds a reference.
+                    && let Ok(Some(resolved)) = ctx.idents.resolve_variable(name, None, ctx.private_var_defs)
                     && matches!(resolved, crate::ident::ResolvedVariable::UserPrivate(_))
                 {
                     return Ok(false);

@@ -157,6 +157,7 @@ test("stateFromSnapshot / helpers", () => {
   assert.equal(buttonInputText({ is_integer: true, input_int: 42, input_str: "x" }), "42");
   assert.equal(buttonInputText({ is_integer: false, input_int: 0, input_str: "abc" }), "abc");
   assert.deepEqual(fontStyleCss(1 | 2 | 4 | 8), { "font-weight": "bold", "font-style": "italic", "text-decoration": "underline line-through" });
+  assert.deepEqual(fontStyleCss(0, undefined, 15), { "font-size": "15px" });
 });
 
 // ------------------------------------------------------------------ renderer: URLs & geometry

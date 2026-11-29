@@ -879,6 +879,12 @@ fn drive_process(
                 report.await_ms = Some(ms);
             }
             RunOutcome::WaitInput(request) => {
+                // --auto-wait: timed inputs (TINPUT / timed INPUTMOUSEKEY ...) expire immediately
+                // like the GUI timer, without consuming a queued input.
+                if options.auto_wait && request.timelimit >= 0 {
+                    process.submit_input(InputResponse::Timeout)?;
+                    continue;
+                }
                 if let Some(response) = next_response(request.input_type, &mut options.inputs, options.auto_wait)? {
                     process.submit_input(response)?;
                     continue;

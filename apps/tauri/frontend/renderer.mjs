@@ -123,7 +123,7 @@ export function graphicsAssetUrl(assetBaseUrl, id, assetVersion = 0) {
 
 // ---------------------------------------------------------------- part helpers
 
-export function fontStyleCss(fontStyle = 0, fontName) {
+export function fontStyleCss(fontStyle = 0, fontName, fontSize) {
   const css = {};
   if (fontStyle & FONT_BOLD) css["font-weight"] = "bold";
   if (fontStyle & FONT_ITALIC) css["font-style"] = "italic";
@@ -132,6 +132,7 @@ export function fontStyleCss(fontStyle = 0, fontName) {
   if (fontStyle & FONT_STRIKEOUT) deco.push("line-through");
   if (deco.length) css["text-decoration"] = deco.join(" ");
   if (fontName) css["font-family"] = `"${fontName}", var(--font-family)`;
+  if (Number.isFinite(fontSize) && fontSize > 0) css["font-size"] = `${fontSize}px`;
   return css;
 }
 
@@ -327,7 +328,7 @@ export function buildLineElement(line, ctx) {
         s.textContent = p.text;
         const color = rgbCss(p.style?.color);
         s.style.color = color;
-        applyCss(s, fontStyleCss(p.style?.font_style, p.style?.font_name));
+        applyCss(s, fontStyleCss(p.style?.font_style, p.style?.font_name, p.style?.font_size));
         if (button.is_button) {
           // L4 parity: C# always uses Style.ButtonColor on hover.
           const hoverColor = rgbCss(p.style?.button_color, ctx.focusColor);

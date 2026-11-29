@@ -340,7 +340,14 @@ fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usiz
             ResolvedVariable::UserGlobal(def) | ResolvedVariable::UserChara { def, .. } => {
                 Ok(def.lengths)
             }
-            ResolvedVariable::UserPrivate(def) => Ok(def.lengths),
+            // A `#DIM(S) REF x, 0` parameter is declared with placeholder sizes; the bound
+            // array's real lengths live in the invoker's frame.
+            ResolvedVariable::UserPrivate(def) => {
+                let (invoker, env) = ctx.split_user_ref();
+                Ok(invoker
+                    .and_then(|inv| inv.private_var_lengths(var_name, &env).ok())
+                    .unwrap_or(def.lengths))
+            }
         };
     }
     {

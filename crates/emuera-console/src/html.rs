@@ -223,6 +223,8 @@ struct FontTag {
     color: i32,
     bcolor: i32,
     font_name: Option<String>,
+    /// VVII 版 `size` 属性 (px)。
+    size: Option<i32>,
 }
 
 /// `HtmlAnalzeStateButtonTag`.
@@ -282,9 +284,11 @@ impl State {
         let mut c = cfg.fore_color;
         let mut b = cfg.focus_color;
         let mut font_name = None;
+        let mut font_size = None;
         let mut color_changed = false;
         if let Some(font) = self.font_tags.last() {
             font_name = font.font_name.as_deref();
+            font_size = font.size;
             if font.color >= 0 {
                 color_changed = true;
                 c = unpack_color(font.color);
@@ -293,7 +297,9 @@ impl State {
                 b = unpack_color(font.bcolor);
             }
         }
-        StringStyle::with_color_state(c, color_changed, b, self.font_style, font_name, cfg)
+        let mut style = StringStyle::with_color_state(c, color_changed, b, self.font_style, font_name, cfg);
+        style.font_size = font_size;
+        style
     }
 }
 
@@ -1078,6 +1084,7 @@ fn tag_analyze(
                     "height" => height = Some(parse_num()?),
                     "width" => width = Some(parse_num()?),
                     "ypos" => ypos = Some(parse_num()?),
+                    _ if cfg.emuera_net_vvii => {} // VVII: AngleSharp ignores unknown attributes (e.g. `xpos`).
                     _ => return Err(unknown_attr(&tag, &name)),
                 }
             }
@@ -1134,6 +1141,7 @@ fn tag_analyze(
                             })?;
                         param = Some(parsed);
                     }
+                    _ if cfg.emuera_net_vvii => {}
                     _ => return Err(unknown_attr(&tag, &name)),
                 }
             }
@@ -1212,6 +1220,7 @@ fn tag_analyze(
                             btn.point_x = pos;
                             btn.point_x_locked = true;
                         }
+                        _ if cfg.emuera_net_vvii => {}
                         _ => return Err(unknown_attr(&tag, &name)),
                     }
                 }
@@ -1236,6 +1245,7 @@ fn tag_analyze(
                 color: -1,
                 bcolor: -1,
                 font_name: None,
+                size: None,
             };
             while !wc.eol() {
                 let (name, raw) = read_attr(&mut wc).ok_or_else(|| tag_error(st))?;
@@ -1259,6 +1269,16 @@ fn tag_analyze(
                         }
                         font.font_name = Some(value);
                     }
+                    // VVII 版 Emuera.NET: `size` は文字サイズ (`px` 付きは px、無しはフォントサイズの %)。
+                    // AngleSharp で解析するため、未知の属性は無視される。
+                    "size" if cfg.emuera_net_vvii => {
+                        font.size = Some(
+                            MixedNum::parse(value.trim())
+                                .map_err(|_| EmueraError::code(format!("<{tag}>タグのsize属性の値{value}を数値として解釈できません")))?
+                                .resolve_px(cfg.font_size),
+                        );
+                    }
+                    _ if cfg.emuera_net_vvii => {}
                     _ => return Err(unknown_attr(&tag, &name)),
                 }
             }
@@ -1273,6 +1293,7 @@ fn tag_analyze(
                 if font.font_name.is_none() {
                     font.font_name = old.font_name.clone();
                 }
+                // VVII: `FontSize = ParseSizeValue(size, Config.FontSize)` — size is not inherited.
             }
             state.font_tags.push(font);
             Ok(None)
@@ -1320,7 +1341,7 @@ fn font_changed(style: &StringStyle, cfg: &ConsoleConfig) -> bool {
         .font_name
         .as_deref()
         .is_none_or(|n| n == cfg.font_name);
-    !(name_default && !style.color_changed && style.button_color == cfg.focus_color)
+    !(name_default && !style.color_changed && style.button_color == cfg.focus_color && style.font_size.is_none())
 }
 
 /// `getStringStyleStartingTag`.
@@ -1348,6 +1369,9 @@ fn style_start_tag(style: &StringStyle, cfg: &ConsoleConfig) -> String {
             b.push_str(" bcolor='#");
             b.push_str(&hex6(style.button_color));
             b.push('\'');
+        }
+        if let Some(px) = style.font_size {
+            b.push_str(&format!(" size='{px}px'"));
         }
         b.push('>');
     }
@@ -2185,6 +2209,27 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn vvii_font_size_attribute() {
+        let c = ConsoleConfig { emuera_net_vvii: true, ..cfg() };
+        let parse_vvii = |html: &str| html_to_display_lines(html, &MonospaceStringMeasure::default(), &c, 5);
+        let lines = parse_vvii("<font size = '75'>a</font><font face = '' size='30px' foo='1'>b</font>c").unwrap();
+        let sizes: Vec<_> = lines[0].buttons.iter().flat_map(|b| &b.parts).map(|p| match p {
+            DisplayPart::Text(t) => (t.text.clone(), t.style.font_size),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(sizes, [
+            ("a".into(), Some(c.font_size * 75 / 100)),
+            ("b".into(), Some(30)),
+            ("c".into(), None),
+        ]);
+        // 他のタグの未知属性 (`<img xpos>` など) も無視する。
+        assert!(parse_vvii("<img src='x' xpos='0' ypos='10'><button value='1' foo='2'>b</button>").is_ok());
+        // EE では従来どおり解釈できない属性。
+        assert_eq!(err_msg(parse("<font size='75'>a</font>")), "<font>タグの属性名sizeは解釈できません");
+        assert!(parse("<img src='x' xpos='0'>").is_err());
     }
 
     #[test]
