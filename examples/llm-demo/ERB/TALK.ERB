@@ -1,0 +1,253 @@
+﻿;=====================================================================
+; 灯との会話
+;=====================================================================
+
+;---------------------------------------------------------------------
+; [101] 自由会話：プレイヤーの自由入力に LLM_JSON で返答する
+;   - LLM_MEM_SEARCH で関連する思い出を探し、プロンプトに添える
+;   - 返答・気分・好感度の変化・覚えておくべきことを JSON で受け取る
+;   - 覚えておくべきことは LLM_MEM_ADD で長期記憶に保存する
+;---------------------------------------------------------------------
+@自由会話
+#DIMS 発言
+#DIMS 思い出
+#DIMS 指示
+#DIMS 返答
+#DIMS 新しい気分
+#DIMS 覚えること
+#DIM 変化
+#DIM 件数
+PRINTFORML %CALLNAME:灯%に何を話しかけますか？（何も入力せずに Enter で戻る）
+INPUTS
+発言 '= RESULTS
+SIF 発言 == ""
+	RETURN 0
+PRINTFORML あなた「%発言%」
+
+IF !LLM_READY()
+	CALL オフライン返答
+	RETURN 0
+ENDIF
+
+; 関連する思い出を最大3件検索（キーが "akari:" で始まるものだけ）
+LLM_MEM_SEARCH 発言, 3, 思い出キー
+件数 = MAX(RESULT, 0)
+FOR LOCAL, 0, 件数
+	思い出 += "・" + RESULTS:LOCAL + " "
+NEXT
+SIF 件数 > 0
+	PRINTFORML （%CALLNAME:灯%は何かを思い出したようだ…）
+
+指示 '= "客が灯に話しかけた。客の発言は次の通り：「" + 発言 + "」 灯として自然に返答し、そのときの気分、好感度の変化(-2〜3)、この会話で灯が覚えておくべきことがあるか(remember)と、その内容(memory、灯の視点で短く)を返して。"
+LLM_JSON 指示, 会話スキーマ, 灯の設定(思い出), 400
+IF RESULT != 0
+	CALL AI失敗表示(RESULT)
+	RETURN 0
+ENDIF
+
+返答 '= LLM_JSON_STR("reply", "……")
+新しい気分 '= LLM_JSON_STR("mood", "calm")
+変化 = LLM_JSON_INT("affection_delta", 0)
+CALL 灯の台詞(返答, 新しい気分)
+CALL 好感度変化(変化)
+CSTR:灯:気分 '= 新しい気分
+CFLAG:灯:会話回数 += 1
+CALL 記録に追加(@"客「%発言%」灯「%返答%」")
+
+IF LLM_JSON_BOOL("remember")
+	覚えること '= LLM_JSON_STR("memory", "")
+	IF 覚えること != ""
+		思い出番号 += 1
+		LLM_MEM_ADD @"%思い出キー%{思い出番号}", @"{DAY}日目: %覚えること%", 3
+		SETCOLOR 0x909090
+		PRINTFORML （%CALLNAME:灯%はこのことを覚えたようだ：%覚えること%）
+		RESETCOLOR
+	ENDIF
+ENDIF
+WAIT
+
+;---------------------------------------------------------------------
+; [102] 話題をふる：選んだ話題について LLM_STREAM で返答を流す
+;---------------------------------------------------------------------
+@話題会話
+#DIMS 話題, 5
+#DIMS 指示
+話題:0 = コーヒーのこだわり
+話題:1 = 看板猫のこむぎ
+話題:2 = 商店街のうわさ話
+話題:3 = 店を継いだおばあちゃんのこと
+話題:4 = 最近ちょっと困っていること
+PRINTL どんな話題をふりますか？
+FOR LOCAL, 0, 5
+	PRINTFORML [{LOCAL}] %話題:LOCAL%
+NEXT
+PRINTL [9] やめる
+INPUT
+SIF RESULT < 0 || RESULT > 4
+	RETURN 0
+LOCAL = RESULT
+PRINTFORML あなたは「%話題:LOCAL%」について聞いてみた。
+
+IF !LLM_READY()
+	CALL オフライン返答
+	RETURN 0
+ENDIF
+
+指示 '= "客が「" + 話題:LOCAL + "」について話をふってきた。灯として、その話題について2〜4文で楽しそうに話して。台詞の本文だけを書き、鉤括弧や名前は付けないこと。"
+; 名前を表示してから、返答を受信した端からストリーミング表示する
+HTML_PRINT @"<font color='#FFB0C8'>%LLM_ESCAPE_HTML(CALLNAME:灯)%</font>："
+LLM_STREAM 指示, 灯の設定(""), 300
+IF RESULT != 0
+	CALL AI失敗表示(RESULT)
+	RETURN 0
+ENDIF
+CALL 記録に追加(@"客が「%話題:LOCAL%」の話をふった。灯「%RESULTS%」")
+CALL 好感度変化(1)
+CFLAG:灯:会話回数 += 1
+WAIT
+
+;---------------------------------------------------------------------
+; [103] 思い出話：LLM_MEM_SEARCH で思い出を探し、LLM_CHAT で語ってもらう
+;---------------------------------------------------------------------
+@思い出話
+#DIMS 話題
+#DIMS 思い出
+#DIMS 指示
+#DIM 件数
+PRINTL どんな思い出について聞きますか？（例：好きなもの、初めて会った日。空欄なら「楽しかったこと」）
+INPUTS
+話題 '= RESULTS
+SIF 話題 == ""
+	話題 = 楽しかったこと
+
+IF !LLM_READY()
+	CALL 灯の台詞("ごめんなさい、今日はちょっと……思い出せないみたいです", "shy")
+	PRINTL （思い出話には LLM 接続が必要です）
+	WAIT
+	RETURN 0
+ENDIF
+
+LLM_MEM_SEARCH 話題, 3, 思い出キー
+IF RESULT < 0
+	CALL AI失敗表示(-RESULT)
+	RETURN 0
+ENDIF
+件数 = RESULT
+IF 件数 == 0
+	CALL 灯の台詞("えっと……まだ、あなたとの思い出があんまりなくて。これからたくさん作りましょうね", "shy")
+	PRINTL （まずは [101] で話しかけて、灯に色々なことを覚えてもらいましょう）
+	WAIT
+	RETURN 0
+ENDIF
+SETCOLOR 0x909090
+PRINTFORML （見つかった思い出：{件数}件）
+FOR LOCAL, 0, 件数
+	PRINTFORML 　・%RESULTS:LOCAL%
+	思い出 += "・" + RESULTS:LOCAL + " "
+NEXT
+RESETCOLOR
+
+指示 '= "客から「" + 話題 + "」について聞かれた。次の思い出をもとに、懐かしそうに2〜3文で語って。思い出に無いことは作らないこと。思い出：" + 思い出
+LLM_CHAT 指示, 灯の設定(""), 300
+IF RESULT != 0
+	CALL AI失敗表示(RESULT)
+	RETURN 0
+ENDIF
+CALL 灯の台詞(RESULTS, "happy")
+CALL 好感度変化(1)
+WAIT
+
+;---------------------------------------------------------------------
+; [104] 灯のプロフィール：LLM_CHARA_BRIEF が LLM に渡す内容を見せる
+;---------------------------------------------------------------------
+@灯のプロフィール
+#DIMS 要約
+要約 '= LLM_CHARA_BRIEF(灯)
+DRAWLINE
+PRINTFORML %NAME:灯%（%CALLNAME:灯%）　喫茶ひだまりの二代目店主。19歳。
+PRINTL 祖母から店を継いだばかり。看板猫のこむぎと二人（一人と一匹）で店を切り盛りしている。
+PRINTL
+PRINTL 【LLM に渡しているキャラ情報】LLM_CHARA_BRIEF(灯) の値：
+SETCOLOR 0x90EE90
+PRINTFORML 　%要約%
+RESETCOLOR
+PRINTL 　※ 00_LLM.ERH の #LLM_EXPOSE に書いた変数だけが含まれます（それ以外は LLM に渡りません）。
+DRAWLINE
+IF LLM_READY()
+	LLM_CHAT "今のあなた（灯）の気持ちを、心の中のひとりごととして1文だけ書いて。鉤括弧は付けないこと。", 灯の設定(""), 120
+	IF RESULT == 0
+		SETCOLOR 0xC0C0FF
+		PRINTFORML （%CALLNAME:灯%の心の声：%RESULTS%）
+		RESETCOLOR
+	ELSE
+		CALL AI失敗表示(RESULT)
+	ENDIF
+ENDIF
+WAIT
+
+;---------------------------------------------------------------------
+; [106] 一日の終わり：今日の会話から LLM_STREAM で灯の日記を書く
+;---------------------------------------------------------------------
+@一日の終わり
+#DIMS 指示
+#DIMS 日記
+DRAWLINE
+PRINTFORML 閉店の時間だ。%CALLNAME:灯%に見送られて、あなたは店を出た。
+PRINTL
+PRINTFORML ―― その夜、%CALLNAME:灯%の日記 ――
+SETCOLOR 0xF5DEB3
+IF LLM_READY()
+	IF 今日の記録 == ""
+		指示 '= "今日は特に客と話さなかった。灯として、今日の店の様子を日記に2文で書いて。日付や見出しは書かないこと。"
+	ELSE
+		指示 '= "今日の客との会話を振り返って、灯として日記を3文程度で書いて。日付や見出しは書かないこと。今日の会話：" + 今日の記録
+	ENDIF
+	LLM_STREAM 指示, 灯の設定(""), 300
+	日記 '= RESULTS
+	SIF RESULT != 0
+		CALL AI失敗表示(RESULT)
+ELSE
+	IF CFLAG:灯:会話回数 > 0
+		PRINTL 今日もお客さんとお話しできた。明日も来てくれるといいな。
+	ELSE
+		PRINTL 今日は静かな一日だった。こむぎがずっと窓際で寝ていた。
+	ENDIF
+ENDIF
+RESETCOLOR
+; 日記の冒頭を、その日の思い出として残す
+IF 日記 != ""
+	思い出番号 += 1
+	LLM_MEM_ADD @"%思い出キー%{思い出番号}", @"{DAY}日目の日記: %SUBSTRINGU(日記, 0, 80)%", 1
+ENDIF
+CALL 関係の更新
+今日の記録 =
+DAY += 1
+CFLAG:灯:来店日数 += 1
+PRINTL
+PRINTFORML ―― {DAY}日目 ――
+WAIT
+
+;---------------------------------------------------------------------
+; [105] AI 接続状態
+;---------------------------------------------------------------------
+@AI状態
+DRAWLINE
+PRINTFORML LLM_READY() = {LLM_READY()}　（1 = 接続が有効 / 0 = 無効）
+PRINTFORML LLM_LAST_ERROR() = "%LLM_LAST_ERROR()%"
+PRINTL
+IF !LLM_READY()
+	PRINTL LLM 接続が無効です。GUI のメニュー「設定 → LLM 接続設定」で接続先とモデルを指定し、
+	PRINTL 「LLM 接続機能を有効にする」をオンにして保存すると、灯が AI で会話するようになります。
+	PRINTL （LM Studio などのローカル LLM サーバーがおすすめです。CLI の run モードでは常に 0 になります）
+	WAIT
+	RETURN 0
+ENDIF
+PRINTL 接続テストとして、灯にひとこと挨拶してもらいます……
+LLM_CHAT "客に向けて、ひとことだけ挨拶して。", 灯の設定(""), 80
+PRINTFORML RESULT = {RESULT}
+IF RESULT == 0
+	CALL 灯の台詞(RESULTS, "happy")
+ELSE
+	CALL AI失敗表示(RESULT)
+ENDIF
+WAIT
