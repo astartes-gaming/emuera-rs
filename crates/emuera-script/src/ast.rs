@@ -114,7 +114,7 @@ pub enum Expr {
     Int(i64),
     Str(String),
     Null,
-    Var(VariableRef),
+    Var(Box<VariableRef>),
     VarStrArg {
         parent_code: VariableCode,
         arg_index: i32,

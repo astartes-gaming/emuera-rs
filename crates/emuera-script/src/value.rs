@@ -357,7 +357,7 @@ pub struct EvalEnv<'a> {
     pub diag: &'a mut DiagnosticSink,
     pub console: &'a mut dyn ConsoleQuery,
     pub game_dir: Option<&'a Path>,
-    pub position: Option<ScriptPosition>,
+    pub position: Option<&'a ScriptPosition>,
 }
 
 /// Read-only evaluation environment passed to `UserMethodInvoker` getters.
@@ -369,7 +369,7 @@ pub struct EvalEnvRef<'a> {
     pub idents: &'a IdentifierDictionary,
     pub console: &'a dyn ConsoleQuery,
     pub game_dir: Option<&'a Path>,
-    pub position: Option<ScriptPosition>,
+    pub position: Option<&'a ScriptPosition>,
 }
 
 /// 5x5 color matrix read from an Int array (`value / 256.0` per element, `Creator.Method.cs:ReadColormatrix`).
@@ -532,7 +532,7 @@ pub trait UserMethodInvoker {
     fn chk_data(&mut self, _slot: i64, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "CHKDATA関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.clone(),
+            position: env.position.cloned(),
         })
     }
 
@@ -540,7 +540,7 @@ pub trait UserMethodInvoker {
     fn chk_chara_data(&mut self, _name: &str, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "CHKCHARADATA関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.clone(),
+            position: env.position.cloned(),
         })
     }
 
@@ -553,7 +553,7 @@ pub trait UserMethodInvoker {
         let _ = call;
         Err(EmueraError::NotImpl {
             message: "グラフィックス関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.clone(),
+            position: env.position.cloned(),
         })
     }
 
@@ -565,7 +565,7 @@ pub trait UserMethodInvoker {
     ) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "FINDCHARADATA関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.clone(),
+            position: env.position.cloned(),
         })
     }
 }
@@ -584,7 +584,7 @@ pub struct EvalContext<'a> {
     pub current_function_key: Option<String>,
     pub private_var_defs: Option<&'a rustc_hash::FxHashMap<String, emuera_data::UserDefinedVarDef>>,
     pub game_dir: Option<&'a Path>,
-    pub position: Option<ScriptPosition>,
+    pub position: Option<&'a ScriptPosition>,
 }
 
 impl<'a> EvalContext<'a> {

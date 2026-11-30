@@ -78,7 +78,7 @@ pub fn parse_sharp_line(
             if !st.eos() && st.current() != ';' {
                 eval_ctx.diag.warn(
                     format!("#{upper}の後に余分な文字があります"),
-                    eval_ctx.position.clone(),
+                    eval_ctx.position.cloned(),
                     WarningLevel::Warn,
                 );
             }
@@ -99,12 +99,12 @@ pub fn parse_sharp_line(
                 LexAnalyzeFlag::NONE,
                 &opts,
                 eval_ctx.idents,
-                Some((eval_ctx.diag, eval_ctx.position.as_ref())),
+                Some((eval_ctx.diag, eval_ctx.position)),
             )?;
             if wc.eol() {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}に引数が指定されていません"),
-                    position: eval_ctx.position.clone(),
+                    position: eval_ctx.position.cloned(),
                 });
             }
             let expr = {
@@ -114,27 +114,27 @@ pub fn parse_sharp_line(
                     idents: eval_ctx.idents,
                     diag: eval_ctx.diag,
                     allow_private_vars: eval_ctx.private_var_defs,
-                    position: eval_ctx.position.clone(),
+                    position: eval_ctx.position.cloned(),
                 };
                 parse_integer_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
             };
             if !wc.eol() {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}に余分な引数があります"),
-                    position: eval_ctx.position.clone(),
+                    position: eval_ctx.position.cloned(),
                 });
             }
             let folded = restructure(expr, eval_ctx)?;
             let Expr::Int(sz) = folded else {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}の引数が定数ではありません"),
-                    position: eval_ctx.position.clone(),
+                    position: eval_ctx.position.cloned(),
                 });
             };
             if !(0..=1_000_000).contains(&sz) {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}のサイズ({sz})は0以上1000000以下で指定してください"),
-                    position: eval_ctx.position.clone(),
+                    position: eval_ctx.position.cloned(),
                 });
             }
             let val = sz as usize;
@@ -152,9 +152,9 @@ pub fn parse_sharp_line(
                 LexAnalyzeFlag::ALLOW_ASSIGNMENT,
                 &opts,
                 eval_ctx.idents,
-                Some((eval_ctx.diag, eval_ctx.position.as_ref())),
+                Some((eval_ctx.diag, eval_ctx.position)),
             )?;
-            let def = parse_dim_line(&mut wc, is_str, true, eval_ctx.position.clone(), eval_ctx)?;
+            let def = parse_dim_line(&mut wc, is_str, true, eval_ctx.position.cloned(), eval_ctx)?;
             Ok(if is_str {
                 SharpDirective::DimS(def)
             } else {
@@ -163,7 +163,7 @@ pub fn parse_sharp_line(
         }
         _ => Err(EmueraError::Code {
             message: format!("解釈できない#命令\"#{kw}\"です"),
-            position: eval_ctx.position.clone(),
+            position: eval_ctx.position.cloned(),
         }),
     }
 }

@@ -1126,6 +1126,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       },
       onTooltip: (text, e, on) => showTooltip(text, e.clientX, e.clientY, on, "button"),
       trackClientDiv,
+      viewportRect: () => viewport.getBoundingClientRect?.() ?? null,
     };
     if (!renderer) renderer = createLineRenderer(lines, ctx);
     if (what === "cbg_hit") {

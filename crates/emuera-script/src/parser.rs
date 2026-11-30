@@ -424,7 +424,7 @@ fn reduce_identifier(
         } else {
             parse_variable_subscripts(id_str, resolved, sub_key, wc, ctx)?
         };
-        return Ok(Expr::Var(vref));
+        return Ok(Expr::Var(Box::new(vref)));
     }
 
     let is_keyword = match parent {
@@ -604,7 +604,7 @@ fn build_variable_ref(
     };
 
     let target_var_expr = || {
-        Expr::Var(VariableRef {
+        Expr::Var(Box::new(VariableRef {
             name: "TARGET".to_string(),
             target: VarTarget::Builtin(VariableCode::TARGET),
             args: vec![Expr::Int(0)],
@@ -615,7 +615,7 @@ fn build_variable_ref(
             is_chara: false,
             is_ref: false,
             dimensions: 1,
-        })
+        }))
     };
 
     let mut is_no_arg = false;

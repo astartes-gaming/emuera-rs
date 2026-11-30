@@ -567,11 +567,24 @@ export function createLineRenderer(container, baseCtx) {
     },
     updateTicks(ctxPatch = {}) {
       const ctx = { ...baseCtx, ...ctxPatch };
-      for (const img of container.querySelectorAll?.("img[data-sprite]") ?? []) {
-        const name = img.dataset.hovering === "1" && img.dataset.hoverSprite && img.dataset.hoverMissing !== "1"
-          ? img.dataset.hoverSprite
-          : img.dataset.sprite;
-        img.src = spriteAssetUrl(ctx.assetBaseUrl, name, ctx.tickMs, ctx.assetVersion);
+      const refresh = (root) => {
+        for (const img of root.querySelectorAll?.("img[data-sprite]") ?? []) {
+          const name = img.dataset.hovering === "1" && img.dataset.hoverSprite && img.dataset.hoverMissing !== "1"
+            ? img.dataset.hoverSprite
+            : img.dataset.sprite;
+          img.src = spriteAssetUrl(ctx.assetBaseUrl, name, ctx.tickMs, ctx.assetVersion);
+        }
+      };
+      // 表示領域に掛かっている行の画像だけを更新する (Emuera もアニメで再描画するのは表示中の画面だけ)。
+      // 履歴全体を更新すると、アニメタイマーのたびに履歴中の全画像を取り直すことになり、
+      // 画像要求がセッションの処理待ち行列を埋めて入力への応答が遅れる。
+      const view = ctx.viewportRect?.();
+      if (!view) { refresh(container); return; }
+      const rows = container.children;
+      for (let k = rows.length - 1; k >= 0; k--) {
+        const r = rows[k].getBoundingClientRect();
+        if (r.bottom < view.top) break;
+        if (r.top <= view.bottom) refresh(rows[k]);
       }
     },
   };

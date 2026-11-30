@@ -397,11 +397,12 @@ fn collect_files(
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        let (is_dir, is_file) = entry_kind(&entry, &path)?;
+        if is_dir {
             if search_subdir {
                 subdirs.push((name, path));
             }
-        } else if path.is_file() {
+        } else if is_file {
             files.push((name, path));
         }
     }
@@ -451,6 +452,18 @@ fn collect_files(
         out.push((format!("{rel_prefix}{name}"), path));
     }
     Ok(())
+}
+
+/// `(is_dir, is_file)` of a directory entry, following symlinks like `Path::is_dir`/`is_file`.
+/// Uses the type the directory listing already returned, so plain entries cost no extra `stat`
+/// (a large variant has thousands of files and the per-entry `stat`s dominated discovery).
+pub fn entry_kind(entry: &std::fs::DirEntry, path: &Path) -> std::io::Result<(bool, bool)> {
+    let ft = entry.file_type()?;
+    Ok(if ft.is_symlink() {
+        (path.is_dir(), path.is_file())
+    } else {
+        (ft.is_dir(), ft.is_file())
+    })
 }
 
 /// Compare files in sorted, subdirectory-first discovery order with hash directory priority.

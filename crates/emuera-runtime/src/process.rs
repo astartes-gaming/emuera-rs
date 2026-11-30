@@ -237,6 +237,14 @@ impl Process {
         self.clear_cbg();
     }
 
+    /// Moves the parsed program out (leaving an empty one) so a host can free it on another
+    /// thread: a large variant has millions of lines and freeing them takes most of a second.
+    /// The process must not run any more script afterwards.
+    pub fn take_program(&mut self) -> Program {
+        self.arg_cache.clear();
+        std::mem::take(&mut self.game.program)
+    }
+
     fn clear_cbg(&mut self) {
         self.cbg.clear();
         self.cbg_events.clear();
@@ -674,7 +682,7 @@ impl ExecEnv<'_> {
 
     pub(crate) fn with_eval_ctx<R>(
         &mut self,
-        position: Option<ScriptPosition>,
+        position: Option<&ScriptPosition>,
         f: impl FnOnce(&mut EvalContext<'_>) -> R,
     ) -> R {
         // Private `#DIM` definitions belong to the label currently executing (for event frames the
@@ -737,7 +745,7 @@ impl ExecEnv<'_> {
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn eval_with_runtime<R>(
         &mut self,
-        position: Option<ScriptPosition>,
+        position: Option<&ScriptPosition>,
         f: impl FnOnce(&mut EvalContext<'_>) -> Result<R, EmueraError>,
     ) -> Result<R, EmueraError> {
         self.with_eval_ctx(position, f)
@@ -1287,7 +1295,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         call: GraphicsCall,
         env: &mut EvalEnv<'_>,
     ) -> Result<i64, EmueraError> {
-        self.execute_graphics(call, env).map_err(|err| attach_pos(err, env.position.as_ref()))
+        self.execute_graphics(call, env).map_err(|err| attach_pos(err, env.position))
     }
 
     /// `Process.GetValue(SuperUserDefinedMethodTerm)`.
@@ -1297,7 +1305,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         args: &[Option<UserCallArg>],
         env: &mut EvalEnv<'_>,
     ) -> Result<Value, EmueraError> {
-        let pos = env.position.clone();
+        let pos = env.position.cloned();
         if self.state.method_stack >= MAX_METHOD_STACK {
             return Err(err_at(
                 "関数の呼び出しスタックが溢れました(無限に再帰呼び出しされていませんか？)",
@@ -1360,7 +1368,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         indices: &[i64],
         env: &EvalEnvRef<'_>,
     ) -> Result<Value, EmueraError> {
-        let pos = env.position.as_ref();
+        let pos = env.position;
         let (frame, label_id, key, def) = private_ctx(self.state, self.program, env.idents, name)
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
@@ -1394,7 +1402,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         value: Value,
         env: &mut EvalEnv<'_>,
     ) -> Result<(), EmueraError> {
-        let pos = env.position.clone();
+        let pos = env.position.cloned();
         set_private_impl(self.state, self.program, env, name, indices, value)
             .map_err(|e| attach_pos(e, pos.as_ref()))
     }
@@ -1422,7 +1430,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         if let Some(slot) = fast_slot
             && !slot.is_str
         {
-            let off = slot.offset(indices).map_err(|e| attach_pos(e, env.position.as_ref()))?;
+            let off = slot.offset(indices).map_err(|e| attach_pos(e, env.position))?;
             let next = slot.ints[off].wrapping_add(delta);
             slot.ints[off] = next;
             return Ok(next);
@@ -1436,7 +1444,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
                 idents: env.idents,
                 console: &*env.console,
                 game_dir: env.game_dir,
-                position: env.position.clone(),
+                position: env.position,
             };
             self.get_private_var(name, indices, &r)?.as_int()?
         };
@@ -1450,7 +1458,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         name: &str,
         env: &EvalEnvRef<'_>,
     ) -> Result<Vec<usize>, EmueraError> {
-        let pos = env.position.as_ref();
+        let pos = env.position;
         let (frame, label_id, key, def) = private_ctx(self.state, self.program, env.idents, name)
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
@@ -1473,13 +1481,13 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         if slot < 0 {
             return Err(err_at(
                 format!("CHKDATAの引数に負の値({slot})が指定されました"),
-                env.position.as_ref(),
+                env.position,
             ));
         }
         if slot > i64::from(i32::MAX) {
             return Err(err_at(
                 format!("CHKDATAの引数({slot})が大きすぎます"),
-                env.position.as_ref(),
+                env.position,
             ));
         }
         let base = self.data_dir(env.game_dir).to_path_buf();
@@ -1502,7 +1510,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
     ) -> Result<i64, EmueraError> {
         let base = self.data_dir(env.game_dir).to_path_buf();
         let files = save_load::get_dat_files(&base, true, pattern)
-            .map_err(|e| attach_pos(e, env.position.as_ref()))?;
+            .map_err(|e| attach_pos(e, env.position))?;
         let results = env.vars.str_1d_mut(VariableCode::RESULTS);
         for (dst, src) in results.iter_mut().zip(files.iter()) {
             *dst = Some(src.clone());
@@ -1663,22 +1671,22 @@ fn missing_link(code: FunctionCode) -> EmueraError {
 }
 
 fn ev_int(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<i64, EmueraError> {
-    env.with_eval_ctx(Some(pos.clone()), |ctx| eval_int(e, ctx))
+    env.with_eval_ctx(Some(pos), |ctx| eval_int(e, ctx))
 }
 
 fn ev_str(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<String, EmueraError> {
-    env.with_eval_ctx(Some(pos.clone()), |ctx| eval_str(e, ctx))
+    env.with_eval_ctx(Some(pos), |ctx| eval_str(e, ctx))
 }
 
 fn ev_val(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<Value, EmueraError> {
-    env.with_eval_ctx(Some(pos.clone()), |ctx| eval_expr(e, ctx))
+    env.with_eval_ctx(Some(pos), |ctx| eval_expr(e, ctx))
 }
 
 /// String form of a call / goto target name (`Expr::Str` constant or `%FORM%`).
 fn ev_name(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<String, EmueraError> {
     match e {
         Expr::Str(s) => Ok(s.clone()),
-        Expr::StrForm(sf) => env.with_eval_ctx(Some(pos.clone()), |ctx| eval_str_form(sf, ctx)),
+        Expr::StrForm(sf) => env.with_eval_ctx(Some(pos), |ctx| eval_str_form(sf, ctx)),
         other => ev_str(env, pos, other),
     }
 }
@@ -1691,7 +1699,7 @@ fn arg_text(
     match arg {
         InstructionArg::RawStr(s) => Ok(s.clone()),
         InstructionArg::StrForm(sf) => {
-            env.with_eval_ctx(Some(pos.clone()), |ctx| eval_str_form(sf, ctx))
+            env.with_eval_ctx(Some(pos), |ctx| eval_str_form(sf, ctx))
         }
         InstructionArg::Str(e) | InstructionArg::OptStr(Some(e)) => ev_str(env, pos, e),
         _ => Ok(String::new()),
@@ -1780,7 +1788,7 @@ fn instruction_arg<'c>(
         std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
         std::collections::hash_map::Entry::Vacant(v) => {
             let debug_mode = env.debug_mode;
-            let built = env.with_eval_ctx(Some(pos.clone()), |ctx| {
+            let built = env.with_eval_ctx(Some(pos), |ctx| {
                 build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
             })?;
             Ok(v.insert(built))
@@ -1990,7 +1998,7 @@ fn exec_instruction(
             let mut values = Vec::new();
             if let InstructionArg::ReturnForm(forms) = arg {
                 for sf in forms {
-                    let s = env.with_eval_ctx(Some(pos.clone()), |ctx| eval_str_form(sf, ctx))?;
+                    let s = env.with_eval_ctx(Some(pos), |ctx| eval_str_form(sf, ctx))?;
                     for piece in s.split(',') {
                         let piece = piece.trim();
                         if piece.is_empty() {
@@ -2458,7 +2466,7 @@ fn exec_instruction(
             if train < 0 {
                 return Err(EmueraError::code("DOTRAIN命令に0未満の値が渡されました"));
             }
-            let train_len = env.with_eval_ctx(Some(pos.clone()), |ctx| {
+            let train_len = env.with_eval_ctx(Some(pos), |ctx| {
                 emuera_script::var_eval::builtin_var_lengths(VariableCode::TRAINNAME, ctx)
             })?;
             if train as usize >= train_len.first().copied().unwrap_or(0) {
@@ -2515,7 +2523,7 @@ fn parse_int_text(
     if let Ok(v) = text.parse::<i64>() {
         return Ok(v);
     }
-    env.with_eval_ctx(Some(pos.clone()), |ctx| {
+    env.with_eval_ctx(Some(pos), |ctx| {
         let expr = {
             let mut pctx = ParseContext {
                 config: ctx.config,
@@ -2523,7 +2531,7 @@ fn parse_int_text(
                 idents: ctx.idents,
                 diag: &mut *ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.clone(),
+                position: ctx.position.cloned(),
             };
             parse_expression_str(text, &mut pctx)?
         };
@@ -2568,7 +2576,7 @@ fn exec_if(
                         pos,
                     ));
                 }
-                let Some(InstructionArg::Int(e)) = &cur.arg else {
+                let Some(InstructionArg::Int(e)) = cur.arg.as_deref() else {
                     return Err(missing_link(cur.code));
                 };
                 if ev_int(env, &pos, e).map_err(|err| attach_pos(err, Some(&pos)))? != 0 {
@@ -2610,11 +2618,11 @@ fn exec_select_case(
         }
         match case_node.code {
             FunctionCode::CASE => {
-                let Some(InstructionArg::Case(cases)) = &case_node.arg else {
+                let Some(InstructionArg::Case(cases)) = case_node.arg.as_deref() else {
                     continue;
                 };
                 let case_pos = line_pos(program, label, case_idx).unwrap_or_else(|| pos.clone());
-                let matched = env.with_eval_ctx(Some(case_pos.clone()), |ctx| {
+                let matched = env.with_eval_ctx(Some(&case_pos), |ctx| {
                     for c in cases {
                         if eval_case_match(&value, c, ctx)? {
                             return Ok(true);
@@ -2669,7 +2677,7 @@ fn exec_loop_head(
         }
         _ => return Err(missing_link(node.code)),
     };
-    let (counter, end, step) = env.with_eval_ctx(Some(pos.clone()), |ctx| {
+    let (counter, end, step) = env.with_eval_ctx(Some(pos), |ctx| {
         let start = match start_e {
             Some(e) => eval_int(e, ctx)?,
             None => 0,
@@ -2724,7 +2732,7 @@ fn advance_loop(
     else {
         return Ok(None);
     };
-    let counter = env.with_eval_ctx(Some(pos.clone()), |ctx| plus_var_int(&st.var, st.step, ctx));
+    let counter = env.with_eval_ctx(Some(pos), |ctx| plus_var_int(&st.var, st.step, ctx));
     let counter = match counter {
         Ok(c) => c,
         Err(e) => {
@@ -2761,7 +2769,7 @@ fn exec_loop_tail(
 fn loop_head_cond(env: &mut ExecEnv<'_>, label: LabelId, head: usize) -> Result<bool, EmueraError> {
     let program = env.program;
     let head_node = node_at(program, label, head).ok_or_else(|| missing_link(FunctionCode::WHILE))?;
-    let Some(InstructionArg::Int(e)) = &head_node.arg else {
+    let Some(InstructionArg::Int(e)) = head_node.arg.as_deref() else {
         return Err(missing_link(head_node.code));
     };
     let pos = pos_of(program, label, head);
@@ -2789,7 +2797,7 @@ fn exec_break(
             .and_then(|f| f.loop_states.get(&head))
             .cloned()
         {
-            env.with_eval_ctx(Some(pos.clone()), |ctx| plus_var_int(&st.var, st.step, ctx))?;
+            env.with_eval_ctx(Some(pos), |ctx| plus_var_int(&st.var, st.step, ctx))?;
         }
     }
     if let Some(frame) = env.state.current_frame_mut() {
@@ -2826,7 +2834,7 @@ fn exec_continue(
                     loop_node.err_message.clone().unwrap_or_default(),
                 ));
             }
-            let Some(InstructionArg::Int(e)) = &loop_node.arg else {
+            let Some(InstructionArg::Int(e)) = loop_node.arg.as_deref() else {
                 return Err(missing_link(FunctionCode::LOOP));
             };
             let lpos = line_pos(program, label, close).unwrap_or_else(|| pos.clone());
@@ -2986,10 +2994,10 @@ fn enter_frame(
     if values.is_empty() {
         return Ok(());
     }
-    let pos = label.position.clone();
+    let pos = &label.position;
     for (i, v) in values {
         let var = &label.params[i].var;
-        env.with_eval_ctx(Some(pos.clone()), |ctx| match (var.value_type, v) {
+        env.with_eval_ctx(Some(pos), |ctx| match (var.value_type, v) {
             (ValueType::Int, Value::Int(x)) => set_var_int(var, x, ctx),
             (ValueType::Str, Value::Str(s)) => set_var_str(var, s, ctx),
             (ValueType::Str, Value::Int(x)) => set_var_str(var, x.to_string(), ctx),
@@ -3309,7 +3317,7 @@ fn exec_try_call_list(
             args,
             converted,
             ..
-        }) = &item.arg
+        }) = item.arg.as_deref()
         else {
             continue;
         };
@@ -3411,7 +3419,7 @@ fn exec_try_goto_list(
         if item.code != FunctionCode::FUNC || item.is_error {
             continue;
         }
-        let Some(InstructionArg::Call { name, .. }) = &item.arg else {
+        let Some(InstructionArg::Call { name, .. }) = item.arg.as_deref() else {
             continue;
         };
         let ipos = pos_of(program, label, i);
@@ -3586,7 +3594,7 @@ fn exec_print_data(
     }
     let choice = env.rng.next_i64_max(choices.len() as i64)? as usize;
     if let InstructionArg::PrintData(Some(var)) = arg {
-        env.with_eval_ctx(Some(pos.clone()), |ctx| set_var_int(var, choice as i64, ctx))?;
+        env.with_eval_ctx(Some(pos), |ctx| set_var_int(var, choice as i64, ctx))?;
     }
     let code = node.code;
     let is_k = matches!(code, C::PRINTDATAK | C::PRINTDATAKL | C::PRINTDATAKW);
@@ -3641,7 +3649,7 @@ fn exec_str_data(
     let InstructionArg::StrData(var) = arg else {
         return Err(missing_link(node.code));
     };
-    env.with_eval_ctx(Some(pos.clone()), |ctx| set_var_str(var, text, ctx))?;
+    env.with_eval_ctx(Some(pos), |ctx| set_var_str(var, text, ctx))?;
     continue_after(env, label, end);
     Ok(StepResult::Continue)
 }
@@ -4650,13 +4658,13 @@ fn ref_set(
             match value {
                 Value::Int(x) if code.is_int() => {
                     let def_len = constant.variable_int_array_length[code.slot_index()];
-                    let v = vars.local_ints.entry(k).or_insert_with(|| vec![0; def_len]);
+                    let v = vars.local_ints.get_or_insert_with(&k, || vec![0; def_len]);
                     let i = chk(ix(indices, 0), v.len(), name, 1)?;
                     v[i] = x;
                 }
                 Value::Str(x) if code.is_str() => {
                     let def_len = constant.variable_str_array_length[code.slot_index()];
-                    let v = vars.local_strs.entry(k).or_insert_with(|| vec![None; def_len]);
+                    let v = vars.local_strs.get_or_insert_with(&k, || vec![None; def_len]);
                     let i = chk(ix(indices, 0), v.len(), name, 1)?;
                     v[i] = Some(x);
                 }

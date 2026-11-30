@@ -167,7 +167,7 @@ fn disabled_names_remain_available_to_existing_scripts() {
     let function = program.get_label(program.resolve_non_event("LLM_JSON").unwrap());
     assert_eq!(function.lines.len(), 1);
     let Some(InstructionArg::ReturnF(Some(returned))) =
-        &function.lines[0].as_instruction().unwrap().arg
+        function.lines[0].as_instruction().unwrap().arg.as_deref()
     else {
         panic!("expected the user function to return its macro value");
     };
@@ -176,7 +176,7 @@ fn disabled_names_remain_available_to_existing_scripts() {
 
     let assignment = main.lines[0].as_instruction().unwrap();
     assert_eq!(assignment.code, FunctionCode::Set);
-    let Some(InstructionArg::Set { lhs, rhs, .. }) = &assignment.arg else {
+    let Some(InstructionArg::Set { lhs, rhs, .. }) = assignment.arg.as_deref() else {
         panic!("expected a normal integer assignment");
     };
     let variable = parse_expression_str("LLM_CHAT", &mut fixture.parse_context()).unwrap();
@@ -319,7 +319,7 @@ RETURNF "json"
         },
     ];
     for (node, expected) in nodes.iter().zip(&expected) {
-        assert_eq!(node.arg.as_ref(), Some(expected));
+        assert_eq!(node.arg.as_deref(), Some(expected));
     }
     fixture.assert_no_warnings();
 

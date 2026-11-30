@@ -121,7 +121,7 @@ THIS WOULD BE AN INVALID LINE IF PARSED
     assert_eq!(fl.lines.len(), 3); // LOCAL = 10, BASE:0 = 30, RETURN
     let assign = fl.lines[1].as_instruction().unwrap();
     assert_eq!(assign.code, FunctionCode::Set);
-    match assign.arg.as_ref().unwrap() {
+    match assign.arg.as_deref().unwrap() {
         InstructionArg::Set { lhs, rhs, .. } => {
             assert_eq!(lhs.name, "BASE");
             assert_eq!(rhs, &[Expr::Int(30)]);
@@ -176,7 +176,7 @@ $LOOP
     assert_eq!(
         h.var_data
             .local_ints
-            .get(&(VariableCode::LOCAL, "EVENTTRAIN".to_string()))
+            .get(&(VariableCode::LOCAL, "EVENTTRAIN"))
             .map(|v| v.len()),
         Some(12)
     );
@@ -277,7 +277,7 @@ fn formal_params_defaults_private_dim_const_ref_and_function_validation() {
 
     // Check ADD_MUL(2, , MY_ARR) materialized default PY=5 and REF MY_ARR
     let call_mul = prog.labels[0].lines[0].as_instruction().unwrap();
-    match call_mul.arg.as_ref().unwrap() {
+    match call_mul.arg.as_deref().unwrap() {
         InstructionArg::Set { rhs, .. } => match &rhs[0] {
             Expr::UserCall { name, args, .. } => {
                 assert_eq!(name, "ADD_MUL");
@@ -339,37 +339,37 @@ fn set_modes_and_representative_instructions() {
 
     let lines = &prog.labels[0].lines;
     // PRINTL preserves leading 2 spaces after single separator AND semicolon
-    match lines[7].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[7].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::RawStr(s) => assert_eq!(s, "  indented raw text ; not a comment"),
         other => panic!("expected RawStr, got {other:?}"),
     }
-    match lines[17].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[17].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::Alignment(al) => assert_eq!(*al, TextAlignment::Center),
         other => panic!("expected Alignment, got {other:?}"),
     }
-    match lines[16].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[16].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::ArraySort { order, .. } => assert_eq!(*order, SortOrder::Descending),
         other => panic!("expected ArraySort, got {other:?}"),
     }
-    match lines[18].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[18].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::MethodExpr(Expr::BuiltinCall { name, args, .. }) => {
             assert_eq!(name, "REPLACE");
             assert_eq!(args.len(), 3);
         }
         other => panic!("expected REPLACE MethodExpr, got {other:?}"),
     }
-    match lines[19].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[19].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::MethodExpr(Expr::BuiltinCall { name, args, .. }) => {
             assert_eq!(name, "TOINT");
             assert_eq!(args.len(), 1);
         }
         other => panic!("expected TOINT MethodExpr, got {other:?}"),
     }
-    match lines[21].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[21].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::StrData(v) => assert_eq!(v.name, "RESULTS"),
         other => panic!("expected StrData defaulting to RESULTS, got {other:?}"),
     }
-    match lines[3].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match lines[3].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::Set { op, rhs, .. } => {
             assert_eq!(*op, OperatorCode::Plus);
             assert_eq!(rhs, &[Expr::Int(4)]);
@@ -543,7 +543,7 @@ $TARGET_END
         .iter()
         .position(|l| matches!(l.as_instruction().map(|n| n.code), Some(FunctionCode::TRYCCALL)))
         .unwrap();
-    match main_lines[tryc_idx].as_instruction().unwrap().arg.as_ref().unwrap() {
+    match main_lines[tryc_idx].as_instruction().unwrap().arg.as_deref().unwrap() {
         InstructionArg::Call {
             converted: Some(conv),
             ..
@@ -575,9 +575,9 @@ fn savenos_and_printcperline_optional_var_argument() {
         );
         let lines = &prog.labels[0].lines;
         let arg = |i: usize| lines[i].as_instruction().unwrap().arg.clone().unwrap();
-        assert!(matches!(arg(0), InstructionArg::OptionalVar(None)), "{name}");
-        assert!(matches!(arg(1), InstructionArg::OptionalVar(Some(_))), "{name}");
-        assert!(matches!(arg(2), InstructionArg::OptionalVar(Some(_))), "{name}");
+        assert!(matches!(*arg(0), InstructionArg::OptionalVar(None)), "{name}");
+        assert!(matches!(*arg(1), InstructionArg::OptionalVar(Some(_))), "{name}");
+        assert!(matches!(*arg(2), InstructionArg::OptionalVar(Some(_))), "{name}");
 
         for bad in ["LOCALS", "1", "LOCAL + 1", "LOCAL, 1", "\"x\""] {
             let mut h = Harness::new();
@@ -628,7 +628,7 @@ This must never be parsed.
     let lines = &program.labels[0].lines;
     assert_eq!(lines.len(), 1);
     assert!(matches!(
-        lines[0].as_instruction().unwrap().arg.as_ref(),
+        lines[0].as_instruction().unwrap().arg.as_deref(),
         Some(InstructionArg::RawStr(text)) if text == "kept"
     ));
     assert!(h.diag.warnings().iter().all(|warning| warning.level < WarningLevel::Error));
@@ -640,7 +640,7 @@ fn em_ee_erb_continuations_use_configured_separator() {
         let mut h = Harness::new();
         h.config.replace_continuation_br = separator.to_owned();
         let program = h.load_sources(&[("test.erb", "@TEST\n{\nPRINTL a\nb\n}\n")], reduce_all());
-        let arg = program.labels[0].lines[0].as_instruction().unwrap().arg.as_ref();
+        let arg = program.labels[0].lines[0].as_instruction().unwrap().arg.as_deref();
         assert!(matches!(arg, Some(InstructionArg::RawStr(text)) if text == expected), "{arg:?}");
     }
 }

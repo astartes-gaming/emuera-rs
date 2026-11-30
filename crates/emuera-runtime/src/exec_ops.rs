@@ -9,12 +9,15 @@ use crate::state::PendingScriptInput;
 use emuera_core::{EmueraError, OperatorCode, ScriptPosition, Sfmt19937};
 use emuera_data::{CharacterPrintKind, CsvNameTable, VariableCode};
 use emuera_script::{
-    eval_expr, eval_int, eval_str_form, FunctionCode, InstructionArg, PrintVItem, Value,
+    eval_expr, eval_int, eval_str_form, FunctionCode, InstructionArg, PrintVItem, Program, Value,
 };
 
-pub(crate) fn position(env: &ExecEnv<'_>) -> Option<ScriptPosition> {
+/// Position of the line being executed, borrowed from the program (not from `env`), so it can
+/// be held while `env` is used mutably.
+pub(crate) fn position<'p>(env: &ExecEnv<'p>) -> Option<&'p ScriptPosition> {
     let line = env.state.current_line()?;
-    Some(env.program.get_label(line.label).lines.get(line.index)?.position.clone())
+    let program: &'p Program = env.program;
+    Some(&program.get_label(line.label).lines.get(line.index)?.position)
 }
 
 fn display(value: Value) -> String {
@@ -445,7 +448,7 @@ pub(crate) fn exec_non_flow_instruction(
         SAVEVAR | LOADVAR => {
             return Err(EmueraError::NotImpl {
                 message: format!("{} is unavailable in Emuera 1824+v24", code.canonical_name()),
-                position: pos,
+                position: pos.cloned(),
             });
         }
         CALL | CALLFORM | CALLF | CALLFORMF | CALLEVENT | TRYCALL | TRYCALLFORM
@@ -916,7 +919,7 @@ fn print_text(env: &mut ExecEnv<'_>, arg: &InstructionArg, dynamic_form: bool) -
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         })?;
         eval_str_form(&form, ctx)
     })

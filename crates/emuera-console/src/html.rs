@@ -381,7 +381,7 @@ pub fn html_to_display_lines_with_sprites(
     generation: i64,
     sprites: Option<&dyn SpriteLookup>,
 ) -> Result<Vec<DisplayLine>, EmueraError> {
-    parse_display_lines(html, measure, cfg, generation, sprites, false, None)
+    parse_display_lines(html, measure, cfg, generation, sprites, false, None, None)
 }
 
 /// `Html2ButtonList` (EM+EE `HTML_PRINT str, <non-zero>`): the HTML's buttons for the print
@@ -394,7 +394,7 @@ pub fn html_to_button_list_with_sprites(
     sprites: Option<&dyn SpriteLookup>,
 ) -> Result<Vec<Option<DisplayButton>>, EmueraError> {
     let mut out = Vec::new();
-    parse_display_lines(html, measure, cfg, generation, sprites, false, Some(&mut out))?;
+    parse_display_lines(html, measure, cfg, generation, sprites, false, Some(&mut out), None)?;
     Ok(out)
 }
 
@@ -406,6 +406,7 @@ fn parse_display_lines(
     sprites: Option<&dyn SpriteLookup>,
     in_div: bool,
     buttons_out: Option<&mut Vec<Option<DisplayButton>>>,
+    inherited: Option<&State>,
 ) -> Result<Vec<DisplayLine>, EmueraError> {
     let gen_value = generation;
     let mut css: Vec<DisplayPart> = Vec::new();
@@ -415,6 +416,10 @@ fn parse_display_lines(
     let has_return = html.contains('\n');
     let mut state = State::new();
     state.in_div = in_div;
+    if let Some(outer) = inherited {
+        state.font_style = outer.font_style;
+        state.font_tags = outer.font_tags.clone();
+    }
     while !st.eos() {
         let mut found = st.find_char('<');
         if has_return
@@ -476,7 +481,7 @@ fn parse_display_lines(
                 let Some(DisplayPart::Div(div)) = css.last_mut() else { unreachable!() };
                 if div.vvii {
                     let inner = take_div_contents(&mut st, true)?;
-                    layout_div_vvii(div, &inner, measure, cfg, generation, sprites)?;
+                    layout_div_vvii(div, &inner, &state, measure, cfg, generation, sprites)?;
                 } else {
                     let inner = take_div_contents(&mut st, false)?;
                     let horizontal = [&div.box_model.margin, &div.box_model.border_width, &div.box_model.padding]
@@ -486,7 +491,7 @@ fn parse_display_lines(
                         .sum::<i64>();
                     let inner_w = (i64::from(div.width) - horizontal).clamp(1, i64::from(i32::MAX)) as i32;
                     let sub_cfg = ConsoleConfig { drawable_width: inner_w, window_x: inner_w, ..cfg.clone() };
-                    div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true, None)?;
+                    div.children = parse_display_lines(&inner, measure, &sub_cfg, generation, sprites, true, None, None)?;
                 }
             }
         }
@@ -505,11 +510,12 @@ fn parse_display_lines(
         state.flag_button = false;
         state.last_button_tag = state.current_button_tag.clone();
     }
-    // </nobr> and </p> may be omitted.
-    if state.current_button_tag.is_some()
+    // </nobr> and </p> may be omitted. VVII (AngleSharp) closes any open element at the end.
+    if !cfg.emuera_net_vvii
+        && (state.current_button_tag.is_some()
         || state.font_style != FontStyleFlags::REGULAR
         || !state.font_tags.is_empty()
-        || !state.clear_button_stack.is_empty()
+        || !state.clear_button_stack.is_empty())
     {
         return Err(EmueraError::code("閉じられていないタグがあります"));
     }
@@ -859,6 +865,7 @@ fn parse_div_vvii(attrs: Vec<(String, String)>, cfg: &ConsoleConfig) -> Result<D
 fn layout_div_vvii(
     div: &mut DivPart,
     inner: &str,
+    outer: &State,
     measure: &dyn StringMeasure,
     cfg: &ConsoleConfig,
     generation: i64,
@@ -867,7 +874,8 @@ fn layout_div_vvii(
     // 子要素は折り返さない。
     let wide = i32::MAX / 4;
     let sub_cfg = ConsoleConfig { drawable_width: wide, window_x: wide, ..cfg.clone() };
-    div.children = parse_display_lines(inner, measure, &sub_cfg, generation, sprites, true, None)?;
+    // AngleSharp の DOM では div は外側の <b> / <font> の子になるため、その書式を引き継ぐ。
+    div.children = parse_display_lines(inner, measure, &sub_cfg, generation, sprites, true, None, Some(outer))?;
     let pad = div.box_model.padding;
     if div.width == VVII_DIV_AUTO {
         let content = div
@@ -881,6 +889,69 @@ fn layout_div_vvii(
     if div.height == VVII_DIV_AUTO {
         let lines = div.children.len().max(1) as i32;
         div.height = cfg.line_height * lines + pad.top.resolve_px(cfg.font_size) + pad.bottom.resolve_px(cfg.font_size);
+    }
+    Ok(())
+}
+
+/// 終了タグ `</tag>` の処理。
+fn end_tag(state: &mut State, tag: &str) -> Result<(), EmueraError> {
+    let lower = tag.to_lowercase();
+    let end_style = match lower.as_str() {
+        "b" => Some(FontStyleFlags::BOLD),
+        "i" => Some(FontStyleFlags::ITALIC),
+        "u" => Some(FontStyleFlags::UNDERLINE),
+        "s" => Some(FontStyleFlags::STRIKEOUT),
+        _ => None,
+    };
+    if let Some(es) = end_style {
+        if state.font_style & es == 0 {
+            return Err(EmueraError::code(format!("</{tag}>の前に<{tag}>がありません")));
+        }
+        state.font_style ^= es;
+        return Ok(());
+    }
+    match lower.as_str() {
+        "clearbutton" => {
+            if state.clear_button_stack.pop().is_none() {
+                return Err(EmueraError::code("</clearbutton>の前に<clearbutton>がありません"));
+            }
+        }
+        "p" => {
+            if !state.flag_p || state.flag_p_closed {
+                return Err(EmueraError::code("</p>の前に<p>がありません"));
+            }
+            state.flag_p_closed = true;
+        }
+        "nobr" => {
+            if !state.flag_nobr || state.flag_nobr_closed {
+                return Err(EmueraError::code("</nobr>の前に<nobr>がありません"));
+            }
+            state.flag_nobr_closed = true;
+        }
+        "font" => {
+            if state.font_tags.pop().is_none() {
+                return Err(EmueraError::code("</font>の前に<font>がありません"));
+            }
+        }
+        "button" => {
+            if !state.current_button_tag.as_ref().is_some_and(|t| t.is_button_tag) {
+                return Err(EmueraError::code("</button>の前に<button>がありません"));
+            }
+            state.current_button_tag = None;
+            state.flag_button = true;
+        }
+        "nonbutton" => {
+            if !state.current_button_tag.as_ref().is_some_and(|t| !t.is_button_tag) {
+                return Err(EmueraError::code(
+                    "</nonbutton>の前に<nonbutton>がありません",
+                ));
+            }
+            state.current_button_tag = None;
+            state.flag_button = true;
+        }
+        _ => {
+            return Err(EmueraError::code(format!("終了タグ</{tag}>は解釈できません")));
+        }
     }
     Ok(())
 }
@@ -899,63 +970,12 @@ fn tag_analyze(
         };
         let tag = st.substring(st.position(), found).trim().to_string();
         st.jump(found);
-        let lower = tag.to_lowercase();
-        let end_style = match lower.as_str() {
-            "b" => Some(FontStyleFlags::BOLD),
-            "i" => Some(FontStyleFlags::ITALIC),
-            "u" => Some(FontStyleFlags::UNDERLINE),
-            "s" => Some(FontStyleFlags::STRIKEOUT),
-            _ => None,
-        };
-        if let Some(es) = end_style {
-            if state.font_style & es == 0 {
-                return Err(EmueraError::code(format!("</{tag}>の前に<{tag}>がありません")));
-            }
-            state.font_style ^= es;
-            return Ok(None);
-        }
-        match lower.as_str() {
-            "clearbutton" => {
-                if state.clear_button_stack.pop().is_none() {
-                    return Err(EmueraError::code("</clearbutton>の前に<clearbutton>がありません"));
-                }
-            }
-            "p" => {
-                if !state.flag_p || state.flag_p_closed {
-                    return Err(EmueraError::code("</p>の前に<p>がありません"));
-                }
-                state.flag_p_closed = true;
-            }
-            "nobr" => {
-                if !state.flag_nobr || state.flag_nobr_closed {
-                    return Err(EmueraError::code("</nobr>の前に<nobr>がありません"));
-                }
-                state.flag_nobr_closed = true;
-            }
-            "font" => {
-                if state.font_tags.pop().is_none() {
-                    return Err(EmueraError::code("</font>の前に<font>がありません"));
-                }
-            }
-            "button" => {
-                if !state.current_button_tag.as_ref().is_some_and(|t| t.is_button_tag) {
-                    return Err(EmueraError::code("</button>の前に<button>がありません"));
-                }
-                state.current_button_tag = None;
-                state.flag_button = true;
-            }
-            "nonbutton" => {
-                if !state.current_button_tag.as_ref().is_some_and(|t| !t.is_button_tag) {
-                    return Err(EmueraError::code(
-                        "</nonbutton>の前に<nonbutton>がありません",
-                    ));
-                }
-                state.current_button_tag = None;
-                state.flag_button = true;
-            }
-            _ => {
-                return Err(EmueraError::code(format!("終了タグ</{tag}>は解釈できません")));
-            }
+        // VVII は AngleSharp (HTML5) で読むため、対応する開始タグの無い終了タグや未知の終了タグ
+        // (`</fontsize>` など) は無視される。
+        if let Err(err) = end_tag(state, &tag)
+            && !cfg.emuera_net_vvii
+        {
+            return Err(err);
         }
         return Ok(None);
     }
@@ -2278,6 +2298,35 @@ mod tests {
         assert_eq!((div.width, div.height, div.children.len()), (300, 32, 1));
         // EE の div では従来どおりエラー。
         assert!(parse("<div xpos='8px'>abc</div>").is_err());
+    }
+
+    #[test]
+    fn vvii_ignores_stray_end_tags_and_div_inherits_style() {
+        let c = ConsoleConfig { emuera_net_vvii: true, ..cfg() };
+        let parse_vvii = |html: &str| html_to_display_lines(html, &MonospaceStringMeasure::default(), &c, 5);
+        // SinEra の ENCOUNT 表示: 未知の </fontsize> と、div の外で開いた <b> を div 内で閉じる。
+        let lines = parse_vvii(
+            "<b><font size = '300' color = '#FF0000'><div xpos = '10px' display = 'absolute-lefttop'>A</div>\
+             <div xpos = '10px' display = 'absolute-lefttop'>B</fontsize></b></div>",
+        )
+        .unwrap();
+        let divs: Vec<_> = lines[0].buttons.iter().flat_map(|b| &b.parts).filter_map(|p| match p {
+            DisplayPart::Div(d) => Some(d),
+            _ => None,
+        }).collect();
+        assert_eq!(divs.len(), 2);
+        for div in divs {
+            let DisplayPart::Text(t) = &div.children[0].buttons[0].parts[0] else { panic!("{div:?}") };
+            assert_eq!(t.style.font_size, Some(c.font_size * 3));
+            assert!(t.style.font_style & FontStyleFlags::BOLD != 0);
+            assert_eq!(t.style.color, RgbColor::new(255, 0, 0));
+        }
+        assert!(parse_vvii("a</b></font></xyz>b").is_ok());
+        assert!(parse_vvii("<b><font color='#FF0000'>a").is_ok());
+        // EE では従来どおりエラー。
+        assert_eq!(err_msg(parse("a</fontsize>")), "終了タグ</fontsize>は解釈できません");
+        assert_eq!(err_msg(parse("a</b>")), "</b>の前に<b>がありません");
+        assert_eq!(err_msg(parse("<b>a")), "閉じられていないタグがあります");
     }
 
     #[test]

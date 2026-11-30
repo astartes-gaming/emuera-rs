@@ -381,7 +381,7 @@ pub fn convert_call_args(
                         param.ref_is_chara,
                         arg_var,
                     )?;
-                    CallArgValue::RefVar(arg_var.clone())
+                    CallArgValue::RefVar((**arg_var).clone())
                 } else if arg_expr.value_type() == param.value_type() {
                     CallArgValue::Expr(arg_expr.clone())
                 } else if config.compati_func_arg_auto_convert

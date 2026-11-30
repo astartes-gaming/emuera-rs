@@ -23,7 +23,7 @@ impl Process {
                 idents: ctx.idents,
                 diag: ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.clone(),
+                position: ctx.position.cloned(),
             })?;
             Ok(eval_expr(&expr, ctx)?.to_string())
         });

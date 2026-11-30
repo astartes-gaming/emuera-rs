@@ -495,8 +495,6 @@ pub struct HeadlessConsole {
     key_toggle_bit: [u8; 256],
     key_seen_toggle: [std::cell::Cell<u8>; 256],
     debug_log: String,
-    /// Completed lines.
-    pub lines: Vec<String>,
     /// Line currently being built.
     pub current_line: String,
     pub events: Vec<OutputEvent>,
@@ -539,7 +537,6 @@ impl Default for HeadlessConsole {
             key_toggle_bit: [0; 256],
             key_seen_toggle: [const { std::cell::Cell::new(0) }; 256],
             debug_log: String::new(),
-            lines: Vec::new(),
             current_line: String::new(),
             events: Vec::new(),
             frontend_events: Vec::new(),
@@ -630,16 +627,27 @@ impl HeadlessConsole {
         self.inner.set_use_set_color_style(self.use_set_color_style);
     }
 
+    /// Refreshes the pending-line mirror after the display changed. Only the newest lines are
+    /// converted: rebuilding the plain text of the whole log (thousands of lines) on every
+    /// `PRINTL` made printing quadratic. The completed lines are produced on demand instead.
     fn sync_output(&mut self) {
         self.sync_frontend_events();
-        self.lines = self.inner.plain_lines();
         self.current_line = if self.inner.line_is_empty() {
             String::new()
         } else {
-            self.lines.pop().unwrap_or_default()
+            self.inner.pending_plain_text()
         };
         self.last_line_is_temporary = self.inner.last_line_is_temporary();
-        self.temporary_line = self.last_line_is_temporary.then(|| self.lines.last().cloned()).flatten();
+        self.temporary_line = if self.last_line_is_temporary {
+            self.inner.last_displayed_plain_line()
+        } else {
+            None
+        };
+    }
+
+    /// Completed (displayed) lines.
+    pub fn lines(&self) -> Vec<String> {
+        self.inner.displayed_plain_lines()
     }
 
     fn record_print(&mut self, text: &str) {
@@ -706,7 +714,7 @@ impl HeadlessConsole {
 
     /// All text so far (completed lines plus the pending partial line), `\n`-joined.
     pub fn take_all_text(&mut self) -> String {
-        let mut out = self.lines.join("\n");
+        let mut out = self.lines().join("\n");
         if !self.current_line.is_empty() {
             if !out.is_empty() {
                 out.push('\n');
@@ -719,7 +727,7 @@ impl HeadlessConsole {
 
     /// Completed lines (flushes a pending partial line as the last entry) and clears the console.
     pub fn take_all_lines(&mut self) -> Vec<String> {
-        let mut out = std::mem::take(&mut self.lines);
+        let mut out = self.lines();
         if !self.current_line.is_empty() {
             out.push(std::mem::take(&mut self.current_line));
         }
@@ -751,7 +759,6 @@ impl HeadlessConsole {
         self.inner.take_frontend_events();
         self.debug_log.clear();
         self.last_line_is_temporary = false;
-        self.lines.clear();
         self.current_line.clear();
         self.events.clear();
         self.debug_lines.clear();
@@ -1002,7 +1009,7 @@ impl ConsoleQuery for HeadlessConsole {
     }
 
     fn current_file(&self) -> &str {
-        self.position.as_ref().map_or("", |p| p.filename.as_str())
+        self.position.as_ref().map_or("", |p| &*p.filename)
     }
 
     fn current_function(&self) -> &str {
@@ -1611,7 +1618,7 @@ impl RuntimeConsole for HeadlessConsole {
         }
         let is_int = matches!(req.input_type, InputType::IntValue | InputType::IntButton | InputType::AnyValue);
         let is_str = matches!(req.input_type, InputType::StrValue | InputType::StrButton | InputType::AnyValue);
-        let line = self.position.as_ref().map(|p| (p.filename.clone(), p.line_no));
+        let line = self.position.as_ref().map(|p| (String::from(&*p.filename), p.line_no));
         self.inner
             .new_generation(req.need_value, is_int, is_str, line);
     }
@@ -1634,7 +1641,7 @@ mod tests {
         assert_eq!(c.line_count(), 1);
         assert!(!c.line_is_empty());
         assert_eq!(c.take_all_text(), "abc\ntail");
-        assert!(c.lines.is_empty());
+        assert!(c.lines().is_empty());
     }
 
     #[test]

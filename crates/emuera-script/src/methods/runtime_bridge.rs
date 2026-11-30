@@ -338,7 +338,7 @@ pub fn read_color_matrix(
         (true, 3) => {
             return Err(EmueraError::NotImpl {
                 message: format!("{name}関数は3次元キャラ配列のカラーマトリクスに対応していません"),
-                position: ctx.position.clone(),
+                position: ctx.position.cloned(),
             });
         }
         _ => return Err(bad()),
@@ -655,7 +655,7 @@ pub fn eval(
         BuiltinMethodId::MouseSkip => {
             ctx.diag.warn(
                 "MOUSESKIP関数は非推奨です。MESSKIP関数を使用してください",
-                ctx.position.clone(),
+                ctx.position.cloned(),
                 WarningLevel::Warn,
             );
             Ok(Value::Int(i64::from(ctx.console.mouse_skip())))
@@ -772,12 +772,12 @@ pub fn eval(
     }
 }
 
-fn not_impl_bridge(id: BuiltinMethodId, position: &Option<ScriptPosition>) -> EmueraError {
+fn not_impl_bridge(id: BuiltinMethodId, position: &Option<&ScriptPosition>) -> EmueraError {
     EmueraError::NotImpl {
         message: format!(
             "{}関数は現フェーズでは未実装です(Phase 6/7で実装予定)",
             id.canonical_name()
         ),
-        position: position.clone(),
+        position: position.cloned(),
     }
 }
