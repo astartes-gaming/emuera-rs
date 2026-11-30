@@ -362,3 +362,24 @@ test("createLineRenderer keeps existing rows when maxLog trims lines from the fr
   assert.equal(appended, 3, "only the 3 new rows are appended");
   assert.deepEqual(container.children.slice(0, 7), kept);
 });
+
+test("createLineRenderer.updateTicks refreshes only sprites in rows inside the viewport", () => {
+  // アニメタイマーのたびに履歴全体の画像を取り直すと、画像要求で入力処理が詰まる。
+  const mkRow = (top) => {
+    const img = { dataset: { sprite: `S${top}` }, src: "old" };
+    return {
+      img,
+      getBoundingClientRect: () => ({ top, bottom: top + 20 }),
+      querySelectorAll: () => [img],
+    };
+  };
+  const rows = [-200, -60, -10, 50, 90, 130].map(mkRow);
+  const container = { children: rows, querySelectorAll: () => rows.map((r) => r.img), replaceChildren() {} };
+  const r = createLineRenderer(container, { assetBaseUrl: "http://x", assetVersion: 1 });
+  r.updateTicks({ tickMs: 300, viewportRect: () => ({ top: 0, bottom: 100 }) });
+  assert.deepEqual(rows.map((row) => row.img.src !== "old"), [false, false, true, true, true, false]);
+  assert.equal(rows[3].img.src, "http://x/sprite/S50?t=300&v=1");
+  // 表示領域が分からない場合 (テスト環境など) は従来どおり全部。
+  r.updateTicks({ tickMs: 400 });
+  assert.ok(rows.every((row) => row.img.src.includes("t=400")));
+});
