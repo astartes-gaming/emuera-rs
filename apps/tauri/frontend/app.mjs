@@ -574,6 +574,19 @@ function renderSemanticHits(doc, output, data, result, selectHit) {
   }
 }
 
+/** Label and tooltip of the status-bar LLM chip for an `llm_status` result (null = hidden). */
+export function llmStatusView(st) {
+  if (!st || st.state === "disabled") return null;
+  const where = `${st.endpoint ?? ""}${st.model ? ` / ${st.model}` : ""}`;
+  switch (st.state) {
+    case "online": return { label: "LLM 接続中", detail: `接続中: ${where}（${st.elapsed_ms ?? 0}ms）` };
+    case "model_missing": return { label: "LLM モデル未検出", detail: `サーバーには接続できますが、モデル「${st.model}」が一覧にありません（LM Studio 等でロードしてください）: ${st.endpoint ?? ""}` };
+    case "no_model": return { label: "LLM モデル未指定", detail: "LLM 接続設定でモデル名を指定してください" };
+    case "remote": return { label: "LLM 外部", detail: `外部の接続先のため自動確認はしていません（送信ポリシー「常に許可」のときだけ確認します）: ${where}` };
+    default: return { label: "LLM オフライン", detail: `接続できません: ${st.endpoint ?? ""}${st.error ? `\n${st.error}` : ""}` };
+  }
+}
+
 export function bootDom({ window: win = globalThis.window, invoke = detectInvoke(win), listen = detectListen(win), confirmFn } = {}) {
   const doc = win.document;
   const $ = (id) => doc.getElementById(id);
@@ -607,6 +620,25 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   const launcher = $("launcher");
   const diagPanel = $("diag-panel");
   const diagBadge = $("diag-badge");
+  const llmChip = $("llm-chip");
+  // LLM の接続状態 (ステータスバー)。有効時だけ表示し、1 分ごとと設定保存時・ゲーム読み込み時に確認する。
+  let llmStatusDir;
+  let llmStatusBusy = false;
+  async function refreshLlmStatus(warmup = false) {
+    if (llmStatusBusy || !llmChip) return;
+    llmStatusBusy = true;
+    let st;
+    try { st = await invoke("llm_status", { warmup }); }
+    catch (e) { st = { state: "offline", error: String(e?.message ?? e) }; }
+    finally { llmStatusBusy = false; }
+    const view = llmStatusView(st);
+    llmChip.classList.toggle("hidden", !view);
+    if (!view) return;
+    llmChip.dataset.state = st.state;
+    llmChip.textContent = view.label;
+    llmChip.title = view.detail;
+  }
+  if (win?.setInterval) win.setInterval(() => { if (!llmChip?.classList.contains("hidden")) refreshLlmStatus(); }, 60000);
   const searchBar = $("searchbar");
   const searchInput = $("search-input");
   const jumpBtn = $("jump-latest");
@@ -832,12 +864,13 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     const output = $("ai-subtitle-result");
     lastSubtitleAttempt = version;
     runAi("subtitle", "translate_text", "translate", {
-      since_line: lastTranslatedLine, target_lang: "ja",
+      since_line: lastTranslatedLine,
     }, {
       output, automatic: true,
       onData: (data) => {
         lastTranslatedLine = data.total_lines ?? count;
-        output.textContent = data.translated_text ?? "";
+        // 新しい行がすべて訳済み (画面の再描画など) なら、前の字幕をそのまま残す。
+        if (!data.unchanged) output.textContent = data.translated_text ?? "";
       },
     });
   }
@@ -931,7 +964,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (!selectedText) return;
     const output = $("ai-term-result");
     if (translate) {
-      runAi("term", "translate_text", "translate", { text_override: selectedText, target_lang: "ja" }, {
+      runAi("term", "translate_text", "translate", { text_override: selectedText }, {
         output, onData: (data) => { output.textContent = data.translated_text ?? ""; },
       });
     } else {
@@ -1093,6 +1126,9 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (what === "recent") { renderLauncher(); if (st.recent.length) refreshBookmarks(); return; }
     if (what === "diagnostics") { renderDiagnostics(); return; }
     if (!snap) return;
+    // ゲームを開いた (切り替えた) とき: 接続状態を確認し、設定に応じてモデルを先読みさせる。
+    const statusDir = snap.loaded ? (snap.game_dir ?? "") : null;
+    if (statusDir !== llmStatusDir) { llmStatusDir = statusDir; refreshLlmStatus(statusDir != null); }
     if (what === "async_chunk") {
       const wasBottom = !isBacklog();
       renderAsyncStream();
@@ -1320,6 +1356,10 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (on) { renderDiagnostics(); $("diag-close").focus(); } else focusInput();
   }
   diagBadge.addEventListener("click", () => toggleDiagnostics());
+  llmChip?.addEventListener("click", async () => {
+    await refreshLlmStatus();
+    toast(llmChip.title, 6000);
+  });
   $("diag-close").addEventListener("click", () => toggleDiagnostics(false));
   $("diag-clear").addEventListener("click", () => ctrl.clearDiagnostics());
   $("diag-copy").addEventListener("click", () => guarded(async () => {
@@ -1504,6 +1544,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       aiConfig = config;
       lastSubtitleAttempt = null;
       syncAiState();
+      refreshLlmStatus();
       toast("LLM 接続設定を保存しました", 3000);
     }, onError: (e) => toast(String(e), 10000) })),
     "ai-drawer": () => {

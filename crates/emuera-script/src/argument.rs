@@ -270,6 +270,17 @@ pub enum InstructionArg {
         system: Option<Expr>,
         max_tokens: Option<Expr>,
         profile: Option<Expr>,
+        /// Conversation thread: its history is sent before the prompt and the exchange is
+        /// appended to it on success.
+        thread: Option<Expr>,
+    },
+    LlmHistoryAdd {
+        thread: Expr,
+        role: Expr,
+        text: Expr,
+    },
+    LlmHistoryClear {
+        thread: Option<Expr>,
     },
     LlmMemAdd {
         key: Expr,

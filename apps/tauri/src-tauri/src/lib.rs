@@ -155,6 +155,7 @@ pub fn run() {
             resolve_async_llm,
             cancel_async_llm,
             list_llm_models,
+            llm_status,
             test_llm_connection,
             cancel_llm_request,
             get_llm_traces,

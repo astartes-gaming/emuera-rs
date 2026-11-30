@@ -135,16 +135,74 @@ pub struct LlmMemoryEntry {
     pub created_turn: u64,
 }
 
+/// One message of a conversation thread (`role` is `user` or `assistant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmChatTurn {
+    pub role: String,
+    pub text: String,
+}
+
+/// The history sent with an `LLM_CHAT` / `LLM_STREAM` / `LLM_JSON` that names a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmHistory {
+    pub thread: String,
+    pub turns: Vec<LlmChatTurn>,
+}
+
+/// Messages kept per thread (oldest dropped first).
+pub const LLM_HISTORY_MAX_TURNS: usize = 40;
+/// Threads kept per save.
+pub const LLM_HISTORY_MAX_THREADS: usize = 32;
+/// Characters kept per message.
+pub const LLM_HISTORY_MAX_CHARS: usize = 4000;
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct LlmMemoryStore {
     entries: Vec<LlmMemoryEntry>,
     #[serde(default)]
     turn: u64,
+    /// Conversation threads (`LLM_HISTORY_*`, `thread` argument of the request instructions).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history: BTreeMap<String, Vec<LlmChatTurn>>,
 }
 
 impl LlmMemoryStore {
     pub fn entries(&self) -> &[LlmMemoryEntry] {
         &self.entries
+    }
+
+    /// Appends a message to `thread`. Fails for an empty thread name, a role other than
+    /// `user` / `assistant`, or a new thread beyond [`LLM_HISTORY_MAX_THREADS`].
+    pub fn history_add(&mut self, thread: &str, role: &str, text: &str) -> bool {
+        let role = role.trim().to_ascii_lowercase();
+        if thread.is_empty() || !matches!(role.as_str(), "user" | "assistant") {
+            return false;
+        }
+        if !self.history.contains_key(thread) && self.history.len() >= LLM_HISTORY_MAX_THREADS {
+            return false;
+        }
+        let turns = self.history.entry(thread.to_owned()).or_default();
+        turns.push(LlmChatTurn { role, text: text.chars().take(LLM_HISTORY_MAX_CHARS).collect() });
+        if turns.len() > LLM_HISTORY_MAX_TURNS {
+            turns.drain(..turns.len() - LLM_HISTORY_MAX_TURNS);
+        }
+        true
+    }
+
+    /// Clears one thread, or every thread for `None` / an empty name.
+    pub fn history_clear(&mut self, thread: Option<&str>) {
+        match thread.filter(|name| !name.is_empty()) {
+            Some(name) => { self.history.remove(name); }
+            None => self.history.clear(),
+        }
+    }
+
+    pub fn history(&self, thread: &str) -> &[LlmChatTurn] {
+        self.history.get(thread).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn history_counts(&self) -> BTreeMap<String, i64> {
+        self.history.iter().map(|(name, turns)| (name.clone(), turns.len() as i64)).collect()
     }
 
     pub(crate) fn remember(&mut self, key: String, text: String, importance: i64) -> bool {
@@ -185,6 +243,11 @@ impl LlmMemoryStore {
             for entry in loaded.entries {
                 store.add(entry);
             }
+            for (thread, turns) in loaded.history {
+                for turn in turns {
+                    store.history_add(&thread, &turn.role, &turn.text);
+                }
+            }
         }
         store
     }
@@ -193,7 +256,7 @@ impl LlmMemoryStore {
         if !llm_enabled {
             return Ok(());
         }
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.history.is_empty() {
             return Self::remove_for_sav(sav_path);
         }
 
@@ -259,6 +322,18 @@ pub enum AsyncLlmKind {
 pub struct AsyncLlmRequest {
     pub request_id: u64,
     pub kind: AsyncLlmKind,
+    /// Conversation thread of a chat/stream/JSON request (None without the `thread` argument).
+    pub history: Option<LlmHistory>,
+}
+
+impl AsyncLlmKind {
+    /// The user prompt of a chat/stream/JSON request.
+    pub fn prompt(&self) -> Option<&str> {
+        match self {
+            Self::Chat { prompt, .. } | Self::Stream { prompt, .. } | Self::Json { prompt, .. } => Some(prompt),
+            Self::MemorySearch { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

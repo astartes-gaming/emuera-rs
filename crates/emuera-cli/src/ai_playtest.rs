@@ -316,6 +316,36 @@ impl Online {
         Ok(if self.allow_remote { client.with_remote_confirmation() } else { client })
     }
 
+    /// `LLM_MEM_SEARCH`: ranks the entries by embedding similarity like the GUI, falling back
+    /// to the keyword n-gram score when the endpoint has no `/embeddings` (or answers badly).
+    fn search_memory(&self, id: u64, query: &str, entries: &[emuera_runtime::LlmMemoryEntry], top_k: usize) -> AsyncLlmResponse {
+        let embedded = (|| -> Result<Vec<f32>> {
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
+            let client = self.client(self.config.resolve_profile(Some("embedding")))?;
+            let input: Vec<String> = std::iter::once(query.to_owned()).chain(entries.iter().map(|e| e.text.clone())).collect();
+            let response = self.runtime.block_on(client.embed(emuera_llm::EmbeddingRequest {
+                input, model: Some(client.config().model.clone()), profile: None,
+            }, None))?;
+            let vectors = response.embeddings;
+            if vectors.len() != entries.len() + 1 || vectors[0].is_empty() || vectors.iter().any(|v| v.len() != vectors[0].len()) {
+                return Err("invalid embedding dimensions".into());
+            }
+            Ok(vectors[1..].iter().map(|v| emuera_llm::cosine_similarity(&vectors[0], v)).collect())
+        })();
+        let scores: Vec<f32> = match embedded {
+            Ok(scores) if scores.len() == entries.len() => scores,
+            _ => entries.iter().map(|entry| emuera_llm::keyword_ngram_score(query, &entry.text)).collect(),
+        };
+        let mut hits = scores.into_iter().zip(entries).filter(|(score, _)| *score > 0.0).collect::<Vec<_>>();
+        hits.sort_by(|(a, x), (b, y)| b.total_cmp(a)
+            .then(y.importance.cmp(&x.importance)).then(y.created_turn.cmp(&x.created_turn)));
+        let mut response = AsyncLlmResponse::ok(id, "");
+        response.search_hits = hits.into_iter().take(top_k).map(|(_, entry)| entry.text.clone()).collect();
+        response
+    }
+
     fn respond(&self, request: &AsyncLlmRequest) -> Result<AsyncLlmResponse> {
         use AsyncLlmKind::*;
         let id = request.request_id;
@@ -323,20 +353,17 @@ impl Online {
             Chat { prompt, system, max_tokens, profile }
             | Stream { prompt, system, max_tokens, profile }
             | Json { prompt, system, max_tokens, profile, .. } => (prompt, system, max_tokens, profile),
-            MemorySearch { query, entries, top_k, .. } => {
-                let mut hits = entries.iter().map(|entry| {
-                    (emuera_llm::keyword_ngram_score(query, &entry.text), &entry.text)
-                }).filter(|(score, _)| *score > 0.0).collect::<Vec<_>>();
-                hits.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-                let mut response = AsyncLlmResponse::ok(id, "");
-                response.search_hits = hits.into_iter().take(*top_k).map(|(_, text)| text.clone()).collect();
-                return Ok(response);
-            }
+            MemorySearch { query, entries, top_k, .. } => return Ok(self.search_memory(id, query, entries, *top_k)),
         };
         let client = self.client(self.config.resolve_profile(Some(profile)))?;
         let mut messages = Vec::new();
         if !system.is_empty() {
             messages.push(ChatMessage::system(system));
+        }
+        if let Some(history) = &request.history {
+            messages.extend(emuera_llm::bounded_history(
+                history.turns.iter().map(|turn| (turn.role.as_str(), turn.text.as_str())), 3072,
+            ));
         }
         messages.push(ChatMessage::user(prompt));
         let mut chat = ChatRequest::new(messages);

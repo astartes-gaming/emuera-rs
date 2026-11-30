@@ -1,7 +1,7 @@
 // dialogs.mjs — Config / Debug / Clipboard / Macro dialogs.
 // Each dialog = a pure model (testable in Node with a mocked `invoke`) + a DOM builder taking `doc`.
 
-import { callWithRemoteConfirm, isLoopbackUrl, nextRequestId, LLM_PROFILE_KEYS, LLM_PROFILE_LABELS } from "./ui.mjs";
+import { callWithRemoteConfirm, isLoopbackUrl, nextRequestId, LLM_PROFILE_KEYS, LLM_PROFILE_LABELS, LLM_TRANSLATE_LANGS } from "./ui.mjs";
 import { MAX_GROUP, MAX_FKEY } from "./macros.mjs";
 
 // ------------------------------------------------------------------ Config schema
@@ -731,8 +731,13 @@ function setLlmField(target, key, raw) {
       target.remote_policy = raw;
       return true;
     case "mask_sensitive":
+    case "warmup_on_load":
     case "enabled":
       target[key] = !!raw;
+      return true;
+    case "translate_lang":
+      if (!LLM_TRANSLATE_LANGS.some(([code]) => code === raw)) return false;
+      target.translate_lang = raw;
       return true;
     case "base_url":
     case "api_key":
@@ -973,6 +978,10 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     el(doc, "option", { value: "allow_remote", text: "常に許可" }),
   );
   const mask = el(doc, "input", { type: "checkbox" });
+  const warmup = el(doc, "input", { type: "checkbox" });
+  const translateLang = el(doc, "select", { "aria-label": "翻訳先の言語" },
+    ...LLM_TRANSLATE_LANGS.map(([code, label]) => el(doc, "option", { value: code, text: label })),
+  );
   const profileSelect = el(doc, "select", { "aria-label": "用途別プロファイル" },
     ...LLM_PROFILE_KEYS.map((key) => el(doc, "option", { value: key, text: LLM_PROFILE_LABELS[key] })),
   );
@@ -1030,6 +1039,8 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     sysPromptIn.value = c.system_prompt ?? "";
     policy.value = c.remote_policy ?? "local_only";
     mask.checked = c.mask_sensitive ?? true;
+    warmup.checked = c.warmup_on_load ?? false;
+    translateLang.value = c.translate_lang ?? "ja";
     syncEndpoint();
     syncProfile();
     tracked.forEach((ctrl) => ctrl.classList.remove("invalid"));
@@ -1046,6 +1057,8 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
   bind(baseUrlIn, "base_url");
   bind(policy, "remote_policy");
   bind(mask, "mask_sensitive", () => mask.checked);
+  bind(warmup, "warmup_on_load", () => warmup.checked);
+  bind(translateLang, "translate_lang");
   baseUrlIn.addEventListener("input", syncEndpoint);
   policy.addEventListener("change", syncEndpoint);
   bind(apiKeyIn, "api_key");
@@ -1162,7 +1175,9 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
   baseUrlIn.parentElement.append(badge);
   m.body.append(presetRow, grid,
     el(doc, "label", { class: "llm-profile-field", text: "外部送信ポリシー" }, policy),
-    el(doc, "label", { class: "row" }, mask, "プレイヤー名・ユーザーパスを送信前にマスク"),
+    el(doc, "label", { class: "row" }, mask, "プレイヤー名（主人公の名前）・ユーザーパスを送信前にマスク"),
+    el(doc, "label", { class: "llm-profile-field", text: "翻訳・字幕の翻訳先" }, translateLang),
+    el(doc, "label", { class: "row" }, warmup, "ゲームを開いたらモデルを先読みする（ローカル接続のみ）"),
     caution, profiles, testBox,
   );
   saveBtn.addEventListener("click", async () => {

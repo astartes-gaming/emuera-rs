@@ -378,6 +378,66 @@ pub(crate) fn llm_config_file(app: &AppHandle) -> SessionResult<PathBuf> {
         .map_err(|e| e.to_string())
 }
 
+/// Connection state shown in the status bar.
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmStatus {
+    /// `disabled` / `online` / `offline` / `model_missing` / `no_model` / `remote` (an external
+    /// endpoint that is not contacted without the "always allow" policy).
+    pub state: &'static str,
+    pub endpoint: String,
+    pub model: String,
+    pub models_count: Option<usize>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn llm_status(app: AppHandle, warmup: Option<bool>) -> SessionResult<LlmStatus> {
+    let config = get_llm_config(app.clone()).await?;
+    let mut status = LlmStatus {
+        state: "disabled", endpoint: config.normalized_base_url().unwrap_or_else(|_| config.base_url.clone()),
+        model: config.model.trim().to_owned(), models_count: None, elapsed_ms: 0, error: None,
+    };
+    if !config.enabled {
+        return Ok(status);
+    }
+    if !config.is_loopback() && config.remote_policy != emuera_llm::RemotePolicy::AllowRemote {
+        status.state = "remote";
+        return Ok(status);
+    }
+    // A short timeout: this only asks for the model list.
+    let probe = LlmConfig { timeout_secs: config.timeout_secs.min(5), ..config.clone() };
+    let started = std::time::Instant::now();
+    let listed = match LlmClient::new(probe) {
+        Ok(client) => client.with_remote_confirmation().list_models().await,
+        Err(error) => Err(error),
+    };
+    status.elapsed_ms = started.elapsed().as_millis() as u64;
+    match listed {
+        Ok(models) => {
+            status.models_count = Some(models.len());
+            status.state = if status.model.is_empty() {
+                "no_model"
+            } else if models.iter().any(|m| m.id == status.model) {
+                "online"
+            } else {
+                "model_missing"
+            };
+        }
+        Err(error) => {
+            status.state = "offline";
+            status.error = Some(redact_prompt(&error.to_string(), &[config.api_key.as_str()]));
+        }
+    }
+    if warmup.unwrap_or_default() && matches!(status.state, "online" | "model_missing") {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            app.state::<AiHub>().warmup(&config).await;
+        });
+    }
+    Ok(status)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_llm_config(app: AppHandle) -> SessionResult<LlmConfig> {
     let path = llm_config_file(&app)?;
@@ -566,11 +626,19 @@ pub async fn explain_diagnostic(
     let context = format!("Game: {}\n{level}: {message}\nFile: {}\n{}",
         snapshot.title, snapshot.resolved_file.as_deref().unwrap_or_default(), snapshot.source_excerpt);
     let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    sync_player_names(&host, &hub);
     let outcome = hub.explain_diagnostic(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
         config: &config, id: &request_id, feature: "explain_diagnostic", epoch: snapshot.epoch,
         allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
     }).await;
     reconcile_ai_outcome(&host, outcome)
+}
+
+/// Hands the MASTER's names to the hub so `mask_sensitive` can mask them in prompts.
+fn sync_player_names(host: &SessionHost, hub: &AiHub) {
+    if let Ok(names) = host.call(|session| Ok(session.player_names())) {
+        hub.set_player_names(names);
+    }
 }
 
 fn reconcile_ai_outcome<T>(host: &SessionHost, outcome: AiCallOutcome<T>) -> SessionResult<AiCallOutcome<T>> {
@@ -593,6 +661,7 @@ pub async fn explain_term(
     let config = get_llm_config(app.clone()).await?;
     let context = format!("Game: {}\nRecent text:\n{}\nSelected term:\n{selected_text}", snapshot.title, snapshot.plain_tail);
     let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    sync_player_names(&host, &hub);
     let outcome = hub.stream_text(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
         config: &config, id: &request_id, feature: "explain_term", epoch: snapshot.epoch,
         allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
@@ -608,23 +677,45 @@ pub async fn translate_text(
 ) -> SessionResult<AiCallOutcome<TranslationResult>> {
     let snapshot = host.call(move |session| Ok(session.snapshot_turn_delta(since_line.unwrap_or_default())))?;
     let config = get_llm_config(app.clone()).await?;
-    let source_text = text_override.unwrap_or(snapshot.new_lines_text);
-    let target = target_lang.as_deref().unwrap_or("English");
+    let lang = target_lang.filter(|lang| !lang.trim().is_empty()).unwrap_or_else(|| config.translate_lang.clone());
+    let target = crate::ai::language_name(&lang).to_owned();
+    // Live subtitles (no explicit text): send only lines that were not translated before.
+    let subtitle = text_override.is_none();
+    let mut source_text = text_override.unwrap_or(snapshot.new_lines_text);
+    let mut fresh_lines: Vec<String> = Vec::new();
+    if subtitle {
+        let mut memory = hub.subtitles.lock().unwrap_or_else(|e| e.into_inner());
+        fresh_lines = memory.fresh_lines(&lang, &source_text).into_iter().map(str::to_owned).collect();
+        let unchanged = fresh_lines.is_empty() && !source_text.trim().is_empty();
+        source_text = fresh_lines.join("\n");
+        if unchanged {
+            let mut outcome = AiCallOutcome::empty(snapshot.epoch);
+            outcome.ok = true;
+            outcome.data = Some(TranslationResult { source_text, translated_text: String::new(),
+                total_lines: snapshot.total_lines, model: String::new(), elapsed_ms: 0, unchanged: true });
+            return Ok(outcome);
+        }
+    }
     if source_text.trim().is_empty() {
         let mut outcome = AiCallOutcome::empty(snapshot.epoch);
         outcome.ok = true;
         outcome.data = Some(TranslationResult { source_text, translated_text: String::new(),
-            total_lines: snapshot.total_lines, model: String::new(), elapsed_ms: 0 });
+            total_lines: snapshot.total_lines, model: String::new(), elapsed_ms: 0, unchanged: false });
         return Ok(outcome);
     }
     let context = format!("Target language: {target}\nCharacter names: {}\nSource:\n{source_text}", snapshot.glossary_names.join(", "));
     let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    sync_player_names(&host, &hub);
     let outcome = hub.stream_text(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
         config: &config, id: &request_id, feature: "translate", epoch: snapshot.epoch,
         allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
     }, "Translate only the source text into the specified target language. Preserve names and line breaks.", |event| emit_stream(&app, event)).await;
+    if subtitle && outcome.ok {
+        let lines: Vec<&str> = fresh_lines.iter().map(String::as_str).collect();
+        hub.subtitles.lock().unwrap_or_else(|e| e.into_inner()).remember(&lang, &lines);
+    }
     reconcile_ai_outcome(&host, outcome.map(|result| TranslationResult { source_text, translated_text: result.text,
-        total_lines: snapshot.total_lines, model: result.model, elapsed_ms: result.elapsed_ms }))
+        total_lines: snapshot.total_lines, model: result.model, elapsed_ms: result.elapsed_ms, unchanged: false }))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -676,6 +767,7 @@ pub async fn update_bookmark(
     let context = format!("Game: {}\nPrevious summary:\n{}\nNew events:\n{}",
         snapshot.title, baseline.rolling_summary, snapshot.new_lines_text);
     let path = dir.to_string_lossy();
+    sync_player_names(&host, &hub);
     let mut outcome = hub.stream_text(&AiRequest { priority: emuera_llm::LlmPriority::High, preemptible: false,
         config, id: request_id, feature: "update_story_bookmark", epoch: snapshot.epoch,
         allow_remote, confirm_token: confirm_token.as_deref(), context: &context, redact: &[path.as_ref()],
@@ -779,6 +871,7 @@ pub async fn suggest_debug_watches_with_config(
     let string = json!({"type": "string"});
     let watch = object_schema(&[("expr", string.clone()), ("label", string.clone()), ("reason", string.clone())]);
     let schema = object_schema(&[("summary", string), ("suggestions", json!({"type": "array", "items": watch, "maxItems": 8}))]);
+    sync_player_names(&host, &hub);
     let outcome = hub.structured(&phase_two_request!(config, request_id, "suggest_debug_watches", snapshot,
         approval, context, path, High, false),
         "Suggest up to 8 read-only ERB watch expressions. Use Japanese for the summary, labels and reasons.", schema, || None).await;
@@ -819,6 +912,7 @@ pub async fn analyze_debug_trace_with_config(
         ("confidence", json!({"type": "string", "enum": ["high", "medium", "low"]}))]);
     let schema = object_schema(&[("summary", string), ("hypotheses", json!({"type": "array", "items": hypothesis})),
         ("suggested_watches", json!({"type": "array", "items": {"type": "string"}, "maxItems": 8})), ("cautions", strings)]);
+    sync_player_names(&host, &hub);
     let outcome = hub.structured(&phase_two_request!(config, request_id, "analyze_debug_trace", snapshot,
         approval, context, path, High, false),
         "Analyze the ERB trace in Japanese. Tie hypotheses to evidence and propose read-only watch expressions.", schema, || None).await;
@@ -861,6 +955,7 @@ pub async fn filter_choices_with_config(
     let item = object_schema(&[("value", string.clone()), ("label", string.clone()),
         ("reason", string.clone()), ("score", json!({"type": "number"}))]);
     let schema = object_schema(&[("summary", string), ("matches", json!({"type": "array", "items": item}))]);
+    sync_player_names(&host, &hub);
     let mut outcome = hub.structured(&phase_two_request!(config, request_id, "filter_choices", snapshot,
         approval, context, path, High, false),
         "Rank visible choices for the goal. Copy each selected value exactly.", schema, || {
@@ -904,6 +999,7 @@ pub async fn draft_key_macro_with_config(
     let string = json!({"type": "string"});
     let schema = object_schema(&[("summary", string.clone()), ("sequence", string.clone()),
         ("explanation", string.clone()), ("cautions", json!({"type": "array", "items": string}))]);
+    sync_player_names(&host, &hub);
     let mut outcome = hub.structured(&phase_two_request!(config, request_id, "draft_key_macro", snapshot,
         approval, context, path, High, false),
         "Draft a single-line Emuera key macro and explain it in Japanese.", schema, || None).await;
@@ -942,6 +1038,7 @@ pub async fn semantic_search_log_with_config(
     let config = config.await?;
     let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
     let context = "";
+    sync_player_names(&host, &hub);
     let outcome = hub.search(&phase_two_request!(config, request_id, "semantic_search_log", snapshot,
         approval, context, path, Low, true), &query, &snapshot.chunks, max_results.unwrap_or(10).clamp(1, 50)).await;
     reconcile_ai_outcome(host, outcome)

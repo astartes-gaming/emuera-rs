@@ -247,18 +247,21 @@ fn header_directives_validate_order_and_entries() {
 
 #[test]
 fn enabled_instructions_build_typed_arguments() {
-    use FunctionCode::{LLM_CANCEL, LLM_CHAT, LLM_JSON, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_STREAM};
+    use FunctionCode::{LLM_CANCEL, LLM_CHAT, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_JSON, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_STREAM};
 
     let (mut fixture, result) = Fixture::load("#LLM_ENABLE\n");
     assert!(!result.had_error);
     let program = fixture.load_erb(
         r#"@SYSTEM_TITLE
 LLM_CHAT "質問"
-LLM_STREAM "配信", "設定", 50, "profile"
+LLM_STREAM "配信", "設定", 50, "profile", "npc"
 LLM_JSON "質問", "schema", , 64, GET_PROFILE()
 LLM_CANCEL ; 中止
 LLM_MEM_ADD "key", "記憶", 3
 LLM_MEM_SEARCH "探す", 5, "scope"
+LLM_HISTORY_ADD "npc", "assistant", "こんにちは"
+LLM_HISTORY_CLEAR "npc"
+LLM_HISTORY_CLEAR
 @GET_PROFILE
 #FUNCTIONS
 RETURNF "json"
@@ -274,7 +277,7 @@ RETURNF "json"
         .collect();
     assert_eq!(
         nodes.iter().map(|node| node.code).collect::<Vec<_>>(),
-        [LLM_CHAT, LLM_STREAM, LLM_JSON, LLM_CANCEL, LLM_MEM_ADD, LLM_MEM_SEARCH]
+        [LLM_CHAT, LLM_STREAM, LLM_JSON, LLM_CANCEL, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_HISTORY_CLEAR]
     );
     assert!(nodes
         .iter()
@@ -287,6 +290,7 @@ RETURNF "json"
             system: None,
             max_tokens: None,
             profile: None,
+            thread: None,
         },
         InstructionArg::LlmRequest {
             prompt: string("配信"),
@@ -294,6 +298,7 @@ RETURNF "json"
             system: Some(string("設定")),
             max_tokens: Some(Expr::Int(50)),
             profile: Some(string("profile")),
+            thread: Some(string("npc")),
         },
         InstructionArg::LlmRequest {
             prompt: string("質問"),
@@ -305,6 +310,7 @@ RETURNF "json"
                 args: Vec::new(),
                 return_type: ValueType::Str,
             }),
+            thread: None,
         },
         InstructionArg::Void,
         InstructionArg::LlmMemAdd {
@@ -317,6 +323,9 @@ RETURNF "json"
             top_k: Some(Expr::Int(5)),
             scope: Some(string("scope")),
         },
+        InstructionArg::LlmHistoryAdd { thread: string("npc"), role: string("assistant"), text: string("こんにちは") },
+        InstructionArg::LlmHistoryClear { thread: Some(string("npc")) },
+        InstructionArg::LlmHistoryClear { thread: None },
     ];
     for (node, expected) in nodes.iter().zip(&expected) {
         assert_eq!(node.arg.as_deref(), Some(expected));

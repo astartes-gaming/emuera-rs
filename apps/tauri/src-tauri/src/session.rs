@@ -1284,6 +1284,18 @@ impl AppSession {
         }
     }
 
+    /// NAME / CALLNAME / NICKNAME of the MASTER character (for `mask_sensitive`).
+    pub fn player_names(&self) -> Vec<String> {
+        let Some(process) = &self.process else { return Vec::new() };
+        let vars = &process.game().var_data;
+        let Some(index) = active_character(vars.master(), vars.characters.len()) else { return Vec::new() };
+        let chara = &vars.characters[index];
+        [VariableCode::NAME, VariableCode::CALLNAME, VariableCode::NICKNAME].iter()
+            .filter_map(|code| chara.data_string[code.slot_index()].as_deref())
+            .map(str::trim).filter(|name| !name.is_empty())
+            .map(str::to_owned).collect()
+    }
+
     pub fn snapshot_turn_delta(&self, since_line: usize) -> TurnDeltaSnapshot {
         let log = self.get_plain_log();
         let lines = logical_lines(&log);

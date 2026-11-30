@@ -239,6 +239,70 @@ QUIT"#, "#LLM_ENABLE\n");
 }
 
 #[test]
+fn conversation_threads_send_history_append_on_success_and_persist() {
+    let fixture = Fixture::new(r#"
+LLM_HISTORY_ADD "npc", "user", "名前は？"
+PRINTFORML add={RESULT}
+LLM_HISTORY_ADD "npc", "system", "不正"
+PRINTFORML bad={RESULT}
+LLM_HISTORY_ADD "npc", "assistant", "ミナです"
+LLM_CHAT "好きな花は？", "", , , "npc"
+PRINTFORML count={LLM_HISTORY_COUNT("npc")}
+LLM_CHAT "失敗する", "", , , "npc"
+PRINTFORML after_fail={LLM_HISTORY_COUNT("npc")}
+LLM_CHAT "履歴なし"
+SAVEDATA 0, "履歴"
+LLM_HISTORY_CLEAR "npc"
+PRINTFORML cleared={LLM_HISTORY_COUNT("npc")}
+LOADDATA 0
+@EVENTLOAD
+PRINTFORML loaded={LLM_HISTORY_COUNT("npc")}
+LLM_HISTORY_CLEAR
+PRINTFORML all_cleared={LLM_HISTORY_COUNT("npc")}
+QUIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    process.set_llm_ready(true);
+
+    let request = pending(&mut process);
+    let history = request.history.clone().expect("thread history");
+    assert_eq!(history.thread, "npc");
+    assert_eq!(history.turns.iter().map(|t| (t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(),
+        [("user", "名前は？"), ("assistant", "ミナです")]);
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::ok(request.request_id, "バラです")));
+
+    // A failed request does not change the thread.
+    let request = pending(&mut process);
+    assert_eq!(request.history.as_ref().unwrap().turns.len(), 4);
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::offline(request.request_id, "offline")));
+
+    let request = pending(&mut process);
+    assert!(request.history.is_none(), "no thread argument -> no history");
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::ok(request.request_id, "ok")));
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+
+    let log = process.console().plain_log_text();
+    for line in ["add=1", "bad=0", "count=4", "after_fail=4", "cleared=0", "loaded=4", "all_cleared=0"] {
+        assert!(log.contains(line), "{line} missing in {log:?}");
+    }
+}
+
+#[test]
+fn history_is_bounded_per_thread_and_in_thread_count() {
+    let mut memory = LlmMemoryStore::default();
+    for i in 0..50 {
+        assert!(memory.history_add("t", if i % 2 == 0 { "user" } else { "assistant" }, &i.to_string()));
+    }
+    assert_eq!(memory.history("t").len(), 40);
+    assert_eq!(memory.history("t")[0].text, "10");
+    assert!(!memory.history_add("", "user", "x"));
+    for i in 1..32 {
+        assert!(memory.history_add(&format!("t{i}"), "user", "x"));
+    }
+    assert!(!memory.history_add("one-too-many", "user", "x"), "thread count is bounded");
+    assert!(memory.history_add("t", "USER", "existing thread still accepts"));
+}
+
+#[test]
 fn bounded_memory_evicts_oldest_low_importance_and_replaces_sidecars() {
     let fixture = Fixture::new("QUIT", "");
     let save = fixture.0.join("save00.sav");

@@ -32,7 +32,7 @@ pub fn check_args(
             check_fixed_types(name, args, &[])
         }
         BuiltinMethodId::LlmCharaBrief => check_fixed_types(name, args, &[ValueType::Int]),
-        BuiltinMethodId::LlmEscapeHtml => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::LlmEscapeHtml | BuiltinMethodId::LlmHistoryCount => check_fixed_types(name, args, &[ValueType::Str]),
         BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonStr | BuiltinMethodId::LlmJsonBool => {
             check_min_max(name, args, 1, 2)?;
             require_arg(name, args, 0, ValueType::Str)?;
@@ -617,6 +617,10 @@ pub fn eval(
         }
         BuiltinMethodId::LlmReady => Ok(Value::Int(ctx.console.llm_ready())),
         BuiltinMethodId::LlmLastError => Ok(Value::Str(ctx.console.llm_last_error())),
+        BuiltinMethodId::LlmHistoryCount => {
+            let thread = arg_str(args, 0, ctx)?;
+            Ok(Value::Int(ctx.console.llm_history_count(&thread)))
+        }
         BuiltinMethodId::LlmCharaBrief => {
             let chara_id = arg_int(args, 0, ctx)?;
             Ok(Value::Str(format_chara_brief(ctx.constant, ctx.vars, chara_id)))

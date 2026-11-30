@@ -285,6 +285,14 @@ impl Process {
         }
         let req = state.pending.take().expect("matching async request");
         let ok = response.status == AsyncLlmStatus::Ok;
+        // A request naming a thread continues that conversation: keep the exchange.
+        if ok
+            && let Some(history) = &req.history
+            && let Some(prompt) = req.kind.prompt()
+        {
+            state.memory.history_add(&history.thread, "user", prompt);
+            state.memory.history_add(&history.thread, "assistant", &response.text);
+        }
         let status = response.status as i64;
         state.last_error = if ok { String::new() } else {
             response.error.unwrap_or_else(|| format!("{:?}", response.status))

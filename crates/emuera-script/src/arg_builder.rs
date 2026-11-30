@@ -1621,8 +1621,20 @@ pub fn build_instruction_arg(
         }
         ArgKind::SpLlm => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
-            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            let args = if wc.eol() { Vec::new() } else { parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)? };
             match code {
+                FunctionCode::LLM_HISTORY_ADD => {
+                    check_len_range(&args, 3, 3, fn_name)?;
+                    Ok(InstructionArg::LlmHistoryAdd {
+                        thread: require_str_at(&args, 0, fn_name)?,
+                        role: require_str_at(&args, 1, fn_name)?,
+                        text: require_str_at(&args, 2, fn_name)?,
+                    })
+                }
+                FunctionCode::LLM_HISTORY_CLEAR => {
+                    check_len_range(&args, 0, 1, fn_name)?;
+                    Ok(InstructionArg::LlmHistoryClear { thread: opt_str_at(&args, 0, fn_name)? })
+                }
                 FunctionCode::LLM_MEM_ADD => {
                     check_len_range(&args, 2, 3, fn_name)?;
                     Ok(InstructionArg::LlmMemAdd {
@@ -1642,7 +1654,7 @@ pub fn build_instruction_arg(
                 FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON => {
                     let has_schema = code == FunctionCode::LLM_JSON;
                     let required = if has_schema { 2 } else { 1 };
-                    check_len_range(&args, required, required + 3, fn_name)?;
+                    check_len_range(&args, required, required + 4, fn_name)?;
                     Ok(InstructionArg::LlmRequest {
                         prompt: require_str_at(&args, 0, fn_name)?,
                         schema: if has_schema {
@@ -1653,6 +1665,7 @@ pub fn build_instruction_arg(
                         system: opt_str_at(&args, required, fn_name)?,
                         max_tokens: opt_int_at(&args, required + 1, fn_name)?,
                         profile: opt_str_at(&args, required + 2, fn_name)?,
+                        thread: opt_str_at(&args, required + 3, fn_name)?,
                     })
                 }
                 _ => unreachable!("invalid LLM argument kind for {fn_name}"),

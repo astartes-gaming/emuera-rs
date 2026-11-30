@@ -20,8 +20,18 @@ import {
 } from "./ui.mjs";
 import {
   createSessionController, detectInvoke, PRIMITIVE_KIND_MOUSE, PRIMITIVE_KIND_WHEEL, PRIMITIVE_KIND_KEY,
-  MOUSE_BUTTON_MASK, keyModifiersMask, bootDom,
+  MOUSE_BUTTON_MASK, keyModifiersMask, bootDom, llmStatusView,
 } from "./app.mjs";
+
+test("llmStatusView: hidden when disabled, labels per state", () => {
+  assert.equal(llmStatusView({ state: "disabled" }), null);
+  assert.equal(llmStatusView(null), null);
+  assert.equal(llmStatusView({ state: "online", endpoint: "http://localhost:1234/v1", model: "m", elapsed_ms: 5 }).label, "LLM 接続中");
+  assert.match(llmStatusView({ state: "model_missing", endpoint: "e", model: "qwen" }).detail, /qwen/);
+  assert.equal(llmStatusView({ state: "offline", endpoint: "e", error: "refused" }).label, "LLM オフライン");
+  assert.match(llmStatusView({ state: "offline", endpoint: "e", error: "refused" }).detail, /refused/);
+  assert.equal(llmStatusView({ state: "remote", endpoint: "https://api" }).label, "LLM 外部");
+});
 
 // ------------------------------------------------------------------ helpers
 
