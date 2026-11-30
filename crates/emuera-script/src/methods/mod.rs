@@ -391,7 +391,7 @@ pub fn unique_restructure_builtin(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: None,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 if let Ok(sf) = crate::parser::parse_str_form_str(template, &mut pctx) {
                     return Ok(sf.is_const());

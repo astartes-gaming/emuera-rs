@@ -22,7 +22,7 @@ pub struct LineId {
 pub struct InstructionNode {
     pub code: FunctionCode,
     pub raw_arg: String,
-    pub arg: Option<InstructionArg>,
+    pub arg: Option<Box<InstructionArg>>,
     /// Intra-function jump target index within `FunctionLabel::lines`
     /// (`SIF` skip, `IF`/`ELSEIF` false branch, loop head/exit, `GOTO` target, `TRYC` -> `CATCH`/`ENDCATCH`).
     pub jump_to_line: Option<usize>,

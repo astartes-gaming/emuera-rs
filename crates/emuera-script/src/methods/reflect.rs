@@ -142,10 +142,10 @@ fn parse_var(text: &str, ctx: &EvalContext<'_>) -> Option<VariableRef> {
         idents: ctx.idents,
         diag: &mut scratch,
         allow_private_vars: ctx.private_var_defs,
-        position: ctx.position.clone(),
+        position: ctx.position.cloned(),
     };
     match parse_expression_str(text.trim(), &mut pctx) {
-        Ok(Expr::Var(v)) => Some(v),
+        Ok(Expr::Var(v)) => Some(*v),
         _ => None,
     }
 }
@@ -436,7 +436,7 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
                     want.display_name()
                 )));
             }
-            eval_expr(&Expr::Var(var), ctx)
+            eval_expr(&Expr::Var(Box::new(var)), ctx)
         }
         M::SetVar => {
             let name = str_arg(args, 0, ctx)?;
@@ -574,7 +574,7 @@ fn array_msort_ex(args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<i6
     use crate::var_eval::{get_var_int_at, get_var_str_at};
     use super::em_args::{arg, array};
     let key = match arg(args, 0).expect("checked") {
-        Expr::Var(v) if v.dimensions == 1 && v.value_type == ValueType::Int => v.clone(),
+        Expr::Var(v) if v.dimensions == 1 && v.value_type == ValueType::Int => (**v).clone(),
         expr => {
             let name = eval_str(expr, ctx)?;
             let Some(v) = parse_var(&name, ctx) else { return Ok(0); };

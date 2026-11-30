@@ -497,7 +497,7 @@ fn analyze_sharp_dim_lines(
                     current_function_key: None,
                     private_var_defs: None,
                     game_dir: None,
-                    position: Some(item.position.clone()),
+                    position: Some(&item.position),
                 };
                 parse_dim_line(
                     &mut item.wc,

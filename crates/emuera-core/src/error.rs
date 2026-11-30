@@ -1,23 +1,25 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Source location within an ERB/ERH/CSV/config file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScriptPosition {
-    pub filename: String,
+    /// Shared per file: every logical line of a file points at the same allocation.
+    pub filename: Arc<str>,
     pub line_no: i32,
 }
 
 impl ScriptPosition {
-    pub fn new(filename: impl Into<String>, line_no: i32) -> Self {
+    pub fn new(filename: impl Into<Arc<str>>, line_no: i32) -> Self {
         Self {
             filename: filename.into(),
             line_no,
         }
     }
 
-    pub fn file_only(filename: impl Into<String>) -> Self {
+    pub fn file_only(filename: impl Into<Arc<str>>) -> Self {
         Self {
             filename: filename.into(),
             line_no: -1,

@@ -11,8 +11,10 @@ use crate::value::{EvalContext, HeadlessConsoleQuery, Value, ValueType};
 use emuera_core::{
     Config, DiagnosticSink, DisplayWarningFlag, EmueraError, EraStreamReader, LexAnalyzeFlag,
     LexEndWith, LexOptions, LexicalAnalyzer, MacroProvider, ReduceArgumentOnLoadFlag, RenameMap,
-    ReplaceConfig, ScriptPosition, Sfmt19937, StringStream, WarningLevel, Word, decode_era_bytes,
+    ReplaceConfig, ScriptPosition, Sfmt19937, StringStream, Warning, WarningLevel, Word,
+    decode_era_bytes,
 };
+use emuera_core::parallel::{WORKER_STACK_SIZE, for_each_ordered, map_ordered, worker_count};
 use emuera_data::{ConstantData, VariableCode, VariableData};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -311,22 +313,24 @@ impl ErbLoader {
             config.sort_with_filename,
         )?;
         let file_count = paths.len();
-        let mut sources = Vec::with_capacity(paths.len());
-        for p in paths {
-            let bytes = fs::read(&p).map_err(|e| {
+        let read_source = |p: &PathBuf| -> Result<ErbSourceFile, EmueraError> {
+            let bytes = fs::read(p).map_err(|e| {
                 EmueraError::exe(format!("ERB読み込み失敗 {}: {e}", p.display()))
             })?;
             let content = decode_era_bytes(&bytes, config.use_language);
             let rel = p
                 .strip_prefix(erb_dir)
-                .unwrap_or(&p)
+                .unwrap_or(p)
                 .to_string_lossy()
                 .replace('/', "\\");
-            sources.push(ErbSourceFile {
+            Ok(ErbSourceFile {
                 filename: rel,
                 content,
-            });
-        }
+            })
+        };
+        let sources = map_ordered(&paths, read_source)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         let program = Self::load_erb_sources(
             &sources,
             config,
@@ -356,13 +360,21 @@ impl ErbLoader {
         let mut program = Program::default();
 
         // Pass 1: Read each ERB file line-by-line (preprocessor + _Rename + `{...}` continuation + private #DIM/#LOCALSIZE).
-        for (file_order, src) in sources.iter().enumerate() {
-            load_single_source(
-                src,
+        // The file-local half (line reading, preprocessor, line classification) runs on worker threads;
+        // the results are applied to the program strictly in file order, so labels, diagnostics and
+        // private #DIMs come out exactly as with a sequential load.
+        let (min_level, analysis_mode) = (diag.min_level, diag.analysis_mode);
+        let snapshot = idents.clone();
+        let snapshot = &snapshot;
+        let pre_parse = |src: &ErbSourceFile| {
+            pre_parse_source(src, config, rename, snapshot, opts, min_level, analysis_mode)
+        };
+        for_each_ordered(sources, pre_parse, |file_order, pre| {
+            apply_parsed_source(
+                pre,
                 file_order,
                 config,
                 replace,
-                rename,
                 constant,
                 vars,
                 idents,
@@ -370,7 +382,7 @@ impl ErbLoader {
                 opts,
                 &mut program,
             );
-        }
+        });
 
         // Pass 2: Parse formal parameters `@FUNC(arg = default)` (using private #DIMs parsed in Pass 1),
         // sort labels into event/non-event buckets, resize per-function LOCAL/LOCALS/ARG/ARGS in VariableData,
@@ -414,7 +426,9 @@ fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()
     for entry in entries {
         let entry = entry.map_err(|e| EmueraError::exe(format!("エントリ取得失敗: {e}")))?;
         let path = entry.path();
-        if path.is_dir() {
+        let (is_dir, _) = emuera_core::stream::entry_kind(&entry, &path)
+            .map_err(|e| EmueraError::exe(format!("エントリ取得失敗: {e}")))?;
+        if is_dir {
             if recursive {
                 collect_dir(&path, recursive, out)?;
             }
@@ -429,28 +443,33 @@ fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_single_source(
+/// File-local result of Pass 1: classified lines plus the diagnostics raised while reading them.
+struct PreParsedSource {
+    /// `(number of warnings raised before this line, position, parsed line)`.
+    lines: Vec<(usize, ScriptPosition, ParsedLine)>,
+    warnings: Vec<Warning>,
+}
+
+/// Thread-safe half of Pass 1 for one file: line reading (`_Rename`, `{...}` continuation),
+/// the `[IF]`/`[SKIPSTART]` preprocessor and line classification. Only reads `idents`.
+fn pre_parse_source(
     src: &ErbSourceFile,
-    file_order: usize,
     config: &Config,
-    replace: &ReplaceConfig,
     rename: &RenameMap,
-    constant: &ConstantData,
-    vars: &mut VariableData,
-    idents: &mut IdentifierDictionary,
-    diag: &mut DiagnosticSink,
+    idents: &IdentifierDictionary,
     opts: ErbLoadOptions,
-    program: &mut Program,
-) {
+    min_level: i32,
+    analysis_mode: bool,
+) -> PreParsedSource {
+    let mut diag = DiagnosticSink::new(min_level, analysis_mode);
+    let diag = &mut diag;
+    let mut lines = Vec::new();
     let use_rename = config.use_rename_file && !rename.is_empty();
     let rename_ref = if use_rename { Some(rename) } else { None };
     let mut reader = EraStreamReader::from_str(&src.content, &src.filename, use_rename);
+    let file_name: std::sync::Arc<str> = src.filename.as_str().into();
     reader.set_replace_continuation_br(config.replace_continuation_br.clone());
     let mut pp = PPState::default();
-    let mut cur_label: Option<LabelId> = None;
-    let mut rng = Sfmt19937::from_seed(0);
-    let mut console = HeadlessConsoleQuery::default();
 
     loop {
         let lex_opts = LexOptions {
@@ -467,13 +486,13 @@ fn load_single_source(
                 let err_pos = e
                     .position()
                     .cloned()
-                    .unwrap_or_else(|| ScriptPosition::new(&src.filename, reader.line_no()));
+                    .unwrap_or_else(|| ScriptPosition::new(file_name.clone(), reader.line_no()));
                 diag.warn(e.to_string(), Some(err_pos), WarningLevel::Error);
                 continue;
             }
         };
 
-        let pos = ScriptPosition::new(&src.filename, reader.line_no());
+        let pos = ScriptPosition::new(file_name.clone(), reader.line_no());
         let line_str = st.substring(0, st.len());
 
         if pp.try_consume(&line_str, idents, opts.debug_mode, diag, &pos) {
@@ -492,6 +511,63 @@ fn load_single_source(
             opts.debug_mode,
         );
 
+        lines.push((diag.warnings().len(), pos, parsed));
+    }
+
+    if !pp.frames.is_empty() {
+        diag.warn(
+            "ファイルの終端までに[ENDIF]または[SKIPEND]が閉じられていません",
+            Some(ScriptPosition::new(file_name.clone(), reader.line_no().max(1))),
+            WarningLevel::Error,
+        );
+    }
+    PreParsedSource {
+        lines,
+        warnings: diag.drain(),
+    }
+}
+
+/// Order-dependent half of Pass 1 for one file: builds labels and lines, applies `#` directives.
+#[allow(clippy::too_many_arguments)]
+fn apply_parsed_source(
+    pre: PreParsedSource,
+    file_order: usize,
+    config: &Config,
+    replace: &ReplaceConfig,
+    constant: &ConstantData,
+    vars: &mut VariableData,
+    idents: &mut IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    opts: ErbLoadOptions,
+    program: &mut Program,
+) {
+    let mut cur_label: Option<LabelId> = None;
+    let mut rng = Sfmt19937::from_seed(0);
+    let mut console = HeadlessConsoleQuery::default();
+    let mut warnings = pre.warnings.into_iter();
+    let mut emitted = 0;
+    let mut replay = |diag: &mut DiagnosticSink, upto: usize| {
+        while emitted < upto {
+            let Some(w) = warnings.next() else { break };
+            diag.warn(w.message, w.position, w.level);
+            emitted += 1;
+        }
+    };
+
+    // Lines following each `@` label, so its `lines` is allocated once instead of growing
+    // (and copying) step by step; a large variant has millions of lines.
+    let mut label_body = vec![0usize; pre.lines.len()];
+    let mut open_label = None;
+    for (i, (_, _, parsed)) in pre.lines.iter().enumerate() {
+        if matches!(parsed, ParsedLine::Label(lbl) if !lbl.is_dollar) {
+            open_label = Some(i);
+        } else if let Some(open) = open_label {
+            label_body[open] += 1;
+        }
+    }
+
+    for (line_idx, (warn_mark, pos, parsed)) in pre.lines.into_iter().enumerate() {
+        replay(diag, warn_mark);
         match parsed {
             ParsedLine::Null => {}
             ParsedLine::Label(lbl) => {
@@ -524,6 +600,7 @@ fn load_single_source(
                     if lbl.is_error {
                         fl.is_error = true;
                     }
+                    fl.lines.reserve_exact(label_body[line_idx]);
                     program.labels.push(fl);
                     cur_label = Some(id);
                 } else {
@@ -579,7 +656,7 @@ fn load_single_source(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(pos.clone()),
+                        position: Some(&pos),
                     };
                     parse_sharp_line(&after_sharp, &mut eval_ctx, opts.debug_mode)
                 };
@@ -628,7 +705,7 @@ fn load_single_source(
                                 current_function_key: Some(fl.key.clone()),
                                 private_var_defs: Some(&fl.private_vars),
                                 game_dir: None,
-                                position: Some(pos.clone()),
+                                position: Some(&pos),
                             };
                             parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
                         };
@@ -668,13 +745,7 @@ fn load_single_source(
         }
     }
 
-    if !pp.frames.is_empty() {
-        diag.warn(
-            "ファイルの終端までに[ENDIF]または[SKIPEND]が閉じられていません",
-            Some(ScriptPosition::new(&src.filename, reader.line_no().max(1))),
-            WarningLevel::Error,
-        );
-    }
+    replay(diag, usize::MAX);
 }
 
 fn apply_sharp_directive(
@@ -1018,7 +1089,7 @@ fn set_labels_arg(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(fl.position.clone()),
+                        position: Some(&fl.position),
                     };
                     let mut sub_ok = true;
                     for item in subs {
@@ -1132,7 +1203,7 @@ fn set_labels_arg(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(fl.position.clone()),
+                        position: Some(&fl.position),
                     };
                     let mut ok = true;
                     for a in &mut v.args {
@@ -1298,7 +1369,7 @@ fn set_labels_arg(
                             current_function_key: Some(fl.key.clone()),
                             private_var_defs: Some(&fl.private_vars),
                             game_dir: None,
-                            position: Some(fl.position.clone()),
+                            position: Some(&fl.position),
                         };
                         match restructure(e, &mut eval_ctx) {
                             Ok(Expr::Int(i)) => {
@@ -1375,7 +1446,7 @@ fn set_labels_arg(
             let ref_dims = var.dimensions;
             let ref_is_chara = var.is_chara;
             params.push(FunctionParam {
-                var,
+                var: *var,
                 default_val,
                 is_ref,
                 ref_dims,
@@ -1470,93 +1541,71 @@ fn check_script(
     diag: &mut DiagnosticSink,
     opts: ErbLoadOptions,
 ) {
-    let mut use_call_form = false;
     let need_reduce = opts.force_reduce_all
         || opts.analysis_mode
         || matches!(config.reduce_argument_on_load, ReduceArgumentOnLoadFlag::Yes);
-
+    // Every label starts from a freshly seeded generator; copying one is much cheaper than seeding.
+    let seeded_rng = Sfmt19937::from_seed(0);
+    let env = ArgCheckEnv {
+        config,
+        replace,
+        constant,
+        idents,
+        opts,
+        need_reduce,
+        seeded_rng: &seeded_rng,
+    };
     let label_count = program.labels.len();
-    for label_idx in 0..label_count {
-        if program.labels[label_idx].is_error {
-            continue;
+    let mut use_call_form = false;
+
+    // Steps A/B only touch their own label, so large programs check chunks of labels on worker
+    // threads. Building arguments only reads `vars`, but it takes `&mut`, so each worker gets its
+    // own copy. Diagnostics are replayed in label order afterwards, exactly as a sequential run.
+    const CHUNK: usize = 256;
+    const MAX_WORKERS: usize = 8;
+    let workers = worker_count(label_count / CHUNK, MAX_WORKERS);
+    if workers <= 1 {
+        for fl in &mut program.labels {
+            use_call_form |= check_label_args(fl, &env, vars, diag);
         }
-
-        // Step A: nestCheck & control-flow linking within the function
-        nest_check_label(program.get_label_mut(LabelId(label_idx)), diag);
-
-        // Step B: setArgument
-        let label_key = program.labels[label_idx].key.clone();
-        let private_vars = program.labels[label_idx].private_vars.clone();
-        let mut rng = Sfmt19937::from_seed(0);
-        let mut console = HeadlessConsoleQuery::default();
-
-        let line_count = program.labels[label_idx].lines.len();
-        for line_idx in 0..line_count {
-            let line_pos = program.labels[label_idx].lines[line_idx].position.clone();
-            let node_info = match &program.labels[label_idx].lines[line_idx].kind {
-                LineKind::Instruction(node) if !node.is_error => {
-                    if matches!(
-                        node.code,
-                        FunctionCode::CALLFORM
-                            | FunctionCode::JUMPFORM
-                            | FunctionCode::TRYCALLFORM
-                            | FunctionCode::TRYJUMPFORM
-                            | FunctionCode::TRYCCALLFORM
-                            | FunctionCode::TRYCJUMPFORM
-                            | FunctionCode::CALLFORMF
-                            | FunctionCode::TRYCALLLIST
-                            | FunctionCode::TRYJUMPLIST
-                    ) {
-                        use_call_form = true;
-                    }
-                    if node.code == FunctionCode::REPEAT && idents.is_forbidden_var(VariableCode::COUNT) {
-                        diag.warn(
-                            "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります",
-                            Some(line_pos.clone()),
-                            WarningLevel::Warn,
-                        );
-                    }
-                    if node.code.is_debug() && !opts.debug_mode {
-                        None
-                    } else if need_reduce || node.code.is_flow_control() || node.code.is_force_set_arg()
-                    {
-                        Some((node.code, node.raw_arg.clone()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            if let Some((code, raw_arg)) = node_info {
-                let built = {
-                    let mut eval_ctx = EvalContext {
-                        config,
-                        replace,
-                        constant,
-                        vars,
-                        rng: &mut rng,
-                        idents,
-                        diag,
-                        console: &mut console,
-                        user_methods: None,
-                        current_function_key: Some(label_key.clone()),
-                        private_var_defs: Some(&private_vars),
-                        game_dir: None,
-                        position: Some(line_pos.clone()),
-                    };
-                    build_instruction_arg(code, &raw_arg, &mut eval_ctx, opts.debug_mode)
-                };
-                if let Some(node) = program.labels[label_idx].lines[line_idx].as_instruction_mut() {
-                    match built {
-                        Ok(arg) => node.arg = Some(arg),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            diag.warn(&msg, Some(line_pos), WarningLevel::Error);
-                            node.mark_error(msg);
+    } else {
+        let (min_level, analysis_mode) = (diag.min_level, diag.analysis_mode);
+        let shared_vars: &VariableData = vars;
+        let queue = std::sync::Mutex::new(program.labels.chunks_mut(CHUNK).enumerate());
+        let results = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let work = || {
+                    let mut vars = shared_vars.clone();
+                    loop {
+                        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((chunk_idx, chunk)) = next else {
+                            break;
+                        };
+                        let mut local = DiagnosticSink::new(min_level, analysis_mode);
+                        let mut chunk_call_form = false;
+                        for fl in chunk {
+                            chunk_call_form |= check_label_args(fl, &env, &mut vars, &mut local);
                         }
+                        results.lock().unwrap_or_else(|e| e.into_inner()).push((
+                            chunk_idx,
+                            local.drain(),
+                            chunk_call_form,
+                        ));
                     }
-                }
+                };
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, work)
+                    .expect("failed to spawn loader thread");
+            }
+        });
+        let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        results.sort_by_key(|(chunk_idx, ..)| *chunk_idx);
+        for (_, warnings, chunk_call_form) in results {
+            use_call_form |= chunk_call_form;
+            for w in warnings {
+                diag.warn(w.message, w.position, w.level);
             }
         }
     }
@@ -1571,6 +1620,110 @@ fn check_script(
 
     // Step D: BFS call graph depth & uncalled warnings
     compute_call_depth_and_warn(program, config, idents, diag, use_call_form);
+}
+
+/// Read-only inputs of Pass 3 steps A/B.
+struct ArgCheckEnv<'a> {
+    config: &'a Config,
+    replace: &'a ReplaceConfig,
+    constant: &'a ConstantData,
+    idents: &'a IdentifierDictionary,
+    opts: ErbLoadOptions,
+    need_reduce: bool,
+    seeded_rng: &'a Sfmt19937,
+}
+
+/// Pass 3 steps A (nest check & control-flow linking) and B (argument building) for one label.
+/// Returns whether the label uses a `CALLFORM`-like instruction.
+fn check_label_args(
+    fl: &mut FunctionLabel,
+    env: &ArgCheckEnv<'_>,
+    vars: &mut VariableData,
+    diag: &mut DiagnosticSink,
+) -> bool {
+    if fl.is_error {
+        return false;
+    }
+    let opts = env.opts;
+    let mut use_call_form = false;
+
+    // Step A: nestCheck & control-flow linking within the function
+    nest_check_label(fl, diag);
+
+    // Step B: setArgument
+    let label_key = fl.key.clone();
+    let mut rng = env.seeded_rng.clone();
+    let mut console = HeadlessConsoleQuery::default();
+    let FunctionLabel {
+        lines,
+        private_vars,
+        ..
+    } = fl;
+    for line in lines.iter_mut() {
+        let LogicalLine {
+            position: line_pos,
+            kind,
+        } = line;
+        let LineKind::Instruction(node) = kind else {
+            continue;
+        };
+        if node.is_error {
+            continue;
+        }
+        if matches!(
+            node.code,
+            FunctionCode::CALLFORM
+                | FunctionCode::JUMPFORM
+                | FunctionCode::TRYCALLFORM
+                | FunctionCode::TRYJUMPFORM
+                | FunctionCode::TRYCCALLFORM
+                | FunctionCode::TRYCJUMPFORM
+                | FunctionCode::CALLFORMF
+                | FunctionCode::TRYCALLLIST
+                | FunctionCode::TRYJUMPLIST
+        ) {
+            use_call_form = true;
+        }
+        if node.code == FunctionCode::REPEAT && env.idents.is_forbidden_var(VariableCode::COUNT) {
+            diag.warn(
+                "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります",
+                Some(line_pos.clone()),
+                WarningLevel::Warn,
+            );
+        }
+        let wanted = !(node.code.is_debug() && !opts.debug_mode)
+            && (env.need_reduce || node.code.is_flow_control() || node.code.is_force_set_arg());
+        if !wanted {
+            continue;
+        }
+        let built = {
+            let mut eval_ctx = EvalContext {
+                config: env.config,
+                replace: env.replace,
+                constant: env.constant,
+                vars: &mut *vars,
+                rng: &mut rng,
+                idents: env.idents,
+                diag: &mut *diag,
+                console: &mut console,
+                user_methods: None,
+                current_function_key: Some(label_key.clone()),
+                private_var_defs: Some(&*private_vars),
+                game_dir: None,
+                position: Some(&line_pos),
+            };
+            build_instruction_arg(node.code, &node.raw_arg, &mut eval_ctx, opts.debug_mode)
+        };
+        match built {
+            Ok(arg) => node.arg = Some(Box::new(arg)),
+            Err(e) => {
+                let msg = e.to_string();
+                diag.warn(&msg, Some(line_pos.clone()), WarningLevel::Error);
+                node.mark_error(msg);
+            }
+        }
+    }
+    use_call_form
 }
 
 fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
@@ -2083,10 +2236,28 @@ fn set_jump_to_label(
             let Some(node) = line.as_instruction() else {
                 continue;
             };
-            if node.is_error {
+            // Only these codes are linked below; skip the rest before cloning their argument
+            // (IF/ENDIF/CASE... make up most lines of a large variant).
+            let linked = matches!(
+                node.code,
+                FunctionCode::GOTO
+                    | FunctionCode::TRYGOTO
+                    | FunctionCode::TRYCGOTO
+                    | FunctionCode::RETURNF
+                    | FunctionCode::CALLEVENT
+                    | FunctionCode::CALL
+                    | FunctionCode::JUMP
+                    | FunctionCode::TRYCALL
+                    | FunctionCode::TRYJUMP
+                    | FunctionCode::TRYCCALL
+                    | FunctionCode::TRYCJUMP
+                    | FunctionCode::CALLF
+                    | FunctionCode::FUNC
+            );
+            if node.is_error || !linked {
                 continue;
             }
-            (line.position.clone(), node.code, node.arg.clone())
+            (line.position.clone(), node.code, node.arg.as_deref().cloned())
         };
 
         let Some(arg) = arg_opt else {
@@ -2215,7 +2386,7 @@ fn set_jump_to_label(
                                         node.jump_to_label = Some(target_id);
                                         if let Some(InstructionArg::Call {
                                             converted: slot, ..
-                                        }) = node.arg.as_mut()
+                                        }) = node.arg.as_deref_mut()
                                         {
                                             *slot = Some(converted);
                                         }
@@ -2277,7 +2448,7 @@ fn set_jump_to_label(
                             node.jump_to_label = Some(target_id);
                             if let Some(InstructionArg::Call {
                                 converted: slot, ..
-                            }) = node.arg.as_mut()
+                            }) = node.arg.as_deref_mut()
                             {
                                 *slot = Some(converted);
                             }

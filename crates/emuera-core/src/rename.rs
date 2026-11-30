@@ -11,7 +11,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RenameMap {
     entries: Vec<(String, String)>,
-    lookup: HashMap<String, String>,
+    /// key -> index into `entries`.
+    lookup: HashMap<String, usize>,
 }
 
 impl RenameMap {
@@ -54,12 +55,12 @@ impl RenameMap {
     }
 
     pub fn insert(&mut self, key: String, value: String) {
-        if let Some(existing) = self.entries.iter_mut().find(|(k, _)| k == &key) {
-            existing.1 = value.clone();
+        if let Some(&idx) = self.lookup.get(&key) {
+            self.entries[idx].1 = value;
         } else {
-            self.entries.push((key.clone(), value.clone()));
+            self.lookup.insert(key.clone(), self.entries.len());
+            self.entries.push((key, value));
         }
-        self.lookup.insert(key, value);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -71,20 +72,46 @@ impl RenameMap {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.lookup.get(key).map(|s| s.as_str())
+        self.lookup.get(key).map(|&i| self.entries[i].1.as_str())
     }
 
+    /// Equivalent to Emuera's `foreach (pair in RenameDic) line = line.Replace(pair.Key, pair.Value)`,
+    /// but only visits the entries whose key actually occurs in the line: every key has the shape
+    /// `[[...]]`, so the candidates are the `[[` .. `]]` spans of the current text. Entries are still
+    /// applied in insertion order, so a replacement that produces a later entry's key chains as before.
     pub fn apply(&self, line: &str) -> String {
         if self.entries.is_empty() || !line.contains("[[") || !line.contains("]]") {
             return line.to_string();
         }
         let mut out = line.to_string();
-        for (key, value) in &self.entries {
-            if out.contains(key.as_str()) {
-                out = out.replace(key.as_str(), value.as_str());
-            }
+        let mut after: Option<usize> = None;
+        while let Some(idx) = self.first_entry_in(&out, after) {
+            let (key, value) = &self.entries[idx];
+            out = out.replace(key.as_str(), value.as_str());
+            after = Some(idx);
         }
         out
+    }
+
+    /// Smallest entry index (greater than `after`) whose key occurs in `s`.
+    fn first_entry_in(&self, s: &str, after: Option<usize>) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let pairs = |a: u8| {
+            (0..bytes.len().saturating_sub(1)).filter(move |&i| bytes[i] == a && bytes[i + 1] == a)
+        };
+        let closes: Vec<usize> = pairs(b']').map(|j| j + 2).collect();
+        let mut best: Option<usize> = None;
+        for open in pairs(b'[') {
+            for &end in closes.iter().filter(|&&end| end >= open + 4) {
+                if let Some(&idx) = self.lookup.get(&s[open..end])
+                    && after.is_none_or(|a| idx > a)
+                    && best.is_none_or(|b| idx < b)
+                {
+                    best = Some(idx);
+                }
+            }
+        }
+        best
     }
 }
 
@@ -102,5 +129,16 @@ mod tests {
             map.apply("PRINTFORML [[TARGET_ID]] [[COMPLEX]]"),
             "PRINTFORML 100 A,B"
         );
+    }
+
+    #[test]
+    fn apply_keeps_dictionary_order_and_chaining() {
+        // [[A]] -> "[[B]]" (B is later: chains), [[B]] -> "x", [[C]] -> "[[A]]" (A is earlier: no chain)
+        let map = RenameMap::from_text("[[B]],A\nx,B\n[[A]],C\n");
+        assert_eq!(map.apply("[[A]]/[[B]]/[[C]]"), "x/x/[[A]]");
+        // overlapping brackets and unknown keys
+        let map = RenameMap::from_text("1,X\n");
+        assert_eq!(map.apply("[[[X]]]] [[Y]] [[X]]"), "[1]] [[Y]] 1");
+        assert_eq!(map.apply("no brackets"), "no brackets");
     }
 }

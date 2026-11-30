@@ -6,6 +6,7 @@ pub mod error;
 pub mod key_macro;
 pub mod lang;
 pub mod lexer;
+pub mod parallel;
 pub mod rename;
 pub mod rng;
 pub mod stream;

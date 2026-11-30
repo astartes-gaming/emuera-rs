@@ -676,6 +676,10 @@ fn run_check_cmd(args: &[String]) -> ExitCode {
         }
     }
 
+    // The process exits right after this; freeing millions of parsed lines one by one only
+    // delays the exit (about 0.4 s on a large variant), so leave it to the OS.
+    std::mem::forget(program);
+    std::mem::forget(loaded);
     if report.error_count > 0 || report.erh_had_error {
         ExitCode::FAILURE
     } else {
@@ -849,6 +853,10 @@ fn run_game(options: &mut RunOptions, report: &mut RunReport) -> Result<(), Box<
     report.steps = process.total_steps();
     report.pending_input = process.pending_input().cloned();
     report.warnings = process.game_mut().diag.drain();
+    // `run` makes one process and exits right after; freeing millions of parsed lines one by
+    // one only delays the exit, so leave the program to the OS (the console is still dropped
+    // so it hands over the captured output).
+    std::mem::forget(process.take_program());
     drop(process);
     let mut output = output.take().expect("process released its console");
     report.lines = output.take_all_lines();

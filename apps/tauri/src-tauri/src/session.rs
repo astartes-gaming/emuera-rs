@@ -407,7 +407,12 @@ impl AppSession {
 
     pub fn load_game(&mut self, game_dir: PathBuf, save_dir: Option<PathBuf>, debug_mode: bool) -> SessionSnapshot {
         self.advance_epoch();
-        if let Some(mut previous) = self.process.take() { previous.unload_all_contents(); }
+        if let Some(mut previous) = self.process.take() {
+            previous.unload_all_contents();
+            // 大きなバリアントでは数百万行分の解放に 1 秒近くかかるので、読み込みを待たせないよう別スレッドで捨てる。
+            let program = previous.take_program();
+            std::thread::spawn(move || drop(program));
+        }
         // Emuera.NET 配置 (exe の隣の Data/ に csv・erb) ではデータフォルダを基準にする。
         let game_dir = emuera_core::resolve_game_dir(&game_dir);
         let macro_path = save_dir.as_ref().unwrap_or(&game_dir).join("macro.txt");
@@ -1189,7 +1194,7 @@ impl AppSession {
         };
         let Some((dir, pos)) = self.game_dir.as_ref().zip(position) else { return snapshot };
         let Ok(root) = dir.canonicalize() else { return snapshot };
-        let rel = Path::new(&pos.filename);
+        let rel = Path::new(&*pos.filename);
         if rel.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
             return snapshot;
         }

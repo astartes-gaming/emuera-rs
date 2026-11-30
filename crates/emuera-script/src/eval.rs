@@ -38,7 +38,7 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
                 if v == i64::MIN {
                     ctx.diag.warn(
                         "最小値(-9223372036854775808)の符号反転が行われました",
-                        ctx.position.clone(),
+                        ctx.position.cloned(),
                         WarningLevel::Warn,
                     );
                 }
@@ -120,7 +120,7 @@ pub(crate) fn eval_user_call(
     for (i, a) in args.iter().enumerate() {
         match a {
             Some(Expr::Var(v)) if ref_flags.get(i).copied().unwrap_or(false) => {
-                eval_args.push(Some(UserCallArg::Ref(v.clone())));
+                eval_args.push(Some(UserCallArg::Ref((**v).clone())));
             }
             Some(e) => eval_args.push(Some(UserCallArg::Val(eval_expr(e, ctx)?))),
             None => eval_args.push(None),
@@ -130,7 +130,7 @@ pub(crate) fn eval_user_call(
     let Some(invoker) = invoker else {
         return Err(EmueraError::NotImpl {
             message: format!("ユーザー定義式中関数{name}()はこのコンテキストでは呼び出せません"),
-            position: env.position.clone(),
+            position: env.position.cloned(),
         });
     };
     invoker.call_user_method(name, &eval_args, &mut env)

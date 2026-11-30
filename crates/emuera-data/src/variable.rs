@@ -149,6 +149,55 @@ pub struct LlmCharaExposure {
     pub allowed_vars: Vec<(String, String)>,
 }
 
+/// `LOCAL` / `ARG` (and string) storage keyed by `(variable code, function key)`.
+///
+/// Every `LOCAL:n` access looks its array up here, so lookups take the function key as a
+/// borrowed `&str` (a flat `(VariableCode, String)` key forced building a `String` per access).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalStore<T>(rustc_hash::FxHashMap<VariableCode, rustc_hash::FxHashMap<String, Vec<T>>>);
+
+impl<T> Default for LocalStore<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T> LocalStore<T> {
+    pub fn get<K: AsRef<str>>(&self, key: &(VariableCode, K)) -> Option<&Vec<T>> {
+        self.0.get(&key.0)?.get(key.1.as_ref())
+    }
+
+    pub fn get_mut<K: AsRef<str>>(&mut self, key: &(VariableCode, K)) -> Option<&mut Vec<T>> {
+        self.0.get_mut(&key.0)?.get_mut(key.1.as_ref())
+    }
+
+    pub fn insert<K: Into<String>>(&mut self, key: (VariableCode, K), value: Vec<T>) {
+        self.0.entry(key.0).or_default().insert(key.1.into(), value);
+    }
+
+    /// The array for `key`, created with `make()` when missing.
+    pub fn get_or_insert_with<K: AsRef<str>>(
+        &mut self,
+        key: &(VariableCode, K),
+        make: impl FnOnce() -> Vec<T>,
+    ) -> &mut Vec<T> {
+        let by_name = self.0.entry(key.0).or_default();
+        let name = key.1.as_ref();
+        if !by_name.contains_key(name) {
+            by_name.insert(name.to_owned(), make());
+        }
+        by_name.get_mut(name).expect("inserted above")
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Vec<T>> {
+        self.0.values_mut().flat_map(|by_name| by_name.values_mut())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Complete game variable state (`VariableData.cs`) without global static references.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariableData {
@@ -163,8 +212,8 @@ pub struct VariableData {
     pub data_string_array_3d: Vec<Array3D<Option<String>>>,
 
     /// Function-scoped `LOCAL` / `LOCALS` / `ARG` / `ARGS` storage keyed by `(VariableCode, function_sub_key)`.
-    pub local_ints: rustc_hash::FxHashMap<(VariableCode, String), Vec<i64>>,
-    pub local_strs: rustc_hash::FxHashMap<(VariableCode, String), Vec<Option<String>>>,
+    pub local_ints: LocalStore<i64>,
+    pub local_strs: LocalStore<Option<String>>,
 
     pub user_def_defs: Vec<UserDefinedVarDef>,
     pub user_def_storage: rustc_hash::FxHashMap<String, UserDefinedVarStorage>,

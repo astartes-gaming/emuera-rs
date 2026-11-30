@@ -1016,6 +1016,27 @@ impl VirtualConsole {
         out
     }
 
+    /// Plain text of every displayed logical line (without the pending buffer).
+    pub fn displayed_plain_lines(&self) -> Vec<String> {
+        self.displayed_lines()
+    }
+
+    /// Plain text of the newest displayed logical line (the last entry of
+    /// [`Self::displayed_plain_lines`]) without converting the whole log.
+    pub fn last_displayed_plain_line(&self) -> Option<String> {
+        let start = self.lines.iter().rposition(|l| l.is_logical_line).unwrap_or(0);
+        let tail = self.lines.get(start..)?;
+        if tail.is_empty() {
+            return None;
+        }
+        Some(tail.iter().map(DisplayLine::to_plain_text).collect())
+    }
+
+    /// Plain text of the pending (not yet flushed) line.
+    pub fn pending_plain_text(&self) -> String {
+        self.buffer.to_plain_text()
+    }
+
     /// Plain text of every logical line; pending buffer text is the last entry.
     pub fn plain_lines(&self) -> Vec<String> {
         let mut out = self.displayed_lines();

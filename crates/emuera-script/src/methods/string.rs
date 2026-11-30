@@ -231,7 +231,7 @@ pub fn eval(
             if (u < 0x001F && u != 0x000A && u != 0x000D) || (0x007F..=0x009F).contains(&u) {
                 ctx.diag.warn(
                     format!("UNICODE関数に制御文字(0x{u:04X})が指定されました"),
-                    ctx.position.clone(),
+                    ctx.position.cloned(),
                     WarningLevel::Warn,
                 );
                 return Ok(Value::Str(String::new()));
@@ -330,7 +330,7 @@ pub fn eval(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: None,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_str_form_str(&template, &mut pctx)?
             };

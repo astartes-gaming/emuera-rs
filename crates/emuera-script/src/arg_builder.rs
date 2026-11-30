@@ -38,7 +38,7 @@ fn analyse_eol(
         flags,
         &opts,
         ctx.idents,
-        Some((ctx.diag, ctx.position.as_ref())),
+        Some((ctx.diag, ctx.position)),
     )
 }
 
@@ -52,7 +52,7 @@ fn fold_var_indices(var: &mut VariableRef, ctx: &mut EvalContext<'_>) -> Result<
 
 fn expect_var(expr: Expr, what: &str) -> Result<VariableRef, EmueraError> {
     match expr {
-        Expr::Var(v) => Ok(v),
+        Expr::Var(v) => Ok(*v),
         _ => Err(EmueraError::code(format!("{what}は変数でなければなりません"))),
     }
 }
@@ -110,7 +110,7 @@ fn parse_and_fold_args(
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         };
         // `is_define` in `parse_arguments` must always be `false` here; `allow_null`
         // governs whether omitted `, ,` slots are permitted.
@@ -176,12 +176,12 @@ fn parse_int_expression_arg(
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         };
         parse_arguments(&mut wc, ArgsEndWith::EoL, false, &mut pctx)?
     };
     if args.len() > 1 {
-        ctx.diag.warn("引数が多すぎます", ctx.position.clone(), WarningLevel::Warn);
+        ctx.diag.warn("引数が多すぎます", ctx.position.cloned(), WarningLevel::Warn);
     }
     let Some(first) = args.into_iter().next() else {
         return Ok(None);
@@ -213,7 +213,7 @@ fn parse_single_str(
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         };
         parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
             .ok_or_else(|| EmueraError::code("文字列引数が指定されていません"))?
@@ -240,7 +240,7 @@ fn parse_form_str_stream(
         false,
         &opts,
         ctx.idents,
-        Some((ctx.diag, ctx.position.as_ref())),
+        Some((ctx.diag, ctx.position)),
     )?;
     let sf = {
         let mut pctx = ParseContext {
@@ -249,7 +249,7 @@ fn parse_form_str_stream(
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         };
         parse_str_form_word(&word, &mut pctx)?
     };
@@ -281,7 +281,7 @@ fn parse_form_or_expr(
                 idents: ctx.idents,
                 diag: ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.clone(),
+                position: ctx.position.cloned(),
             };
             parse_expression(&mut words, TermEndWith::EOL, &mut pctx)?
         };
@@ -534,7 +534,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("SELECTCASEに比較対象式がありません"))?
@@ -556,7 +556,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_case_expressions(&mut wc, &mut pctx)?
             };
@@ -661,7 +661,7 @@ pub fn build_instruction_arg(
                 LexAnalyzeFlag::NONE,
                 &opts,
                 ctx.idents,
-                Some((ctx.diag, ctx.position.as_ref())),
+                Some((ctx.diag, ctx.position)),
             )?;
             let lhs_expr = {
                 let mut pctx = ParseContext {
@@ -670,7 +670,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("TIMESの第1引数がありません"))?
@@ -869,7 +869,7 @@ pub fn build_instruction_arg(
                 LexAnalyzeFlag::NONE,
                 &opts,
                 ctx.idents,
-                Some((ctx.diag, ctx.position.as_ref())),
+                Some((ctx.diag, ctx.position)),
             )?;
             let first = {
                 let mut pctx = ParseContext {
@@ -878,7 +878,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::COMMA, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("ARRAYSORTの第1引数がありません"))?
@@ -904,7 +904,7 @@ pub fn build_instruction_arg(
                         idents: ctx.idents,
                         diag: ctx.diag,
                         allow_private_vars: ctx.private_var_defs,
-                        position: ctx.position.clone(),
+                        position: ctx.position.cloned(),
                     };
                     parse_expression(&mut wc, TermEndWith::COMMA, &mut pctx)?
                         .ok_or_else(|| EmueraError::code("第２引数（言語名）が指定されていません"))?
@@ -1093,7 +1093,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::COMMA, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("SORTCHARAのキー変数が不正です"))?
@@ -1144,7 +1144,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("PRINTDATAの引数が不正です"))?
@@ -1178,7 +1178,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("STRDATAの引数が不正です"))?
@@ -1230,7 +1230,7 @@ pub fn build_instruction_arg(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: ctx.private_var_defs,
-                    position: ctx.position.clone(),
+                    position: ctx.position.cloned(),
                 };
                 parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                     .ok_or_else(|| EmueraError::code("RETURNFの引数が不正です"))?
@@ -1586,7 +1586,7 @@ pub fn build_instruction_arg(
                 idents: ctx.idents,
                 diag: ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.clone(),
+                position: ctx.position.cloned(),
             };
             let missing = || EmueraError::code("DT_COLUMN_OPTIONS requires a table, column, and option/value pairs");
             let mut expression = |wc: &mut _| {
@@ -1668,7 +1668,7 @@ pub fn build_instruction_arg(
                 LexAnalyzeFlag::NONE,
                 &opts,
                 ctx.idents,
-                Some((ctx.diag, ctx.position.as_ref())),
+                Some((ctx.diag, ctx.position)),
             )?;
             let mut args = if wc.eol() { Vec::new() } else { parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)? };
             if args.len() > 2 {
@@ -1699,7 +1699,7 @@ pub fn build_instruction_arg(
                         idents: ctx.idents,
                         diag: ctx.diag,
                         allow_private_vars: ctx.private_var_defs,
-                        position: ctx.position.clone(),
+                        position: ctx.position.cloned(),
                     };
                     parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                         .ok_or_else(|| EmueraError::code("メソッド呼び出し式が不正です"))?
@@ -1721,7 +1721,7 @@ pub fn build_instruction_arg(
                     LexAnalyzeFlag::NONE,
                     &opts,
                     ctx.idents,
-                    Some((ctx.diag, ctx.position.as_ref())),
+                    Some((ctx.diag, ctx.position)),
                 )?;
                 let args = if wc.eol() {
                     Vec::new()
@@ -1817,7 +1817,7 @@ fn parse_call_like_arg(
                 LexAnalyzeFlag::NONE,
                 &opts,
                 ctx.idents,
-                Some((ctx.diag, ctx.position.as_ref())),
+                Some((ctx.diag, ctx.position)),
             )?;
             wc.shift_next();
             args = parse_and_fold_args(&mut wc, ArgsEndWith::RightParenthesis, true, ctx)?;
@@ -1833,7 +1833,7 @@ fn parse_call_like_arg(
                 LexAnalyzeFlag::NONE,
                 &opts,
                 ctx.idents,
-                Some((ctx.diag, ctx.position.as_ref())),
+                Some((ctx.diag, ctx.position)),
             )?;
             if !wc.eol() {
                 args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
@@ -1876,7 +1876,7 @@ fn build_set_arg(
             LexAnalyzeFlag::NONE,
             &opts,
             ctx.idents,
-            Some((ctx.diag, ctx.position.as_ref())),
+            Some((ctx.diag, ctx.position)),
         )?;
         let lhs_expr = {
             let mut pctx = ParseContext {
@@ -1885,7 +1885,7 @@ fn build_set_arg(
                 idents: ctx.idents,
                 diag: ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.clone(),
+                position: ctx.position.cloned(),
             };
             parse_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
                 .ok_or_else(|| EmueraError::code("インクリメント・デクリメント対象の変数がありません"))?
@@ -1915,7 +1915,7 @@ fn build_set_arg(
         LexAnalyzeFlag::NONE,
         &opts,
         ctx.idents,
-        Some((ctx.diag, ctx.position.as_ref())),
+        Some((ctx.diag, ctx.position)),
     )?;
     if lhs_wc.eol() {
         return Err(EmueraError::code("左辺の変数が指定されていません"));
@@ -1938,7 +1938,7 @@ fn build_set_arg(
     if op == OperatorCode::Equal {
         ctx.diag.warn(
             "代入文で比較演算子\"==\"が使われています(\"=\"として扱います)",
-            ctx.position.clone(),
+            ctx.position.cloned(),
             WarningLevel::Info,
         );
         op = OperatorCode::Assignment;
@@ -1951,7 +1951,7 @@ fn build_set_arg(
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         };
         parse_expression(&mut lhs_wc, TermEndWith::EOL, &mut pctx)?
             .ok_or_else(|| EmueraError::code("左辺の式が不正です"))?
@@ -2010,7 +2010,7 @@ fn build_set_arg(
             LexAnalyzeFlag::NONE,
             &opts,
             ctx.idents,
-            Some((ctx.diag, ctx.position.as_ref())),
+            Some((ctx.diag, ctx.position)),
         )?;
         let raw_rhs = parse_and_fold_args(&mut rhs_wc, ArgsEndWith::EoL, false, ctx)?;
         if raw_rhs.is_empty() {
@@ -2083,7 +2083,7 @@ fn build_set_arg(
             LexAnalyzeFlag::NONE,
             &opts,
             ctx.idents,
-            Some((ctx.diag, ctx.position.as_ref())),
+            Some((ctx.diag, ctx.position)),
         )?;
         let raw_rhs = parse_and_fold_args(&mut rhs_wc, ArgsEndWith::EoL, false, ctx)?;
         if raw_rhs.is_empty() {
@@ -2143,7 +2143,7 @@ fn build_set_arg(
         LexAnalyzeFlag::NONE,
         &opts,
         ctx.idents,
-        Some((ctx.diag, ctx.position.as_ref())),
+        Some((ctx.diag, ctx.position)),
     )?;
     let expr = {
         let mut pctx = ParseContext {
@@ -2152,7 +2152,7 @@ fn build_set_arg(
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.clone(),
+            position: ctx.position.cloned(),
         };
         parse_expression(&mut rhs_wc, TermEndWith::EOL, &mut pctx)?
             .ok_or_else(|| EmueraError::code("代入文の右辺がありません"))?

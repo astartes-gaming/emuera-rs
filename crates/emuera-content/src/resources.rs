@@ -388,14 +388,58 @@ impl ContentStore {
         }
         let mut paths = Vec::new();
         csv_paths(&root, &mut paths)?;
-        for path in paths {
-            self.load_csv(&path, diag)?;
+        let texts = paths
+            .iter()
+            .map(|path| Ok(decode_era_bytes(&fs::read(path)?, UseLanguage::Japanese)))
+            .collect::<Result<Vec<_>, EmueraError>>()?;
+        // Decoding the images dominates startup for variants with hundreds of them, and each is
+        // independent: decode every referenced file up front on worker threads. `load_csv` still
+        // walks the lines in order and only takes the decoded image where it would have loaded it,
+        // so sprites and warnings are unchanged.
+        let mut decoded = self.decode_referenced_images(&paths, &texts);
+        for (path, text) in paths.iter().zip(&texts) {
+            self.load_csv(path, text, &mut decoded, diag);
         }
         Ok(())
     }
 
-    fn load_csv(&mut self, path: &Path, diag: &mut DiagnosticSink) -> Result<(), EmueraError> {
-        let text = decode_era_bytes(&fs::read(path)?, UseLanguage::Japanese);
+    /// Decodes (in parallel) every image file the resource CSVs refer to that is not loaded yet,
+    /// keyed like `const_images`.
+    fn decode_referenced_images(
+        &self,
+        paths: &[PathBuf],
+        texts: &[String],
+    ) -> HashMap<String, image::ImageResult<ConstImage>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut wanted: Vec<(String, PathBuf)> = Vec::new();
+        for (path, text) in paths.iter().zip(texts) {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                let tokens: Vec<_> = line.split(',').collect();
+                let [name, arg2, ..] = tokens.as_slice() else { continue };
+                if name.trim().is_empty() || arg2.is_empty() || arg2.eq_ignore_ascii_case("ANIME") || !arg2.contains('.') {
+                    continue;
+                }
+                let (parent, resolved) = image_file(path, arg2);
+                if !self.const_images.contains_key(&parent) && seen.insert(parent.clone()) {
+                    wanted.push((parent, resolved));
+                }
+            }
+        }
+        let images = emuera_core::parallel::map_ordered(&wanted, |(_, resolved)| ConstImage::load(resolved));
+        wanted.into_iter().map(|(parent, _)| parent).zip(images).collect()
+    }
+
+    fn load_csv(
+        &mut self,
+        path: &Path,
+        text: &str,
+        decoded: &mut HashMap<String, image::ImageResult<ConstImage>>,
+        diag: &mut DiagnosticSink,
+    ) {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
         let mut current_anime = None;
         let mut duplicate_anime = false;
@@ -425,11 +469,10 @@ impl ContentStore {
                     warn(format!("Image filename lacks an extension: {arg2}"));
                     continue;
                 }
-                let parent_path = path.parent().unwrap_or_else(|| Path::new("")).join(arg2.replace('\\', std::path::MAIN_SEPARATOR_STR));
-                let parent = parent_path.to_string_lossy().to_uppercase();
+                let (parent, resolved) = image_file(path, arg2);
                 if let Entry::Vacant(entry) = self.const_images.entry(parent.clone()) {
-                    let resolved = if parent_path.is_file() { parent_path } else { PathBuf::from(&parent) };
-                    let image = match ConstImage::load(&resolved) {
+                    let loaded = decoded.remove(&parent).unwrap_or_else(|| ConstImage::load(&resolved));
+                    let image = match loaded {
                         Ok(image) => image,
                         Err(error) => {
                             warn(format!("Could not load image {arg2}: {error}"));
@@ -480,8 +523,16 @@ impl ContentStore {
                 }
             }
         }
-        Ok(())
     }
+}
+
+/// `const_images` key (upper-cased path) and the file to open for an image named in a resource
+/// CSV (relative to that CSV; the upper-cased path is tried when the exact one does not exist).
+fn image_file(csv_path: &Path, name: &str) -> (String, PathBuf) {
+    let parent_path = csv_path.parent().unwrap_or_else(|| Path::new("")).join(name.replace('\\', std::path::MAIN_SEPARATOR_STR));
+    let parent = parent_path.to_string_lossy().to_uppercase();
+    let resolved = if parent_path.is_file() { parent_path } else { PathBuf::from(&parent) };
+    (parent, resolved)
 }
 
 fn numbers<const N: usize>(tokens: &[&str], first: usize) -> Option<[i32; N]> {
