@@ -190,7 +190,7 @@ pub fn eval(
         }
         BuiltinMethodId::ToInt => {
             let s = eval_str_arg(args, 0, ctx)?;
-            Ok(Value::Int(s.trim().parse::<i64>().unwrap_or(0)))
+            Ok(Value::Int(to_int_emuera(&s, ctx.config.use_language)?))
         }
         BuiltinMethodId::ToUpper => {
             let s = eval_str_arg(args, 0, ctx)?;
@@ -1038,6 +1038,38 @@ fn xxh32(input: &[u8], seed: u32) -> u32 {
     h ^= h >> 13;
     h = h.wrapping_mul(P3);
     h ^ (h >> 16)
+}
+
+/// `TOINT` (`ToIntMethod`): the string is read like an integer literal, so `0x`/`0b` prefixes and
+/// `e`/`p` exponents work (eraTW's colour tables are `"0x780000"` strings). Anything else (leading
+/// spaces, full-width characters, trailing text) gives 0; a `.` followed only by digits truncates.
+fn to_int_emuera(s: &str, lang: emuera_core::UseLanguage) -> Result<i64, EmueraError> {
+    if s.is_empty() || s.encode_utf16().count() < strlen_lang(s, lang) {
+        return Ok(0);
+    }
+    let mut st = StringStream::new(s);
+    let first = st.current();
+    let signed = matches!(first, '+' | '-');
+    if !first.is_ascii_digit() && !signed {
+        return Ok(0);
+    }
+    if signed && !st.next().is_ascii_digit() {
+        return Ok(0);
+    }
+    let value = LexicalAnalyzer::read_int64(&mut st, true)?;
+    if !st.eos() {
+        if st.current() != '.' {
+            return Ok(0);
+        }
+        st.shift_next();
+        while !st.eos() {
+            if !st.current().is_ascii_digit() {
+                return Ok(0);
+            }
+            st.shift_next();
+        }
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
