@@ -81,6 +81,29 @@ pub fn wrap_untrusted(tag: &str, content: &str) -> String {
     format!("<untrusted:{tag}>\n{}\n</untrusted:{tag}>", escape_tags(content))
 }
 
+/// Chat messages for a conversation history (`(role, text)` oldest first): the newest turns that
+/// fit in `max_tokens`, in chronological order. Roles other than `assistant` are sent as `user`.
+pub fn bounded_history<'a>(
+    turns: impl DoubleEndedIterator<Item = (&'a str, &'a str)>, max_tokens: usize,
+) -> Vec<crate::ChatMessage> {
+    let mut remaining = max_tokens;
+    let mut kept = Vec::new();
+    for (role, text) in turns.rev() {
+        let cost = estimate_tokens(text).max(1);
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        kept.push(if role.eq_ignore_ascii_case("assistant") {
+            crate::ChatMessage::assistant(text)
+        } else {
+            crate::ChatMessage::user(text)
+        });
+    }
+    kept.reverse();
+    kept
+}
+
 pub fn estimate_tokens(text: &str) -> usize {
     let ascii = text.bytes().filter(u8::is_ascii).count();
     ascii.div_ceil(4) + text.chars().filter(|c| !c.is_ascii()).count()

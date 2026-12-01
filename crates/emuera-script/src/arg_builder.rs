@@ -1284,6 +1284,8 @@ pub fn build_instruction_arg(
                 ctx,
                 debug_mode,
             )?;
+            let mut sf = sf;
+            trim_form_name_end(&mut sf);
             if sf.literals.iter().all(|s| s.is_empty()) && sf.parts.is_empty() {
                 return Err(EmueraError::code(format!(
                     "{fn_name}にジャンプ先ラベルが指定されていません"
@@ -1621,8 +1623,20 @@ pub fn build_instruction_arg(
         }
         ArgKind::SpLlm => {
             let mut wc = analyse_eol(raw_arg, LexAnalyzeFlag::NONE, ctx, debug_mode)?;
-            let args = parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)?;
+            let args = if wc.eol() { Vec::new() } else { parse_and_fold_args(&mut wc, ArgsEndWith::EoL, true, ctx)? };
             match code {
+                FunctionCode::LLM_HISTORY_ADD => {
+                    check_len_range(&args, 3, 3, fn_name)?;
+                    Ok(InstructionArg::LlmHistoryAdd {
+                        thread: require_str_at(&args, 0, fn_name)?,
+                        role: require_str_at(&args, 1, fn_name)?,
+                        text: require_str_at(&args, 2, fn_name)?,
+                    })
+                }
+                FunctionCode::LLM_HISTORY_CLEAR => {
+                    check_len_range(&args, 0, 1, fn_name)?;
+                    Ok(InstructionArg::LlmHistoryClear { thread: opt_str_at(&args, 0, fn_name)? })
+                }
                 FunctionCode::LLM_MEM_ADD => {
                     check_len_range(&args, 2, 3, fn_name)?;
                     Ok(InstructionArg::LlmMemAdd {
@@ -1642,7 +1656,7 @@ pub fn build_instruction_arg(
                 FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON => {
                     let has_schema = code == FunctionCode::LLM_JSON;
                     let required = if has_schema { 2 } else { 1 };
-                    check_len_range(&args, required, required + 3, fn_name)?;
+                    check_len_range(&args, required, required + 4, fn_name)?;
                     Ok(InstructionArg::LlmRequest {
                         prompt: require_str_at(&args, 0, fn_name)?,
                         schema: if has_schema {
@@ -1653,6 +1667,7 @@ pub fn build_instruction_arg(
                         system: opt_str_at(&args, required, fn_name)?,
                         max_tokens: opt_int_at(&args, required + 1, fn_name)?,
                         profile: opt_str_at(&args, required + 2, fn_name)?,
+                        thread: opt_str_at(&args, required + 3, fn_name)?,
                     })
                 }
                 _ => unreachable!("invalid LLM argument kind for {fn_name}"),
@@ -1782,18 +1797,10 @@ fn parse_call_like_arg(
             ctx,
             debug_mode,
         )?;
-        // Trim trailing whitespace before '(' / ',' when no '%' or '{' preceded?
-        // In Emuera `CALLFORM FOO (1)`: trailing literal whitespace before '(' is trimmed only if needed,
-        // wait - only trim right on the last literal if args follow with '('? Keeping exact or trimming?
-        // Wait: in `CALLFORM BAR , 1`, the space before ',' MUST be ignored! Wait: in C# `SP_CALLFORM`:
-        // Check `last literal`: if st ends at '(' or ',', Wait - let's check if trailing whitespace on last literal is empty if followed by `(` or `,`.
-        // Note `CALLFORM BAR(1)` has no space before `(`. Only trim trailing ASCII spaces/tabs if empty-looking or if args start? Wait: some names could never end in spaces anyway (`check_user_label_name`). Trimming trailing half-space on the last literal (when `sf.parts` is empty or last literal ends with whitespace before `(`/`,`) matches C# `SP_CALLFORM`!
+        // Emuera trims trailing spaces/tabs of the name whatever ends it: '(', ',', ';' (comment)
+        // or end of line. `CALLFORM FOO_{X}\t;comment` must call FOO_n, not "FOO_n\t".
         let mut sf = sf;
-        if matches!(st.current(), '(' | ',')
-            && let Some(last) = sf.literals.last_mut()
-        {
-            *last = last.trim_end_matches([' ', '\t']).to_string();
-        }
+        trim_form_name_end(&mut sf);
         if sf.parts.is_empty() && sf.literals.iter().all(|s| s.is_empty()) {
             return Err(EmueraError::code("呼び出し先関数名が空です"));
         }
@@ -2174,4 +2181,12 @@ fn build_set_arg(
         raw_str: None,
         is_array_set: false,
     })
+}
+
+/// Trailing spaces/tabs after a formatted function/label name are never part of the name.
+fn trim_form_name_end(sf: &mut StrFormExpr) {
+    if let Some(last) = sf.literals.last_mut() {
+        let trimmed = last.trim_end_matches([' ', '\t']).len();
+        last.truncate(trimmed);
+    }
 }

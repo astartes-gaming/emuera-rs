@@ -2926,9 +2926,20 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
             system,
             max_tokens,
             profile,
+            thread,
         } => {
             collect_expr_user_calls(prompt, out);
-            for expr in [schema, system, max_tokens, profile].into_iter().flatten() {
+            for expr in [schema, system, max_tokens, profile, thread].into_iter().flatten() {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::LlmHistoryAdd { thread, role, text } => {
+            for expr in [thread, role, text] {
+                collect_expr_user_calls(expr, out);
+            }
+        }
+        InstructionArg::LlmHistoryClear { thread } => {
+            if let Some(expr) = thread {
                 collect_expr_user_calls(expr, out);
             }
         }

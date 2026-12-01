@@ -17,7 +17,7 @@ mod structured;
 
 pub use config::{LlmProfileOverride, RemotePolicy};
 pub use embeddings::{EmbeddingRequest, EmbeddingResponse, cosine_similarity, keyword_ngram_score};
-pub use policy::{SendDecision, estimate_tokens, evaluate_send_policy, sanitize_for_prompt, trim_head_to_token_budget, trim_to_token_budget, wrap_untrusted};
+pub use policy::{SendDecision, bounded_history, estimate_tokens, evaluate_send_policy, sanitize_for_prompt, trim_head_to_token_budget, trim_to_token_budget, wrap_untrusted};
 pub use scheduler::{CancelToken, LlmPermit, LlmPriority, LlmScheduler, RequestRegistry};
 pub use stream::StreamChunk;
 pub use structured::{ResponseFormat, StructuredResponse};

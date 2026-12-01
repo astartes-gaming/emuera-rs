@@ -28,7 +28,7 @@ pub use emuera_console::{
     StringMeasure, StringStyle, TooltipSettings, VirtualConsole,
 };
 pub use llm::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, CompactJsonSchema,
-    LlmJsonValue, LlmMemoryEntry, LlmMemoryStore, build_chara_brief};
+    LlmChatTurn, LlmHistory, LlmJsonValue, LlmMemoryEntry, LlmMemoryStore, build_chara_brief};
 pub use process::{Process, RunOutcome, RuntimeGame};
 pub use save_load::{EraDataResult, EraDataState, EraSaveFileType};
 pub use state::{

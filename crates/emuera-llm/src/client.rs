@@ -1,6 +1,6 @@
 //! Async HTTP client for OpenAI-compatible `/models` and `/chat/completions`.
 
-use std::{borrow::Cow, time::{Duration, Instant}};
+use std::{borrow::Cow, collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -141,16 +141,7 @@ impl LlmClient {
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
         let base_url = config.normalized_base_url()?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(config.timeout_secs))
-            .connect_timeout(Duration::from_secs(config.timeout_secs.min(10)));
-        if config.is_loopback() {
-            builder = builder.no_proxy();
-        }
-        let http = builder
-            .build()
-            .map_err(|e| LlmError::Http(e.to_string()))?;
+        let http = shared_http_client(config.timeout_secs, config.is_loopback())?;
         Ok(Self {
             remote_confirmed: false,
             config,
@@ -166,7 +157,7 @@ impl LlmClient {
     }
 
     pub(crate) fn resolve_client(&self, profile: Option<&str>) -> Result<Cow<'_, Self>, LlmError> {
-        if profile.is_some_and(|name| self.config.profiles.contains_key(name)) {
+        if profile.is_some_and(|name| self.config.profile_override(name).is_some()) {
             let mut resolved = Self::new(self.config.resolve_profile(profile))?;
             resolved.remote_confirmed = self.remote_confirmed && resolved.base_url == self.base_url;
             Ok(Cow::Owned(resolved))
@@ -351,14 +342,33 @@ impl LlmClient {
     pub(crate) async fn post_json(&self, path: &str, payload: &impl Serialize) -> Result<reqwest::Response, LlmError> {
         self.check_send_policy()?;
         let url = format!("{}{path}", self.base_url);
-        let resp = self.apply_auth(self.http.post(url)).json(payload).send().await
-            .map_err(|e| self.http_error(e))?;
-        let status = resp.status();
-        if !status.is_success() {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let sent = self.apply_auth(self.http.post(&url)).json(payload).send().await;
+            let resp = match sent {
+                Ok(resp) => resp,
+                // The server is not accepting connections yet (e.g. LM Studio still loading).
+                Err(error) if error.is_connect() && attempt < MAX_ATTEMPTS => {
+                    tokio::time::sleep(retry_delay(attempt, None)).await;
+                    continue;
+                }
+                Err(error) => return Err(self.http_error(error)),
+            };
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            if is_transient_status(status.as_u16()) && attempt < MAX_ATTEMPTS {
+                let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                tokio::time::sleep(retry_delay(attempt, retry_after)).await;
+                continue;
+            }
             let body = resp.text().await.map_err(|e| self.http_error(e))?;
             return Err(self.parse_api_error(status.as_u16(), &body));
         }
-        Ok(resp)
     }
 
     pub async fn test_connection(&self, prompt: Option<&str>) -> ConnectionTestResult {
@@ -414,6 +424,43 @@ impl LlmClient {
             },
         }
     }
+}
+
+/// Requests are retried this many times in total on connection refusal or a transient status.
+const MAX_ATTEMPTS: u32 = 3;
+/// Longest wait honoured from a `Retry-After` header.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// 429 (rate limited), 502/503/504 (server busy, starting or behind an overloaded proxy).
+fn is_transient_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn retry_delay(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
+    match retry_after_secs {
+        Some(secs) => Duration::from_secs(secs).min(MAX_RETRY_AFTER),
+        None => Duration::from_millis(500 * 3u64.pow(attempt - 1)),
+    }
+}
+
+/// One `reqwest::Client` per (timeout, loopback) shared by every `LlmClient`, so connections
+/// (and TLS sessions for remote APIs) are pooled instead of being set up for every request.
+fn shared_http_client(timeout_secs: u64, loopback: bool) -> Result<reqwest::Client, LlmError> {
+    static CLIENTS: OnceLock<Mutex<HashMap<(u64, bool), reqwest::Client>>> = OnceLock::new();
+    let mut clients = CLIENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = clients.get(&(timeout_secs, loopback)) {
+        return Ok(client.clone());
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(timeout_secs.min(10)));
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|e| LlmError::Http(e.to_string()))?;
+    clients.insert((timeout_secs, loopback), client.clone());
+    Ok(client)
 }
 
 #[derive(Serialize)]
@@ -582,6 +629,34 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1"), recorded)
+    }
+
+    #[tokio::test]
+    async fn chat_retries_transient_status_but_not_client_errors() {
+        let ok = serde_json::json!({
+            "model": "m", "choices": [{ "finish_reason": "stop", "message": { "content": "ok" } }]
+        })
+        .to_string();
+        let (base_url, reqs) = spawn_mock_server(vec![
+            ("503 Service Unavailable", "{}".into()),
+            ("200 OK", ok),
+            ("400 Bad Request", serde_json::json!({ "error": { "message": "bad" } }).to_string()),
+        ])
+        .await;
+        let client = LlmClient::new(LlmConfig { base_url, model: "m".into(), ..LlmConfig::default() }).unwrap();
+        let reply = client.chat(ChatRequest::new(vec![ChatMessage::user("hi")])).await.unwrap();
+        assert_eq!(reply.content, "ok");
+        assert_eq!(reqs.lock().unwrap().len(), 2, "the 503 is retried once");
+        let error = client.chat(ChatRequest::new(vec![ChatMessage::user("hi")])).await.unwrap_err();
+        assert!(matches!(error, LlmError::Api { status: 400, .. }), "{error:?}");
+        assert_eq!(reqs.lock().unwrap().len(), 3, "a 400 is not retried");
+    }
+
+    #[test]
+    fn retry_delays_back_off_and_cap_retry_after() {
+        assert_eq!(retry_delay(1, None), Duration::from_millis(500));
+        assert_eq!(retry_delay(2, None), Duration::from_millis(1500));
+        assert_eq!(retry_delay(1, Some(60)), MAX_RETRY_AFTER);
     }
 
     #[tokio::test]

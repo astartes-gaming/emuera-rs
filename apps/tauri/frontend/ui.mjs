@@ -135,6 +135,11 @@ export const LLM_PROFILE_LABELS = {
   structured_json: "構造化 JSON", embedding: "意味検索 Embedding", story: "あらすじ要約",
 };
 
+/** 翻訳・字幕の翻訳先 (`translate_lang`)。 */
+export const LLM_TRANSLATE_LANGS = [
+  ["ja", "日本語"], ["en", "英語"], ["zh-CN", "中国語（簡体字）"], ["zh-TW", "中国語（繁体字）"], ["ko", "韓国語"],
+];
+
 export function isLoopbackUrl(url) {
   try {
     const parsed = new URL(url);

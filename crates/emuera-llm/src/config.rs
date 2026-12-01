@@ -89,9 +89,24 @@ pub struct LlmConfig {
     pub mask_sensitive: bool,
     #[serde(default)]
     pub profiles: BTreeMap<String, LlmProfileOverride>,
+    /// Target language of the GUI translation features (live subtitles / selection translate).
+    #[serde(default = "default_translate_lang")]
+    pub translate_lang: String,
+    /// Send a tiny request when a game is loaded so the first AI feature does not wait for the
+    /// local server to load the model (loopback endpoints only).
+    #[serde(default)]
+    pub warmup_on_load: bool,
 }
 
 fn default_mask_sensitive() -> bool { true }
+
+fn default_translate_lang() -> String {
+    "ja".to_owned()
+}
+
+/// Profile names that refer to the same override. The settings dialog saves `embedding` while
+/// older builds (and hand-written configs) used `embeddings`.
+const PROFILE_ALIASES: &[(&str, &str)] = &[("embedding", "embeddings"), ("embeddings", "embedding")];
 
 fn default_base_url() -> String {
     "http://localhost:1234/v1".to_owned()
@@ -128,6 +143,8 @@ impl Default for LlmConfig {
             remote_policy: RemotePolicy::default(),
             mask_sensitive: default_mask_sensitive(),
             profiles: BTreeMap::new(),
+            translate_lang: default_translate_lang(),
+            warmup_on_load: false,
         }
     }
 }
@@ -139,6 +156,8 @@ impl fmt::Debug for LlmConfig {
             .field("remote_policy", &self.remote_policy)
             .field("mask_sensitive", &self.mask_sensitive)
             .field("profiles", &self.profiles)
+            .field("translate_lang", &self.translate_lang)
+            .field("warmup_on_load", &self.warmup_on_load)
             .field("base_url", &self.base_url)
             .field("api_key", &if self.api_key.is_empty() { "" } else { "<redacted>" })
             .field("model", &self.model)
@@ -213,9 +232,16 @@ impl LlmConfig {
         Ok(())
     }
 
+    /// The override for `name`, accepting the aliases in [`PROFILE_ALIASES`].
+    pub fn profile_override(&self, name: &str) -> Option<&LlmProfileOverride> {
+        self.profiles.get(name).or_else(|| {
+            PROFILE_ALIASES.iter().find(|(from, _)| *from == name).and_then(|(_, to)| self.profiles.get(*to))
+        })
+    }
+
     pub fn resolve_profile(&self, profile: Option<&str>) -> Self {
         let mut resolved = self.clone();
-        if let Some(overrides) = profile.and_then(|name| self.profiles.get(name)) {
+        if let Some(overrides) = profile.and_then(|name| self.profile_override(name)) {
             if let Some(url) = overrides.base_url.as_ref().filter(|s| !s.trim().is_empty()) {
                 let same_origin = Url::parse(self.base_url.trim()).ok().zip(Url::parse(url.trim()).ok())
                     .is_some_and(|(base, profile)| {

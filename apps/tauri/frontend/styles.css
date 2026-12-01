@@ -248,6 +248,10 @@ body[data-wait="none"] #input { opacity: .6; }
 .diag-badge { flex: none; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--warn); background: transparent; border-color: var(--line-strong); white-space: pre; }
 .diag-badge[data-level="Error"], .diag-badge[data-level="Fatal"] { color: var(--error); }
 .diag-badge.pulse { animation: pulse .4s ease-in-out 3; }
+.llm-chip { flex: none; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: transparent; border-color: var(--line-strong); white-space: pre; color: var(--muted, inherit); }
+.llm-chip[data-state="online"] { color: #3fb27f; }
+.llm-chip[data-state="offline"] { color: var(--error); }
+.llm-chip[data-state="model_missing"], .llm-chip[data-state="no_model"] { color: var(--warn); }
 @keyframes pulse { 50% { opacity: .35; } }
 
 /* ---- modal dialogs ------------------------------------------------------------ */

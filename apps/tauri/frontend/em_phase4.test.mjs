@@ -11,6 +11,7 @@ import {
   renderHtmlIsland,
   buildLineElement,
   createLineRenderer,
+  LINE_CHUNK_ROWS,
 } from "./renderer.mjs";
 
 // ---------------------------------------------------------------------------
@@ -336,31 +337,51 @@ test("createLineRenderer keeps existing rows when maxLog trims lines from the fr
   // 履歴上限到達後: 先頭行が捨てられても、残りの行の DOM を外して付け直さないこと
   // (以前は先頭不一致で全行を remove/append しており、上限到達後に毎回 O(全行) になっていた)。
   const doc = makeDoc();
-  let removed = 0;
-  let appended = 0;
-  const container = {
-    children: [],
-    get firstChild() { return this.children[0]; },
-    get lastChild() { return this.children[this.children.length - 1]; },
-    appendChild(c) { appended++; this.children.push(c); return c; },
-    removeChild(c) { removed++; const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; },
-    replaceChildren() { this.children = []; },
-  };
-  const ctx = { doc, assetBaseUrl: "", assetVersion: 0, tickMs: 0, lineHeight: 19, focusColor: "#ff0" };
+  let built = 0;
+  const countingDoc = { createElement: (t) => { if (t === "div") built++; return doc.createElement(t); } };
+  const container = makeElement("div");
+  const ctx = { doc: countingDoc, assetBaseUrl: "", assetVersion: 0, tickMs: 0, lineHeight: 19, focusColor: "#ff0" };
   const r = createLineRenderer(container, ctx);
   let state = createConsoleState();
   const lines = (n, from) => Array.from({ length: n }, (_, i) => makeDisplayLine([makeTextPart(`L${from + i}`)]));
   state = applyFrontendEvents(state, [{ PrintLines: lines(10, 0) }], 10);
   r.render(state.lines, ctx);
-  const kept = container.children.slice(3);
-  removed = 0;
-  appended = 0;
+  const kept = r.rows().slice(3);
+  built = 0;
   state = applyFrontendEvents(state, [{ PrintLines: lines(3, 10) }], 10);
   r.render(state.lines, ctx);
-  assert.equal(container.children.length, 10);
-  assert.equal(removed, 3, "only the 3 trimmed rows are removed");
-  assert.equal(appended, 3, "only the 3 new rows are appended");
-  assert.deepEqual(container.children.slice(0, 7), kept);
+  assert.equal(r.rows().length, 10);
+  assert.equal(built, 3, "only the 3 new rows are built");
+  assert.deepEqual(r.rows().slice(0, 7), kept, "surviving rows are the same elements");
+  assert.deepEqual(container.children.flatMap((c) => c.children), r.rows());
+});
+
+test("createLineRenderer groups rows into chunks and trims whole chunks from either end", () => {
+  // 履歴が数万行あると、平坦な子要素の列では出力のたびに全行のレイアウトがやり直しになる。
+  const doc = makeDoc();
+  const container = makeElement("div");
+  const ctx = { doc, assetBaseUrl: "", assetVersion: 0, tickMs: 0, lineHeight: 19, focusColor: "#ff0" };
+  const r = createLineRenderer(container, ctx);
+  const N = LINE_CHUNK_ROWS;
+  const all = Array.from({ length: N * 3 }, (_, i) => makeDisplayLine([makeTextPart(`L${i}`)]));
+  const check = (lines) => {
+    r.render(lines, ctx);
+    const flat = container.children.flatMap((c) => c.children);
+    assert.equal(flat.length, lines.length);
+    assert.deepEqual(flat, r.rows());
+    assert.ok(container.children.every((c) => c.className === "line-chunk" && c.children.length > 0 && c.children.length <= N));
+  };
+  check(all.slice(0, N * 2 + 10));
+  assert.equal(container.children.length, 3);
+  const second = container.children[1];
+  check(all.slice(N + 5, N * 2 + 10)); // drops chunk 1 whole and 5 rows of chunk 2
+  assert.equal(container.children[0], second);
+  assert.equal(second.children.length, N - 5);
+  check(all.slice(N + 5, N + 20)); // ClearLines-style trim from the back across a chunk boundary
+  assert.equal(container.children.length, 1);
+  check(all.slice(N + 5, N * 3)); // refill
+  check([]);
+  assert.equal(container.children.length, 0);
 });
 
 test("createLineRenderer.updateTicks refreshes only sprites in rows inside the viewport", () => {
@@ -373,9 +394,12 @@ test("createLineRenderer.updateTicks refreshes only sprites in rows inside the v
       querySelectorAll: () => [img],
     };
   };
-  const rows = [-200, -60, -10, 50, 90, 130].map(mkRow);
-  const container = { children: rows, querySelectorAll: () => rows.map((r) => r.img), replaceChildren() {} };
-  const r = createLineRenderer(container, { assetBaseUrl: "http://x", assetVersion: 1 });
+  const tops = [-200, -60, -10, 50, 90, 130];
+  const container = makeElement("div");
+  const ctx = { doc: makeDoc(), assetBaseUrl: "http://x", assetVersion: 1, tickMs: 0, lineHeight: 19, focusColor: "#ff0" };
+  const r = createLineRenderer(container, ctx);
+  r.render(tops.map((t) => makeDisplayLine([makeTextPart(`L${t}`)])), ctx);
+  const rows = r.rows().map((row, i) => Object.assign(row, mkRow(tops[i])));
   r.updateTicks({ tickMs: 300, viewportRect: () => ({ top: 0, bottom: 100 }) });
   assert.deepEqual(rows.map((row) => row.img.src !== "old"), [false, false, true, true, true, false]);
   assert.equal(rows[3].img.src, "http://x/sprite/S50?t=300&v=1");

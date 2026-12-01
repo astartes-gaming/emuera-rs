@@ -68,7 +68,7 @@ pub(crate) fn exec_non_flow_instruction(
     use FunctionCode::*;
     let pos = position(env);
     match code {
-        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH => {
+        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH | LLM_HISTORY_ADD | LLM_HISTORY_CLEAR => {
             return exec_llm(env, code, arg);
         }
         PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
@@ -695,6 +695,7 @@ fn exec_llm(
         return Err(EmueraError::code("LLM instructions cannot run inside #FUNCTION"));
     }
     let pos = position(env);
+    let mut history = None;
     let kind = match (code, arg) {
         (FunctionCode::LLM_CANCEL, InstructionArg::Void) => {
             env.llm.pending = None;
@@ -712,6 +713,19 @@ fn exec_llm(
             env.vars.set_result(i64::from(added));
             return Ok(StepResult::Continue);
         }
+        (FunctionCode::LLM_HISTORY_ADD, InstructionArg::LlmHistoryAdd { thread, role, text }) => {
+            let (thread, role, text) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                eval_str(thread, ctx)?, eval_str(role, ctx)?, eval_str(text, ctx)?,
+            )))?;
+            let added = env.llm.memory.history_add(&thread, &role, &text);
+            env.vars.set_result(i64::from(added));
+            return Ok(StepResult::Continue);
+        }
+        (FunctionCode::LLM_HISTORY_CLEAR, InstructionArg::LlmHistoryClear { thread }) => {
+            let thread = env.with_eval_ctx(pos, |ctx| thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose())?;
+            env.llm.memory.history_clear(thread.as_deref());
+            return Ok(StepResult::Continue);
+        }
         (FunctionCode::LLM_MEM_SEARCH, InstructionArg::LlmMemSearch { query, top_k, scope }) => {
             let (query, top_k, scope) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
                 eval_str(query, ctx)?,
@@ -724,16 +738,20 @@ fn exec_llm(
             AsyncLlmKind::MemorySearch { query, top_k, scope, entries }
         }
         (FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON,
-            InstructionArg::LlmRequest { prompt, schema, system, max_tokens, profile }) => {
-            let (prompt, schema_dsl, system, max_tokens, profile) = env.with_eval_ctx(pos, |ctx| {
+            InstructionArg::LlmRequest { prompt, schema, system, max_tokens, profile, thread }) => {
+            let (prompt, schema_dsl, system, max_tokens, profile, thread) = env.with_eval_ctx(pos, |ctx| {
                 Ok::<_, EmueraError>((
                     eval_str(prompt, ctx)?,
                     schema.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
                     system.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
                     max_tokens.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
                     profile.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
                 ))
             })?;
+            if !thread.is_empty() {
+                history = Some(crate::llm::LlmHistory { turns: env.llm.memory.history(&thread).to_vec(), thread });
+            }
             match code {
                 FunctionCode::LLM_CHAT => AsyncLlmKind::Chat { prompt, system, max_tokens, profile },
                 FunctionCode::LLM_STREAM => AsyncLlmKind::Stream { prompt, system, max_tokens, profile },
@@ -757,7 +775,7 @@ fn exec_llm(
     // Distinct across process replacements so stale frontend requests cannot target a rebooted game.
     static NEXT_ASYNC_ID: AtomicU64 = AtomicU64::new(1);
     let request_id = NEXT_ASYNC_ID.fetch_add(1, Ordering::Relaxed);
-    Ok(StepResult::AwaitAsync(AsyncLlmRequest { request_id, kind }))
+    Ok(StepResult::AwaitAsync(AsyncLlmRequest { request_id, kind, history }))
 }
 
 fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Result<(), EmueraError> {

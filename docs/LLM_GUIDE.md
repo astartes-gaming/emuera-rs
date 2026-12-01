@@ -32,8 +32,8 @@
 | クレート / アプリ | 主な役割 |
 |---|---|
 | `crates/emuera-llm` | OpenAI 互換 HTTP クライアント、設定管理（`llm_config.json`）、送信ポリシー判定・マスク処理・トークン上限管理、ローカル直列／リモート並列スケジューラ、SSE ストリーム解析、構造化 JSON 検証・1 回自動修復リトライ、Embedding コサイン類似度・N-gram スコア計算 |
-| `crates/emuera-script` | `.ERH` ディレクティブ（`#LLM_ENABLE` / `#LLM_EXPOSE`）、6 つの `LLM_*` 命令パーサ、7 つの `LLM_*` 式中関数定義 |
-| `crates/emuera-runtime` | スクリプト非同期要求状態（`AwaitAsync`）、`CompactJsonSchema` DSL 解析・クランプ検証、長期記憶（`LlmMemoryStore`、最大 200 件）、`.llm_mem.json` セーブ連動 |
+| `crates/emuera-script` | `.ERH` ディレクティブ（`#LLM_ENABLE` / `#LLM_EXPOSE`）、8 つの `LLM_*` 命令パーサ、8 つの `LLM_*` 式中関数定義 |
+| `crates/emuera-runtime` | スクリプト非同期要求状態（`AwaitAsync`）、`CompactJsonSchema` DSL 解析・クランプ検証、長期記憶（`LlmMemoryStore`、最大 200 件）と会話履歴（スレッド）、`.llm_mem.json` セーブ連動 |
 | `apps/tauri` | Tauri 2 デスクトップアプリ本体。LLM 接続設定ダイアログ、AI アシストパネル（解説・字幕・しおり・選択肢）、ログ AI 意味検索、警告 AI 解説、デバッグウィンドウ AI 機能、キーボードマクロ AI 下書き、外部送信確認モーダル |
 | `crates/emuera-cli` | 通常バッチ実行の `run` モードに加えて、LLM 連携スクリプトや自動入力を検証する `ai-playtest` / `replay` サブコマンドを提供 |
 
@@ -73,8 +73,10 @@
 | `timeout_secs`（タイムアウト） | `60` | `1`〜`600` 秒の整数（HTTP の接続タイムアウト自体は最大 10 秒） |
 | `system_prompt`（システムプロンプト） | `""` | 任意のシステム指示。AI アシスト系やスクリプト未指定時の基盤プロンプトとして合流 |
 | `remote_policy`（外部送信ポリシー） | `"local_only"` | `local_only`（推奨・ローカル限定） / `confirm_remote`（送信前に確認） / `allow_remote`（常に許可） |
-| `mask_sensitive`（プレイヤー名・ユーザーパスを送信前にマスク） | `true` | 設定ファイルへ保存されるマスク設定フラグ（詳細は[第 3 章](#3-セキュリティプライバシー保護と-gpu-制御)を参照） |
+| `mask_sensitive`（プレイヤー名（主人公の名前）・ユーザーパスを送信前にマスク） | `true` | `true` のとき、GUI の AI 機能が送る文から主人公の名前を `<player>` に置き換えます（詳細は[第 3 章](#3-セキュリティプライバシー保護と-gpu-制御)を参照） |
 | `profiles`（用途別プロファイル設定） | `{}`（空） | 共通設定を用途ごとに上書き（下表参照） |
+| `translate_lang`（翻訳・字幕の翻訳先） | `"ja"` | `ja`（日本語） / `en`（英語） / `zh-CN`（中国語・簡体字） / `zh-TW`（中国語・繁体字） / `ko`（韓国語）。AI ライブ字幕と選択テキストの「翻訳」の翻訳先 |
+| `warmup_on_load`（ゲームを開いたらモデルを先読みする） | `false` | `true` のとき、ゲームを開いた時点で 1 トークンだけの要求を送り、ローカルサーバーにモデルを読み込ませます（ローカル接続のみ。低優先度で、他の AI 機能の要求が来ればそちらを優先） |
 
 ### 接続確認の手順
 
@@ -83,6 +85,18 @@
 3. **「モデル名」** を選択・入力します。
 4. **「接続テスト」** を押すと、`GET /models` でモデル数を確認しつつ、`max_tokens: 64` でテスト送信を行います（テストメッセージ空欄時の既定文：「`日本語で一言だけ「接続OK」と返答してください。`」）。結果欄に応答時間（ms）・モデル名・トークン使用量・応答本文・（あれば）`reasoning_content` が表示されます。
 5. 問題なければ **「LLM 接続機能を有効にする」** をオンにし、**「保存」** を押します。
+
+### 接続状態の表示（ステータスバー）
+
+LLM 接続が有効なとき、画面右下のステータスバーに接続状態のチップが表示されます（無効時は非表示）。ゲームを開いたとき・設定を保存したとき・1 分ごとに `GET /models`（タイムアウト最大 5 秒）で確認し、クリックするとその場で確認して詳細を表示します。
+
+| 表示 | 意味 |
+|---|---|
+| `LLM 接続中` | サーバーに接続でき、設定したモデルが一覧にある |
+| `LLM モデル未検出` | サーバーには接続できるが、設定したモデルが一覧にない（LM Studio 等でロードが必要） |
+| `LLM モデル未指定` | 設定でモデル名が空 |
+| `LLM オフライン` | 接続できない（サーバー未起動・URL 誤りなど） |
+| `LLM 外部` | 接続先が外部のため自動確認していない（送信ポリシーが「常に許可」のときだけ確認します） |
 
 > [!NOTE]
 > セキュリティ上、ダイアログ上で「外部送信ポリシー」を保存前に緩めても、「モデル取得」および「接続テスト」では **保存済み設定と下書き設定のうち厳しい方** が強制適用されます。リモート接続のテストを行う場合は、一度「送信前に確認」等で保存してから実行するか、確認ダイアログで都度許可してください。
@@ -100,10 +114,10 @@
 |---|---|
 | 軽量 UI（`fast_ui`） | AI アシストパネル「解説」タブ（`explain_term`） |
 | リアルタイム翻訳（`translate`） | AI アシストパネル「解説」タブの「翻訳」ボタン、および「AI ライブ字幕」（`translate_text`） |
-| 構造化 JSON（`structured_json`） | 選択肢フィルタ（`filter_choices`）、警告・エラーの AI 解説（`explain_diagnostic`）、変数ウォッチ AI 提案（`suggest_debug_watches`）、トレース AI 原因分析（`analyze_debug_trace`）、キーボードマクロ AI 下書き（`draft_key_macro`） |
+| 構造化 JSON（`structured_json`） | 選択肢フィルタ（`filter_choices`）、警告・エラーの AI 解説（`explain_diagnostic`）、変数ウォッチ AI 提案（`suggest_debug_watches`）、キーボードマクロ AI 下書き（`draft_key_macro`）、トレース AI 原因分析（`deep_debug` が未設定の場合） |
 | あらすじ要約（`story`） | しおり機能（`update_story_bookmark`） |
-| 意味検索 Embedding（`embedding`） | UI 設定用キー（※現行バックエンドとのキー名差異について[第 8 章](#8-トラブルシューティングと現状の仕様メモ)の注意を参照） |
-| 詳細デバッグ（`deep_debug`） | 詳細デバッグ向け予約プロファイル（※現行実装での参照先は[第 8 章](#8-トラブルシューティングと現状の仕様メモ)を参照） |
+| 意味検索 Embedding（`embedding`） | ログの AI 意味検索（`semantic_search_log`）、スクリプトの `LLM_MEM_SEARCH`、`emuera-cli ai-playtest` の `LLM_MEM_SEARCH`。手書きの設定ファイルなどで使われていた `embeddings`（複数形）も同じ意味として読み込みます |
+| 詳細デバッグ（`deep_debug`） | トレース AI 原因分析（`analyze_debug_trace`）。未設定なら `structured_json` を使います |
 | （任意のカスタム名） | ERB スクリプトの `LLM_CHAT` / `LLM_STREAM` / `LLM_JSON` の末尾 `profile` 引数から直接参照可能 |
 
 > [!WARNING]
@@ -114,6 +128,8 @@
 
 - **SSE ストリーミング**: チャットのストリーミング応答は最大 **8 MiB** まで読み込み、`data: [DONE]` まで逐次イベントを配信します。サーバーが SSE ではなく `Content-Type: application/json` で通常応答を返した場合は、自動的に非ストリーミング JSON として処理し、完了内容を 1 チャンクとして流します。
 - **`reasoning_content` 分離**: `reasoning_content`（または `reasoning` エイリアス）を本文（`content`）とは分離して受け取るため、思考ログが本編の翻訳や JSON 出力に混入しにくくなっています。
+- **接続の使い回し**: HTTP クライアントは「タイムアウト × ローカル／外部」ごとに 1 つを全リクエストで共有し、接続（外部 API では TLS セッションも）を使い回します。
+- **一時的なエラーの自動再試行**: 接続拒否（LM Studio のモデル読み込み中など）と HTTP 429 / 502 / 503 / 504 は、間隔を空けて最大 3 回まで送り直します（0.5 秒 → 1.5 秒。`Retry-After` ヘッダがあれば最大 5 秒まで従います）。400 などのそれ以外のエラーは送り直しません。中断ボタンは待機中にも効きます。
 - **構造化 JSON 修復リトライ（`chat_json`）**: 厳格 `json_schema` 指定付きリクエストでは、生の JSON・```` ```json ... ``` ```` コードブロック・先頭 `{` からの抽出を試み、スキーマ検証に失敗した場合はエラー理由を添えて **自動 1 回だけ修復リクエストを再送** します。
 
 ---
@@ -148,6 +164,7 @@
 
 ### プロンプト衛生と機密保護
 
+- **主人公の名前の伏せ字化（`mask_sensitive`）**: 有効時は、GUI の AI 機能（解説・翻訳・字幕・しおり・選択肢・意味検索・デバッグ支援など）が送る文から、主人公（`MASTER`）の `NAME` / `CALLNAME` / `NICKNAME` を `<player>` に置き換えます。1 文字の名前と、「あなた」「主人公」「プレイヤー」のような一般語の既定名は、文章が崩れるため置き換えません。ERB スクリプトの `LLM_*` 命令が送る文は、ゲーム制作者が意図して組み立てた内容なので置き換えません。
 - **API キー・パスの自動伏せ字化**: すべての LLM 送信前（およびトレース記録・エラー出力時）に以下が置換されます。
   - 基本設定およびプロファイルの `api_key`（デバッグ出力や HTTP エラーでは `<redacted>`、プロンプト本文やトレース内では `<redacted_name>`）
   - ゲームフォルダパス `game_dir`（`\` と `/` 区切り双方や JSON エスケープ形式を含めて `<redacted_name>` に置換）
@@ -182,13 +199,14 @@
 
 1. ゲーム画面上で気になる語句やセリフをドラッグ等で **1〜400 文字** 選択すると、選択範囲の近くにフローティングチップ **「AIで解説 / 翻訳」** が表示されます（※通常待機以外の特殊な入力状態や処理中・終了時は安全のため非表示）。
 2. チップをクリックすると解説タブが開き、選択テキストと直近の文脈（ログ末尾 12 行・最大 2,000 文字、キャラ簡易情報）を元に **日本語でストリーミング解説** を行います（プロファイル：`fast_ui`。未確認の推測を明示しネタバレを避けるよう指示されています）。
-3. 解説タブ内の **「解説」** / **「翻訳」** ボタンで、選択テキストの解説やり直しや日本語翻訳（プロファイル：`translate`、`target_lang: "ja"`）を切り替えられます。
+3. 解説タブ内の **「解説」** / **「翻訳」** ボタンで、選択テキストの解説やり直しや翻訳（プロファイル：`translate`、翻訳先は設定の `translate_lang`）を切り替えられます。
 
 #### 2. 字幕タブ / AI ライブ字幕
 
 **`表示(&V) → AI ライブ字幕(&L)`** を選ぶか、字幕タブ内の **「リアルタイム字幕 OFF / ON」** ボタンを押して切り替えます。
 
-- ゲームが進んで安全な入力待ちへ到達するたびに、前回翻訳済み行以降の新しい出力行（増分）を自動取得し、登場キャラクター最大 16 人分の `NAME` / `CALLNAME` を固有名詞グロッサリーとして添えてストリーミング翻訳します（プロファイル：`translate`、現行 UI では翻訳先言語 `ja` を指定）。
+- ゲームが進んで安全な入力待ちへ到達するたびに、前回翻訳済み行以降の新しい出力行（増分）を自動取得し、登場キャラクター最大 16 人分の `NAME` / `CALLNAME` を固有名詞グロッサリーとして添えてストリーミング翻訳します（プロファイル：`translate`、翻訳先は設定の `translate_lang`）。
+- **訳済みの行は送らない**: era 系のゲームは同じ画面を何度も描き直すため、一度訳した行（直近 4,096 行分）と、枠線・数値・記号だけの行は送りません。新しい行がすべて訳済みのとき（画面の再描画など）は LLM を呼ばず、前の字幕をそのまま表示します。翻訳先を変えると記録はリセットされます。
 - **確認ポップアップ割り込み防止ガード**: プレイ中に毎回確認ダイアログが出て操作を妨げないよう、自動字幕は次の条件をすべて満たすときだけ動作します。
   - LLM 接続が有効（`enabled == true`）
   - ゲームがロード済みで実行中/終了ではなく、安全な入力待ち状態（`WAIT` / `WAITANYKEY` / `TINPUT*` / `TWAIT` / `INPUTMOUSEKEY` / `Void` などの時間制限・プリミティブ待機中は自動実行しない）
@@ -275,7 +293,7 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 ```
 
 - **引数は指定できません**（指定するとエラー）。
-- 宣言されていない場合、6 つの `LLM_*` 命令および 7 つの `LLM_*` 式中関数は一切予約語として登録されず、通常識別子として従来通り使用できます。
+- 宣言されていない場合、8 つの `LLM_*` 命令および 8 つの `LLM_*` 式中関数は一切予約語として登録されず、通常識別子として従来通り使用できます。
 - `#LLM_ENABLE` 宣言時点で既に同じ名前の `#DEFINE`・`#DIM`/`#DIMS` 変数・`@` ユーザー定義関数などが定義されていると、衝突エラー（`#LLM_ENABLEで予約される名前...は既に使われています`）になります。
 - `.ERH` をロード順で他のファイルより先に読み込まれるヘッダ（例：`00_llm.ERH` 等）に記述するのが安全です。
 
@@ -298,7 +316,7 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 
 ---
 
-### 命令リファレンス（6 命令）
+### 命令リファレンス（8 命令）
 
 > [!IMPORTANT]
 > いずれの `LLM_*` 命令も **`#FUNCTION` / `#FUNCTIONS`（式中関数）の内部からは呼び出せません**（実行時エラー `LLM instructions cannot run inside #FUNCTION` になります）。必ず通常の `@` ラベル関数から呼び出してください。
@@ -307,19 +325,22 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 
 | 書式 | 同期 / 非同期 | 結果の出力先と挙動 |
 |---|---|---|
-| `LLM_CHAT prompt[, system[, max_tokens[, profile]]]` | 非同期 | テキスト生成を実行し、完了後に `RESULT` = ステータスコード（`0..5`）、`RESULTS` = 生成本文を設定。`system` 省略または空文字時は設定の `system_prompt` を使用。`profile` は任意のプロファイル名文字列 |
-| `LLM_STREAM prompt[, system[, max_tokens[, profile]]]` | 非同期 | 受信したチャンク文字列を即座にゲームコンソールへ出力（`PRINT` 相当）し、完了時に改行を 1 回出力。サーバーが非ストリーム応答だった場合は完了時にまとめて本文＋改行を出力。`RESULT` = ステータス、`RESULTS` = 結合済み全文 |
-| `LLM_JSON prompt, schema_dsl[, system[, max_tokens[, profile]]]` | 非同期 | `schema_dsl`（[下記仕様](#compactjsonschema-dsl-仕様)）に従って厳格 JSON を生成＋1 回自動修復リトライ＋範囲クランプを実行。完了後、`RESULT` = ステータス、`RESULTS` = 生の JSON 文字列を設定し、`LLM_JSON_INT` / `LLM_JSON_STR` / `LLM_JSON_BOOL` で各フィールドを読み出せる。なお `schema_dsl` 自体の構文エラーは同期チェックされ、即座に `RESULT = 4`、`RESULTS = ""` で次の行へ進む |
+| `LLM_CHAT prompt[, system[, max_tokens[, profile[, thread]]]]` | 非同期 | テキスト生成を実行し、完了後に `RESULT` = ステータスコード（`0..5`）、`RESULTS` = 生成本文を設定。`system` 省略または空文字時は設定の `system_prompt` を使用。`profile` は任意のプロファイル名文字列 |
+| `LLM_STREAM prompt[, system[, max_tokens[, profile[, thread]]]]` | 非同期 | 受信したチャンク文字列を即座にゲームコンソールへ出力（`PRINT` 相当）し、完了時に改行を 1 回出力。サーバーが非ストリーム応答だった場合は完了時にまとめて本文＋改行を出力。`RESULT` = ステータス、`RESULTS` = 結合済み全文 |
+| `LLM_JSON prompt, schema_dsl[, system[, max_tokens[, profile[, thread]]]]` | 非同期 | `schema_dsl`（[下記仕様](#compactjsonschema-dsl-仕様)）に従って厳格 JSON を生成＋1 回自動修復リトライ＋範囲クランプを実行。完了後、`RESULT` = ステータス、`RESULTS` = 生の JSON 文字列を設定し、`LLM_JSON_INT` / `LLM_JSON_STR` / `LLM_JSON_BOOL` で各フィールドを読み出せる。なお `schema_dsl` 自体の構文エラーは同期チェックされ、即座に `RESULT = 4`、`RESULTS = ""` で次の行へ進む |
 | `LLM_CANCEL` | 同期 | スクリプト側の保留中 LLM 状態をクリアし、`RESULT = 3`（`Cancelled`）、`LLM_LAST_ERROR() = "cancelled"` を設定 |
 | `LLM_MEM_ADD key, text[, importance]` | 同期 | 長期記憶ストア（`LlmMemoryStore`）へ即座に登録・上書き（同じ `key` があれば更新）。`importance` 省略時は `0`。**最大 200 件** を保持し、201 件目を追加する際は **`(importance, created_turn)` が最も小さいエントリ** が追い出される。`key` が空文字なら失敗し `RESULT = 0`、成功なら `RESULT = 1` |
 | `LLM_MEM_SEARCH query[, top_k[, scope]]` | 非同期 | 長期記憶から検索。`scope` 指定時は `key` が `scope` で前方一致する記憶のみ対象（省略時は全件）。`top_k` 省略時は `5`（上限は `RESULTS` 配列長）。成功時は `RESULTS` 配列を一旦クリアした上で `RESULTS:0`〜`RESULTS:(件数-1)` へ本文（`text`）を格納し、**`RESULT` にヒット件数（`0` 以上）** を返す。エラー・中断時は `RESULTS` をクリアし **`RESULT` に `-ステータスコード`（負値：`OfflineOrError=-1`, `Timeout=-2`, `Cancelled=-3`, `RemoteBlocked=-5`）** を返す |
+
+| `LLM_HISTORY_ADD thread, role, text` | 同期 | 会話スレッド `thread` の末尾に発言を追加。`role` は `"user"` か `"assistant"`（大文字小文字は区別しない）。成功で `RESULT = 1`、スレッド名が空・`role` が不正・スレッド数の上限超過なら `RESULT = 0` |
+| `LLM_HISTORY_CLEAR [thread]` | 同期 | スレッド `thread` の履歴を消去。省略または空文字なら全スレッドを消去 |
 
 > [!NOTE]
 > `LLM_MEM_SEARCH` もログ意味検索と同様にスケジューラ優先度 `Low`・プリエンプト可能で動作し、`/embeddings` が未対応（またはプリエンプトされた場合）は自動的にローカルの `keyword_ngram_score`（同点時は `importance` 降順 → `created_turn` 降順）へフォールバックして成功扱いで結果を返します。
 
 ---
 
-### 式中関数リファレンス（7 関数）
+### 式中関数リファレンス（8 関数）
 
 | 関数シグネチャ | 戻り値型 | 説明・既定値仕様 |
 |---|---|---|
@@ -329,7 +350,29 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 | `LLM_JSON_INT(field[, default=0])` | 整数 (`Int`) | 直前の `LLM_JSON` 成功結果から整数フィールド `field` を取得。存在しない・失敗時・型不一致なら `default`（省略時 `0`） |
 | `LLM_JSON_STR(field[, default=""])` | 文字列 (`Str`) | 直前の `LLM_JSON` 成功結果から文字列（または `enum`）フィールド `field` を取得。取得不能時は `default`（省略時 `""`） |
 | `LLM_JSON_BOOL(field[, default=0])` | 整数 (`Int`) | 直前の `LLM_JSON` 成功結果から真偽値フィールド `field` を `1` / `0` で取得。取得不能時は `default != 0` なら `1`、そうでなければ `0`（省略時 `0`） |
+| `LLM_HISTORY_COUNT(thread)` | 整数 (`Int`) | 会話スレッド `thread` に保存されている発言数（存在しなければ `0`） |
 | `LLM_ESCAPE_HTML(text)` | 文字列 (`Str`) | `text` 内の `&`・`<`・`>`・`"`・`'` を HTML エンティティ（それぞれ `&amp;`・`&lt;`・`&gt;`・`&quot;`・`&#39;`）へ変換。LLM 出力を `HTML_PRINT` で安全に表示する際に必ず使用する |
+
+---
+
+### 会話履歴（スレッド）
+
+`LLM_CHAT` / `LLM_STREAM` / `LLM_JSON` の末尾の `thread` 引数に会話の名前（例：`"npc1"`）を指定すると、複数ターンの会話になります。
+
+- 送信時は、システムプロンプトの後・今回の `prompt` の前に、そのスレッドの過去の発言を `user` / `assistant` のメッセージとして付けます（新しいものから約 3,072 トークン分）。
+- 応答が成功（`RESULT = 0`）したときだけ、今回の `prompt` と応答本文（`LLM_JSON` では生の JSON）がスレッドの末尾に自動で追加されます。失敗・中断時は変わりません。
+- 上限：スレッドあたり 40 発言（古いものから削除）、1 発言 4,000 文字、1 セーブあたり 32 スレッド。
+- 履歴は長期記憶と同じ `.llm_mem.json` に保存され、セーブ・ロード・削除・タイトル復帰に連動します。
+- 「外部サービスへの送信確認」のプレビューには、送信する履歴の件数と抜粋も表示されます。
+
+```erb
+; 1 回目と 2 回目で同じスレッドを使うと、前の会話を踏まえて返答する
+LLM_CHAT "はじめまして。お名前は？", SYS, 200, , "npc1"
+LLM_CHAT "さっき聞いた名前、もう一度教えて", SYS, 200, , "npc1"
+PRINTFORML （会話の発言数: {LLM_HISTORY_COUNT("npc1")}）
+; 場面が変わったら会話をリセット
+LLM_HISTORY_CLEAR "npc1"
+```
 
 ---
 
@@ -368,7 +411,7 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 
 `#LLM_ENABLE` が有効なゲームでは、`LlmMemoryStore` の内容が通常のセーブスロットに自動連動するサイドカー JSON（`<セーブファイル名>.llm_mem.json`、例：`save00.sav.llm_mem.json`）として管理されます。
 
-- **`SAVEDATA` / オートセーブ**: セーブ成功時に `<sav_path>.llm_mem.json` を原子的書き込みで保存します（記憶が空のときは既存サイドカーファイルを自動削除）。
+- **`SAVEDATA` / オートセーブ**: セーブ成功時に `<sav_path>.llm_mem.json` を原子的書き込みで保存します（記憶と会話履歴がどちらも空のときは既存サイドカーファイルを自動削除）。
 - **`LOADDATA` / システムロード**: ロード成功時に `<sav_path>.llm_mem.json` を自動読み込み（最大 1 MiB 上限）し、実行中の一時 LLM 状態を初期化します。
 - **`DELDATA`**: セーブデータ削除時に対応する `.llm_mem.json` も併せて削除します。
 - **`RESETDATA` / 「タイトルへ戻る」**: メモリ上の記憶と未完了状態をリセットします。
@@ -463,7 +506,7 @@ emuera-cli replay <game_dir> trace.json --report replay_report.json
 ```
 
 > [!NOTE]
-> `emuera-cli ai-playtest` では、リモート接続には `--allow-remote` フラグが必須（かつ `remote_policy` が `local_only` でないこと）であり、またオンラインモード時の `LLM_MEM_SEARCH` は `keyword_ngram_score` による検索で動作します。
+> `emuera-cli ai-playtest` では、リモート接続には `--allow-remote` フラグが必須（かつ `remote_policy` が `local_only` でないこと）です。オンラインモード時の `LLM_MEM_SEARCH` は GUI と同じく `embedding` プロファイルの `/embeddings` で検索し、使えない場合は `keyword_ngram_score` に切り替わります。会話スレッド（`thread` 引数）の履歴も GUI と同じく送信します。
 
 ---
 
@@ -481,11 +524,7 @@ emuera-cli replay <game_dir> trace.json --report replay_report.json
 
 ### 現行コード上の仕様メモ
 
-1. **Embedding 用プロファイルキー名の差異**:
-   - 設定画面（UI）が編集するプロファイルキーは **`"embedding"`**（単数形）ですが、現行のバックエンド側（`apps/tauri/src-tauri/src/ai.rs` のログ意味検索 `semantic_search_log` およびスクリプト `LLM_MEM_SEARCH`）は **`"embeddings"`**（複数形）を参照しています。Embedding 専用に別モデル／別 URL を指定したい場合は、基本設定のモデルに頼るか、UI 保存後に `llm_config.json` 内の `profiles` キーへ `"embeddings"` として定義してください。
-2. **トレース AI 原因分析（`analyze_debug_trace`）の参照プロファイル**:
-   - 現行実装では、詳細デバッグ用の `deep_debug` ではなく **`structured_json`** プロファイルを参照して動作します。
-3. **`mask_sensitive` チェックボックスの扱い**:
-   - UI の「プレイヤー名・ユーザーパスを送信前にマスク」は `llm_config.json` に保存されますが、バックエンド側の安全設計として **API キー・`game_dir` パス・OS ユーザーホームパス（`C:\Users\<name>` / `/home/<name>` 等）の伏せ字化は、現在チェックボックスの有無に関わらず常時実行** されます。
-4. **ライブ字幕および選択テキスト翻訳の既定言語**:
-   - バックエンド API（`translate_text`）自体は `target_lang` 引数を任意の言語文字列で受け付け、省略時は `"English"` を既定としていますが、現在の GUI フロントエンド（`apps/tauri/frontend/app.mjs`）からの呼び出しはすべて **`target_lang: "ja"`（日本語訳）** を渡しています。
+1. **API キー・パスの伏せ字化は常時実行**:
+   - `mask_sensitive` が切り替えるのは主人公の名前の伏せ字化だけです。API キー・`game_dir` パス・OS ユーザーホームパス（`C:\Users\<name>` / `/home/<name>` 等）の伏せ字化は、チェックの有無に関わらず常に実行されます。
+2. **翻訳 API の言語指定**:
+   - バックエンド API（`translate_text`）は `target_lang` 引数で言語を個別に指定でき、省略時は設定の `translate_lang` を使います。現在の GUI は常に省略して設定値に任せています。
