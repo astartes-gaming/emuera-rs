@@ -837,7 +837,7 @@ impl IdentifierDictionary {
         &self,
         name: &str,
         sub_key: Option<&str>,
-        allow_private: Option<&rustc_hash::FxHashMap<String, UserDefinedVarDef>>,
+        allow_private: Option<&crate::program::PrivateVarDefs>,
     ) -> Result<Option<ResolvedVariable>, EmueraError> {
         let key = self.norm_var(name);
         if let Some(priv_map) = allow_private

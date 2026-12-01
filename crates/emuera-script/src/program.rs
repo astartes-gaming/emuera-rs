@@ -120,6 +120,9 @@ impl LogicalLine {
     }
 }
 
+/// Private `#DIM` definitions of a function in definition order (see `FunctionLabel::private_vars`).
+pub type PrivateVarDefs = indexmap::IndexMap<String, UserDefinedVarDef, rustc_hash::FxBuildHasher>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FunctionLabel {
     pub id: LabelId,
@@ -140,8 +143,9 @@ pub struct FunctionLabel {
     pub args_length: Option<usize>,
     pub raw_arg_text: String,
     pub params: Vec<FunctionParam>,
-    /// Keyed by normalized variable name (`idents.norm_var(&def.name)`).
-    pub private_vars: rustc_hash::FxHashMap<String, UserDefinedVarDef>,
+    /// Keyed by normalized variable name (`idents.norm_var(&def.name)`). The definition order
+    /// index is the slot of the variable in a frame's / label's private storage.
+    pub private_vars: PrivateVarDefs,
     pub lines: Vec<LogicalLine>,
     /// `$LABEL` key (`idents.norm_func(name)`) -> line index within `lines`.
     pub goto_labels: HashMap<String, usize>,
