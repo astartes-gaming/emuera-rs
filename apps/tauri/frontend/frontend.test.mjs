@@ -392,6 +392,25 @@ test("ONEINPUT button click: long text only with allow_long_input_by_mouse; by_m
   assert.deepEqual(invoke.of("submit_text_input"), [{ text: "7", mes_skip: true, by_mouse: true }]);
 });
 
+test("button pressed during a TINPUT timeout step is replayed on the next request, not dropped", async () => {
+  let release;
+  const { ctrl, invoke } = makeController({
+    submit_timeout: () => new Promise((r) => { release = () => r(batch({ pending_input: req({ id: 2, input_type: "StrValue", timelimit: 100 }) })); }),
+    submit_text_input: batch(),
+  });
+  ctrl.applySnapshot(snapshot({ pending_input: req({ id: 1, input_type: "StrValue", timelimit: 100 }) }));
+  const timeout = ctrl.submitTimeout(1);
+  await Promise.resolve();
+  assert.equal(ctrl.state.busy, true);
+  const b = btn([textPart("[Click or Hit Return key]")], { is_button: true, input_str: "1", is_integer: false });
+  assert.equal(ctrl.onButtonClick(b), null, "deferred while busy");
+  assert.equal(invoke.of("submit_text_input").length, 0);
+  release();
+  await timeout;
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.deepEqual(invoke.of("submit_text_input"), [{ text: "1", by_mouse: true }]);
+});
+
 test("TINPUT timeout: submit_timeout dispatched after timelimit; countdown shown; cleared on input", async () => {
   const { ctrl, invoke, timers } = makeController({ submit_timeout: batch({ events: [{ PrintLines: [line("time up")] }] }), submit_text_input: batch() });
   ctrl.applySnapshot(snapshot({ pending_input: req({ id: 77, input_type: "IntValue", timelimit: 3000, display_time: true }) }));
@@ -1295,7 +1314,7 @@ test("Ctrl+F exact search and semantic search with fallback and hit navigation",
   }) });
   await keys.dispatch("keydown", { key: "f", ctrlKey: true });
   assert.equal($("searchbar").classList.contains("hidden"), false);
-  const [first, second] = $("lines").children;
+  const [first, second] = $("lines").children[0].children; // rows live in .line-chunk blocks
   const input = $("search-input");
   input.value = "森";
   await input.dispatch("input");

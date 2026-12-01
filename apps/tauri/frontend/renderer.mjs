@@ -518,7 +518,9 @@ export function buildLineElement(line, ctx) {
         hoverSetters.forEach((f) => f(false));
         ctx.onButtonHover?.(button, false);
       });
-      bEl.addEventListener("click", (e) => ctx.onButtonClick?.(button, e));
+      // Emuera presses a button on mouse *down*. A "click" needs down and up on the same
+      // element, which never happens when a short TINPUT loop redraws the screen in between.
+      bEl.addEventListener("mousedown", (e) => ctx.onButtonClick?.(button, e));
     }
     if (button.title) {
       bEl.addEventListener("mouseenter", (e) => ctx.onTooltip?.(button.title, e, true));
@@ -532,18 +534,70 @@ export function buildLineElement(line, ctx) {
 /**
  * Incremental line renderer (M10: `tickMs` is NOT part of `lastCtxKey`, preventing full DOM rebuilds).
  */
+/** Rows per `.line-chunk` block (see createLineRenderer). */
+export const LINE_CHUNK_ROWS = 256;
+
+/**
+ * Keeps the console rows in the DOM, grouped into `.line-chunk` blocks of LINE_CHUNK_ROWS rows.
+ * With a large history (MaxLog 50000) a flat list makes every print re-run layout over all rows
+ * (dropping the oldest row moves every sibling): ~20-40 ms per frame at 50000 rows. Chunks keep
+ * that to a few hundred boxes. No CSS containment is used, so sprites and <div>s that overflow
+ * their row still draw over the following rows.
+ */
 export function createLineRenderer(container, baseCtx) {
   let cache = new WeakMap();
   let lastCtxKey = "";
+  let lastLines = null;
+  let rows = []; // every row element, oldest first
+  let chunks = []; // [{ el, n }] in order; together they hold `rows`
+
+  const reset = () => { container.replaceChildren(); rows = []; chunks = []; };
+  const dropFront = (count) => {
+    let k = 0;
+    while (k < count && chunks.length) {
+      const c = chunks[0];
+      if (c.n <= count - k) { container.removeChild(c.el); k += c.n; chunks.shift(); continue; }
+      for (; k < count; k++, c.n--) c.el.removeChild(rows[k]);
+    }
+    rows.splice(0, count);
+  };
+  const dropBack = (count) => {
+    let k = rows.length;
+    const stop = rows.length - count;
+    while (k > stop && chunks.length) {
+      const c = chunks[chunks.length - 1];
+      if (c.n <= k - stop) { container.removeChild(c.el); k -= c.n; chunks.pop(); continue; }
+      for (; k > stop; c.n--) c.el.removeChild(rows[--k]);
+    }
+    rows.length = stop;
+  };
+  const push = (el, doc) => {
+    let c = chunks[chunks.length - 1];
+    if (!c || c.n >= LINE_CHUNK_ROWS) {
+      c = { el: doc.createElement("div"), n: 0 };
+      c.el.className = "line-chunk";
+      container.appendChild(c.el);
+      chunks.push(c);
+    }
+    c.el.appendChild(el);
+    c.n++;
+    rows.push(el);
+  };
+
   return {
+    /** Row elements, oldest first (read-only). */
+    rows: () => rows,
     render(lines, ctxPatch = {}) {
       const ctx = { ...baseCtx, ...ctxPatch };
       const key = [ctx.assetBaseUrl, ctx.assetVersion, ctx.lineHeight, ctx.focusColor].join("|");
       if (key !== lastCtxKey) {
         cache = new WeakMap();
         lastCtxKey = key;
-        container.replaceChildren();
+        lastLines = null;
+        reset();
       }
+      if (lines === lastLines) return rows.length;
+      lastLines = lines;
       const wanted = lines.map((l) => {
         let el = cache.get(l);
         if (!el) {
@@ -552,17 +606,17 @@ export function createLineRenderer(container, baseCtx) {
         }
         return el;
       });
-      const kids = container.children;
       // 履歴上限 (maxLog) で先頭行が捨てられた場合: 先頭側の消えた行だけを外す。
       // これが無いと先頭不一致で全行を外して付け直すことになり、上限到達後は毎回 O(全行) の DOM 操作になる。
-      if (wanted.length > 0 && kids.length > 0 && kids[0] !== wanted[0]) {
-        const start = Array.prototype.indexOf.call(kids, wanted[0]);
-        for (let k = 0; k < start; k++) container.removeChild(container.firstChild);
+      if (wanted.length > 0 && rows.length > 0 && rows[0] !== wanted[0]) {
+        const start = rows.indexOf(wanted[0]);
+        dropFront(start < 0 ? rows.length : start);
       }
       let i = 0;
-      while (i < kids.length && i < wanted.length && kids[i] === wanted[i]) i++;
-      while (container.children.length > i) container.removeChild(container.lastChild);
-      for (let j = i; j < wanted.length; j++) container.appendChild(wanted[j]);
+      while (i < rows.length && i < wanted.length && rows[i] === wanted[i]) i++;
+      if (rows.length > i) dropBack(rows.length - i);
+      const doc = ctx.doc ?? container.ownerDocument;
+      for (let j = i; j < wanted.length; j++) push(wanted[j], doc);
       return wanted.length;
     },
     updateTicks(ctxPatch = {}) {
@@ -579,8 +633,7 @@ export function createLineRenderer(container, baseCtx) {
       // 履歴全体を更新すると、アニメタイマーのたびに履歴中の全画像を取り直すことになり、
       // 画像要求がセッションの処理待ち行列を埋めて入力への応答が遅れる。
       const view = ctx.viewportRect?.();
-      if (!view) { refresh(container); return; }
-      const rows = container.children;
+      if (!view) { for (const row of rows) refresh(row); return; }
       for (let k = rows.length - 1; k >= 0; k--) {
         const r = rows[k].getBoundingClientRect();
         if (r.bottom < view.top) break;

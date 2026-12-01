@@ -86,6 +86,9 @@ export function createSessionController({
   let lastHostFlush = -Infinity;
   const keyQueue = [];
   let keyFlushChain = Promise.resolve();
+  // A button pressed while a step is running (e.g. a TINPUT timeout being processed) is
+  // replayed once the step finishes instead of being dropped.
+  let deferredButton = null;
 
   const emit = (what = "state") => onChange(ctrl, what);
   const maxLog = () => s.snapshot?.max_log ?? 0;
@@ -194,6 +197,7 @@ export function createSessionController({
   function resetForSnapshot() {
     clearContinue();
     clearInputTimers();
+    deferredButton = null;
   }
 
   function step(cmd, args) {
@@ -204,7 +208,13 @@ export function createSessionController({
         if (cmd.startsWith("submit_")) onBeforeInput();
         return ctrl.applyBatch(await invoke(cmd, args));
       }
-      finally { s.busy = false; emit(); }
+      finally {
+        s.busy = false;
+        emit();
+        const pressed = deferredButton;
+        deferredButton = null;
+        if (pressed) ctrl.onButtonClick(pressed.button, pressed.opts)?.catch(fail);
+      }
     });
   }
 
@@ -381,8 +391,9 @@ export function createSessionController({
     },
     /** Left-click on a display button (`MainWindow.cs:370-382`). */
     onButtonClick(button, { rightHeld = false } = {}) {
+      if (s.busy) { deferredButton = { button, opts: { rightHeld } }; return null; }
       const p = s.pending;
-      if (!p || s.busy || p.input_type === "PrimitiveMouseKey" || !WAIT_TEXT_TYPES.has(p.input_type)) return null;
+      if (!p || p.input_type === "PrimitiveMouseKey" || !WAIT_TEXT_TYPES.has(p.input_type)) return null;
       let text = buttonInputText(button);
       if (p.one_input && !s.snapshot?.allow_long_input_by_mouse) text = firstCodePoint(text);
       return ctrl.submitText(text, { byMouse: true, mesSkip: rightHeld });
@@ -1154,8 +1165,9 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       // EM+EE MOUSEB: tell the runtime which button is under the mouse.
       onButtonHover: (b, on) => ctrl.updateHostInput({ hovered_button: on ? buttonInputText(b) : "" }),
       onButtonClick: (b, e) => {
+        // mousedown: the viewport handler still runs (backlog snap, host input) and skips
+        // its own background handling because the target is a button.
         if (e.button === 0) {
-          e.stopPropagation();
           ctrl.onButtonClick(b, { rightHeld: ((e.buttons ?? 0) & 2) !== 0 })?.catch(() => {});
           focusInput();
         }
@@ -1379,7 +1391,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     clearSearchMarks();
     const q = searchInput.value;
     if (!q) { searchIdx = -1; $("search-count").textContent = ""; return; }
-    const rows = [...lines.children];
+    const rows = [...(renderer?.rows() ?? [])];
     searchHits = findMatches(rows.map((r) => r.textContent), q).map((i) => rows[i]);
     for (const el of searchHits) el.classList.add("search-hit");
     if (keepIndex && prevCurrent && searchHits.includes(prevCurrent)) searchIdx = searchHits.indexOf(prevCurrent);
@@ -1440,12 +1452,12 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     if (!semanticSearch || !query || !ctrl.state.snapshot?.loaded) return;
     const output = $("search-ai-results");
     output.hidden = false;
-    const rows = Array.from(lines.children);
+    const rows = [...(renderer?.rows() ?? [])];
     return runAi("search", "semantic_search_log", undefined, { query, max_results: 20 }, {
       output,
       onData: (data, result) => renderSemanticHits(doc, output, data, result, (index) => {
         const row = rows[index];
-        if (!row || row.parentNode !== lines) return;
+        if (!row || !renderer?.rows().includes(row)) return;
         clearSearchMarks();
         row.classList.add("search-hit", "search-current");
         row.scrollIntoView({ block: "center" });

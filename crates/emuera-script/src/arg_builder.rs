@@ -1284,6 +1284,8 @@ pub fn build_instruction_arg(
                 ctx,
                 debug_mode,
             )?;
+            let mut sf = sf;
+            trim_form_name_end(&mut sf);
             if sf.literals.iter().all(|s| s.is_empty()) && sf.parts.is_empty() {
                 return Err(EmueraError::code(format!(
                     "{fn_name}にジャンプ先ラベルが指定されていません"
@@ -1795,18 +1797,10 @@ fn parse_call_like_arg(
             ctx,
             debug_mode,
         )?;
-        // Trim trailing whitespace before '(' / ',' when no '%' or '{' preceded?
-        // In Emuera `CALLFORM FOO (1)`: trailing literal whitespace before '(' is trimmed only if needed,
-        // wait - only trim right on the last literal if args follow with '('? Keeping exact or trimming?
-        // Wait: in `CALLFORM BAR , 1`, the space before ',' MUST be ignored! Wait: in C# `SP_CALLFORM`:
-        // Check `last literal`: if st ends at '(' or ',', Wait - let's check if trailing whitespace on last literal is empty if followed by `(` or `,`.
-        // Note `CALLFORM BAR(1)` has no space before `(`. Only trim trailing ASCII spaces/tabs if empty-looking or if args start? Wait: some names could never end in spaces anyway (`check_user_label_name`). Trimming trailing half-space on the last literal (when `sf.parts` is empty or last literal ends with whitespace before `(`/`,`) matches C# `SP_CALLFORM`!
+        // Emuera trims trailing spaces/tabs of the name whatever ends it: '(', ',', ';' (comment)
+        // or end of line. `CALLFORM FOO_{X}\t;comment` must call FOO_n, not "FOO_n\t".
         let mut sf = sf;
-        if matches!(st.current(), '(' | ',')
-            && let Some(last) = sf.literals.last_mut()
-        {
-            *last = last.trim_end_matches([' ', '\t']).to_string();
-        }
+        trim_form_name_end(&mut sf);
         if sf.parts.is_empty() && sf.literals.iter().all(|s| s.is_empty()) {
             return Err(EmueraError::code("呼び出し先関数名が空です"));
         }
@@ -2187,4 +2181,12 @@ fn build_set_arg(
         raw_str: None,
         is_array_set: false,
     })
+}
+
+/// Trailing spaces/tabs after a formatted function/label name are never part of the name.
+fn trim_form_name_end(sf: &mut StrFormExpr) {
+    if let Some(last) = sf.literals.last_mut() {
+        let trimmed = last.trim_end_matches([' ', '\t']).len();
+        last.truncate(trimmed);
+    }
 }

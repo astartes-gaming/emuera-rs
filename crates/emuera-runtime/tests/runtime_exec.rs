@@ -248,6 +248,27 @@ QUIT
 }
 
 #[test]
+fn form_call_names_drop_whitespace_before_comment_or_end_of_line() {
+    let (_root, _saves, mut process) = fixture(
+        "
+@SYSTEM_TITLE
+FLAG:9 = 2
+CALLFORM TARGET_{FLAG:9}\t;comment after a tab
+TRYCALLFORM TARGET_{FLAG:9}  
+JUMPFORM TARGET_{FLAG:9} \t; jump
+@TARGET_2
+FLAG:0++
+SIF FLAG:0 == 3
+    QUIT
+",
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 1), [3]);
+}
+
+#[test]
 fn calls_jumps_conditionals_and_loops() {
     let (_root, _saves, mut process) = fixture(
         r#"
