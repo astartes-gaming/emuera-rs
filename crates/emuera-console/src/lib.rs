@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod button_parser;
 pub mod console;
 pub mod html;
+pub mod line_log;
 pub mod measure;
 pub mod parts;
 pub mod style;
@@ -17,6 +18,7 @@ pub use buffer::{PrintStringBuffer, buttons_to_display_lines};
 pub use button_parser::{ButtonPrimitive, split, split_button};
 pub use console::VirtualConsole;
 pub use html::{html_split_to_width, html_string_len};
+pub use line_log::LineLog;
 pub use measure::{MonospaceStringMeasure, StringMeasure};
 pub use parts::{
     BackgroundImageLayer, DivPart, SoundCommand,

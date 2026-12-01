@@ -65,6 +65,9 @@ export function removeLogicalLines(lines, count) {
  * Apply FrontendEvents. Returns a NEW state object (lines array is copied), input is untouched.
  * `maxLog` (<=0 or undefined means unlimited) caps the number of retained rows.
  */
+/** Debug-mode DEBUGPRINT text kept on the frontend (older half dropped when exceeded). */
+const DEBUG_LOG_MAX_CHARS = 1 << 20;
+
 export function applyFrontendEvents(state, events, maxLog) {
   const next = { ...state, lines: state.lines.slice(), version: (state.version ?? 0) + 1 };
   for (const ev of events ?? []) {
@@ -88,6 +91,7 @@ export function applyFrontendEvents(state, events, maxLog) {
         next.tooltip = ev.SetTooltipStyle;
       } else if ("DebugPrint" in ev) {
         next.debugLog = (next.debugLog ?? "") + ev.DebugPrint;
+        if (next.debugLog.length > DEBUG_LOG_MAX_CHARS) next.debugLog = next.debugLog.slice(-DEBUG_LOG_MAX_CHARS / 2);
       } else if ("UpdateCbg" in ev) {
         next.cbg = ev.UpdateCbg;
       } else if ("SetAnimeTimer" in ev) {
@@ -549,9 +553,10 @@ export function createLineRenderer(container, baseCtx) {
   let lastCtxKey = "";
   let lastLines = null;
   let rows = []; // every row element, oldest first
+  let rowLines = []; // the DisplayLine each row was built from (parallel to `rows`)
   let chunks = []; // [{ el, n }] in order; together they hold `rows`
 
-  const reset = () => { container.replaceChildren(); rows = []; chunks = []; };
+  const reset = () => { container.replaceChildren(); rows = []; rowLines = []; chunks = []; };
   const dropFront = (count) => {
     let k = 0;
     while (k < count && chunks.length) {
@@ -560,6 +565,7 @@ export function createLineRenderer(container, baseCtx) {
       for (; k < count; k++, c.n--) c.el.removeChild(rows[k]);
     }
     rows.splice(0, count);
+    rowLines.splice(0, count);
   };
   const dropBack = (count) => {
     let k = rows.length;
@@ -570,8 +576,9 @@ export function createLineRenderer(container, baseCtx) {
       for (; k > stop; c.n--) c.el.removeChild(rows[--k]);
     }
     rows.length = stop;
+    rowLines.length = stop;
   };
-  const push = (el, doc) => {
+  const push = (el, doc, line) => {
     let c = chunks[chunks.length - 1];
     if (!c || c.n >= LINE_CHUNK_ROWS) {
       c = { el: doc.createElement("div"), n: 0 };
@@ -582,6 +589,7 @@ export function createLineRenderer(container, baseCtx) {
     c.el.appendChild(el);
     c.n++;
     rows.push(el);
+    rowLines.push(line);
   };
 
   return {
@@ -598,26 +606,27 @@ export function createLineRenderer(container, baseCtx) {
       }
       if (lines === lastLines) return rows.length;
       lastLines = lines;
-      const wanted = lines.map((l) => {
+      // Diff on the DisplayLine objects (pointer compares) and build elements only for new lines.
+      // 履歴上限 (maxLog) で先頭行が捨てられた場合: 先頭側の消えた行だけを外す。
+      // これが無いと先頭不一致で全行を外して付け直すことになり、上限到達後は毎回 O(全行) の DOM 操作になる。
+      if (lines.length > 0 && rowLines.length > 0 && rowLines[0] !== lines[0]) {
+        const start = rowLines.indexOf(lines[0]);
+        dropFront(start < 0 ? rowLines.length : start);
+      }
+      let i = 0;
+      while (i < rowLines.length && i < lines.length && rowLines[i] === lines[i]) i++;
+      if (rowLines.length > i) dropBack(rowLines.length - i);
+      const doc = ctx.doc ?? container.ownerDocument;
+      for (let j = i; j < lines.length; j++) {
+        const l = lines[j];
         let el = cache.get(l);
         if (!el) {
           el = buildLineElement(l, ctx);
           cache.set(l, el);
         }
-        return el;
-      });
-      // 履歴上限 (maxLog) で先頭行が捨てられた場合: 先頭側の消えた行だけを外す。
-      // これが無いと先頭不一致で全行を外して付け直すことになり、上限到達後は毎回 O(全行) の DOM 操作になる。
-      if (wanted.length > 0 && rows.length > 0 && rows[0] !== wanted[0]) {
-        const start = rows.indexOf(wanted[0]);
-        dropFront(start < 0 ? rows.length : start);
+        push(el, doc, l);
       }
-      let i = 0;
-      while (i < rows.length && i < wanted.length && rows[i] === wanted[i]) i++;
-      if (rows.length > i) dropBack(rows.length - i);
-      const doc = ctx.doc ?? container.ownerDocument;
-      for (let j = i; j < wanted.length; j++) push(wanted[j], doc);
-      return wanted.length;
+      return lines.length;
     },
     updateTicks(ctxPatch = {}) {
       const ctx = { ...baseCtx, ...ctxPatch };
