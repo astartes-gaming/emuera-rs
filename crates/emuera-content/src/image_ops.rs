@@ -160,6 +160,15 @@ impl GraphicsImage {
     pub(crate) fn draw(&mut self, bitmap: &RgbaImage, dest: Rect, source: Rect, cm: Option<&ColorMatrix>) {
         let Some(x_axis) = DrawAxis::new(dest.x, dest.w, source.x, source.w, self.canvas.width(), bitmap.width()) else { return };
         let Some(y_axis) = DrawAxis::new(dest.y, dest.h, source.y, source.h, self.canvas.height(), bitmap.height()) else { return };
+        if dest.w == source.w && dest.h == source.h {
+            self.draw_unscaled(bitmap, &x_axis, &y_axis, cm);
+        } else {
+            self.draw_resampled(bitmap, &x_axis, &y_axis, cm);
+        }
+    }
+
+    /// Bicubic resampling with premultiplied alpha (GDI+ `HighQualityBicubic`).
+    fn draw_resampled(&mut self, bitmap: &RgbaImage, x_axis: &DrawAxis, y_axis: &DrawAxis, cm: Option<&ColorMatrix>) {
         for y in y_axis.start..y_axis.end {
             let Some(ys) = y_axis.sample(y) else { continue };
             for x in x_axis.start..x_axis.end {
@@ -182,6 +191,44 @@ impl GraphicsImage {
                         (premul[0] / alpha).clamp(0.0, 1.0),
                         (premul[1] / alpha).clamp(0.0, 1.0),
                         (premul[2] / alpha).clamp(0.0, 1.0),
+                        alpha,
+                    ]
+                } else {
+                    [0.0; 4]
+                };
+                src_over(self.canvas.get_pixel_mut(x, y), rgba);
+            }
+        }
+    }
+
+    /// [`Self::draw`] at 1:1 scale (almost every sprite and `GDRAWG`). Bicubic sampling then lands
+    /// on whole pixels: the centre tap has weight exactly 1 and the other 15 exactly 0, so one
+    /// tap gives the same bytes 16x faster. Opaque pixels without a colour matrix are copied
+    /// as is (`byte(unit(b)) == b`) and fully transparent ones change nothing.
+    fn draw_unscaled(&mut self, bitmap: &RgbaImage, x_axis: &DrawAxis, y_axis: &DrawAxis, cm: Option<&ColorMatrix>) {
+        for y in y_axis.start..y_axis.end {
+            let Some(sy) = y_axis.unscaled_source(y) else { continue };
+            for x in x_axis.start..x_axis.end {
+                let Some(sx) = x_axis.unscaled_source(x) else { continue };
+                let pixel = *bitmap.get_pixel(sx, sy);
+                if cm.is_none() {
+                    match pixel[3] {
+                        0 => continue,
+                        255 => {
+                            *self.canvas.get_pixel_mut(x, y) = pixel;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let tap = apply_color_matrix(pixel, cm);
+                let a = tap[3];
+                let alpha = a.clamp(0.0, 1.0);
+                let rgba = if alpha > 0.0 {
+                    [
+                        (tap[0] * a / alpha).clamp(0.0, 1.0),
+                        (tap[1] * a / alpha).clamp(0.0, 1.0),
+                        (tap[2] * a / alpha).clamp(0.0, 1.0),
                         alpha,
                     ]
                 } else {
@@ -232,6 +279,16 @@ impl DrawAxis {
             low,
             high,
         })
+    }
+
+    /// Source pixel for `pixel` when source and destination sizes are equal (see `draw_unscaled`);
+    /// `None` exactly where [`Self::sample`] would return `None`.
+    fn unscaled_source(&self, pixel: u32) -> Option<u32> {
+        let center = self.source_origin + (f64::from(pixel) + 0.5 - self.dest_origin) * self.ratio;
+        if center < self.low as f64 || center > (self.high + 1) as f64 {
+            return None;
+        }
+        Some(((center - 0.5).floor() as i64).clamp(self.low, self.high) as u32)
     }
 
     fn sample(&self, pixel: u32) -> Option<[(u32, f32); 4]> {
@@ -309,4 +366,57 @@ pub(crate) fn png(bitmap: &RgbaImage) -> Option<Vec<u8>> {
     let mut output = Cursor::new(Vec::new());
     bitmap.write_to(&mut output, ImageFormat::Png).ok()?;
     Some(output.into_inner())
+}
+
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+
+    fn noise(w: u32, h: u32, seed: u32) -> RgbaImage {
+        let mut state = seed.wrapping_mul(2654435761).max(1);
+        RgbaImage::from_fn(w, h, |_, _| {
+            let mut next = || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
+            let alpha = match next() % 4 { 0 => 0, 1 => 255, _ => (next() % 256) as u8 };
+            Rgba([next() as u8, next() as u8, next() as u8, alpha])
+        })
+    }
+
+    #[test]
+    fn opaque_bytes_round_trip() {
+        for b in 0..=255u8 {
+            assert_eq!(byte(unit(b)), b);
+        }
+    }
+
+    #[test]
+    fn unscaled_fast_path_matches_bicubic_resampling_bit_for_bit() {
+        let tint: ColorMatrix = [
+            [0.5, 0.1, 0.0, 0.0, 0.0],
+            [0.2, 0.7, 0.1, 0.0, 0.0],
+            [0.0, 0.3, 0.9, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.6, 0.0],
+            [0.05, 0.0, 0.1, 0.0, 1.0],
+        ];
+        let cases = [
+            (Rect::new(3, 2, 20, 15), Rect::new(1, 4, 20, 15)),
+            (Rect::new(-5, -3, 30, 30), Rect::new(0, 0, 30, 30)),
+            (Rect::new(10, 10, 40, 40), Rect::new(-6, -2, 40, 40)), // source partly outside
+            (Rect::new(25, 25, 16, 12), Rect::new(8, 8, 16, 12)),   // clipped by the canvas
+        ];
+        for (seed, (dest, source)) in cases.into_iter().enumerate() {
+            let src = noise(32, 28, seed as u32 + 1);
+            for cm in [None, Some(&tint)] {
+                let base = noise(36, 30, seed as u32 + 100);
+                let mut fast = GraphicsImage::new(0);
+                fast.g_create_from_image(base.clone());
+                let mut slow = GraphicsImage::new(0);
+                slow.g_create_from_image(base);
+                fast.draw(&src, dest, source, cm);
+                let x_axis = DrawAxis::new(dest.x, dest.w, source.x, source.w, 36, 32).unwrap();
+                let y_axis = DrawAxis::new(dest.y, dest.h, source.y, source.h, 30, 28).unwrap();
+                slow.draw_resampled(&src, &x_axis, &y_axis, cm);
+                assert!(fast.canvas == slow.canvas, "case {seed} cm={}", cm.is_some());
+            }
+        }
+    }
 }

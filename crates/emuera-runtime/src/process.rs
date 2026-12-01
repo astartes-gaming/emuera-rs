@@ -171,7 +171,11 @@ const MAX_METHOD_STACK: usize = 100;
 
 /// Lazily built instruction arguments (`ArgumentParser.SetArgumentTo` at first execution). The
 /// loader only pre-builds flow-control / force-set-arg lines unless `ReduceArgumentOnLoad`.
-pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, InstructionArg>;
+/// Lazily built instruction arguments, shared by the whole process: `#FUNCTION` bodies run
+/// through nested `step_env` calls and must hit the same cache (a fresh cache per call re-parsed
+/// every line of the method on every call). `Arc` lets a step drop the cache borrow before
+/// executing, so nested calls can insert.
+pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, std::sync::Arc<InstructionArg>>;
 
 pub struct Process {
     pub cbg: CbgState,
@@ -394,15 +398,15 @@ impl Process {
                 ));
             };
             self.state.pending_input_kind = None;
-            let (mut env, _) = self.exec_env_and_cache();
+            let mut env = self.exec_env();
             let pos = current_position(&env);
             apply_script_input(&mut env, kind, resp).map_err(|e| attach_pos(e, pos.as_ref()))?;
             let program = env.program;
             env.state.shift_next_line(program);
             return Ok(StepResult::Continue);
         }
-        let (mut env, cache) = self.exec_env_and_cache();
-        step_env(&mut env, cache)
+        let mut env = self.exec_env();
+        step_env(&mut env)
     }
 
     /// Answers the pending [`InputRequest`].
@@ -481,10 +485,6 @@ impl Process {
 
     /// Borrows disjoint execution fields into an [`ExecEnv`] for top-level script execution.
     pub(crate) fn exec_env(&mut self) -> ExecEnv<'_> {
-        self.exec_env_and_cache().0
-    }
-
-    fn exec_env_and_cache(&mut self) -> (ExecEnv<'_>, &mut ArgCache) {
         // 性能: 現在時刻は GDRAWSPRITE のアニメーションでしか使わないので、毎ステップ読まずに起点だけ渡す。
         let anime_start = self.anime_start;
         let RuntimeGame {
@@ -523,8 +523,9 @@ impl Process {
             next_request_id: &mut self.next_request_id,
             llm: &mut self.llm_state,
             in_method: false,
+            arg_cache: &mut self.arg_cache,
         };
-        (env, &mut self.arg_cache)
+        env
     }
 
     /// Builds an [`EvalContext`] over disjoint fields of `self` for the current call frame.
@@ -658,6 +659,7 @@ pub(crate) struct ExecEnv<'a> {
     pub next_request_id: &'a mut u64,
     pub llm: &'a mut LlmRuntimeState,
     pub in_method: bool,
+    pub arg_cache: &'a mut ArgCache,
 }
 
 impl ExecEnv<'_> {
@@ -725,6 +727,7 @@ impl ExecEnv<'_> {
             next_request_id: &mut *self.next_request_id,
             llm: self.llm,
             llm_queries: llm_queries.as_ref(),
+            arg_cache: &mut *self.arg_cache,
         };
         let mut ctx = EvalContext {
             config: self.config,
@@ -846,6 +849,7 @@ pub(crate) struct RuntimeMethodInvoker<'a> {
     pub next_request_id: &'a mut u64,
     pub llm: &'a mut LlmRuntimeState,
     llm_queries: Option<&'a RefCell<LlmQueries>>,
+    arg_cache: &'a mut ArgCache,
 }
 
 impl RuntimeMethodInvoker<'_> {
@@ -871,6 +875,7 @@ impl RuntimeMethodInvoker<'_> {
             next_request_id: &mut *self.next_request_id,
             llm: self.llm,
             in_method: true,
+            arg_cache: &mut *self.arg_cache,
         }
     }
 
@@ -1739,10 +1744,7 @@ fn loop_continues(step: i64, end: i64, counter: i64) -> bool {
 // =====================================================================================
 
 /// Executes the line at `state.current_line()` (or handles the end of the current function).
-pub(crate) fn step_env(
-    env: &mut ExecEnv<'_>,
-    cache: &mut ArgCache,
-) -> Result<StepResult, EmueraError> {
+pub(crate) fn step_env(env: &mut ExecEnv<'_>) -> Result<StepResult, EmueraError> {
     let program = env.program;
     if env.state.current_frame().is_none() {
         return Ok(StepResult::Continue);
@@ -1769,39 +1771,44 @@ pub(crate) fn step_env(
         } else {
             message.clone()
         })),
-        LineKind::Instruction(node) => match instruction_arg(env, cache, line_id, node, pos) {
-            Ok(arg) => exec_instruction(env, line_id, node, arg, pos),
+        LineKind::Instruction(node) => match instruction_arg(env, line_id, node, pos) {
+            Ok(ArgRef::Node(arg)) => exec_instruction(env, line_id, node, arg, pos),
+            Ok(ArgRef::Cached(arg)) => exec_instruction(env, line_id, node, &arg, pos),
             Err(e) => Err(e),
         },
     };
     result.map_err(|e| attach_pos(e, Some(pos)))
 }
 
+/// An instruction argument: pre-built on the node, or shared from the process [`ArgCache`].
+enum ArgRef<'n> {
+    Node(&'n InstructionArg),
+    Cached(std::sync::Arc<InstructionArg>),
+}
+
 /// The parsed argument of `node`, building (and caching) it on first execution.
-fn instruction_arg<'c>(
+fn instruction_arg<'n>(
     env: &mut ExecEnv<'_>,
-    cache: &'c mut ArgCache,
     line_id: LineId,
-    node: &'c InstructionNode,
+    node: &'n InstructionNode,
     pos: &ScriptPosition,
-) -> Result<&'c InstructionArg, EmueraError> {
+) -> Result<ArgRef<'n>, EmueraError> {
     const VOID: &InstructionArg = &InstructionArg::Void;
     if let Some(arg) = &node.arg {
-        return Ok(arg);
+        return Ok(ArgRef::Node(arg));
     }
     if node.is_error || (node.code.is_debug() && !env.debug_mode) {
-        return Ok(VOID);
+        return Ok(ArgRef::Node(VOID));
     }
-    match cache.entry(line_id) {
-        std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let debug_mode = env.debug_mode;
-            let built = env.with_eval_ctx(Some(pos), |ctx| {
-                build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
-            })?;
-            Ok(v.insert(built))
-        }
+    if let Some(arg) = env.arg_cache.get(&line_id) {
+        return Ok(ArgRef::Cached(arg.clone()));
     }
+    let debug_mode = env.debug_mode;
+    let built = std::sync::Arc::new(env.with_eval_ctx(Some(pos), |ctx| {
+        build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
+    })?);
+    env.arg_cache.insert(line_id, built.clone());
+    Ok(ArgRef::Cached(built))
 }
 
 /// Falling off the end of a function (`NullLine` / next `FunctionLabelLine`).
@@ -3031,9 +3038,8 @@ fn run_method(
     let mut frame = CallFrame::new_call(label.name.clone(), id, label.key.clone(), return_line);
     frame.is_method = true;
     enter_frame(exec, frame, bound)?;
-    let mut cache = ArgCache::default();
     while exec.state.function_count() > exec.state.current_min {
-        match step_env(exec, &mut cache)? {
+        match step_env(exec)? {
             StepResult::Continue => {}
             _ => {
                 return Err(EmueraError::code(format!(

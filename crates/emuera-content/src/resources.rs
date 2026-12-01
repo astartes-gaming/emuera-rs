@@ -335,6 +335,24 @@ impl ContentStore {
 
     pub fn draw_sprite(&mut self, dest_id: i32, name: &str, dest: Rect, cm: Option<&ColorMatrix>, now_ms: u64) {
         self.asset_revision = self.asset_revision.wrapping_add(1);
+        // Take the target out so the source bitmap can be borrowed instead of cloned (a sheet
+        // image is often megabytes and games draw dozens of sprites per screen).
+        let Some(mut target) = self.graphics.remove(&dest_id) else { return };
+        let drawn = match self.sprite(name) {
+            Some(sprite) => match sprite.draw_plan(self, dest, now_ms) {
+                Some((bitmap, dest, source)) => {
+                    target.draw(bitmap, dest, source, cm);
+                    true
+                }
+                None => false,
+            },
+            None => true,
+        };
+        self.graphics.insert(dest_id, target);
+        if drawn {
+            return;
+        }
+        // The sprite's source may be the target itself (not borrowable while taken out).
         let Some(sprite) = self.sprite(name) else { return };
         let Some((bitmap, dest, source)) = sprite.draw_plan(self, dest, now_ms) else { return };
         let bitmap = bitmap.clone();
@@ -423,8 +441,9 @@ impl ContentStore {
                 if name.trim().is_empty() || arg2.is_empty() || arg2.eq_ignore_ascii_case("ANIME") || !arg2.contains('.') {
                     continue;
                 }
-                let (parent, resolved) = image_file(path, arg2);
+                let (parent, parent_path) = image_key(path, arg2);
                 if !self.const_images.contains_key(&parent) && seen.insert(parent.clone()) {
+                    let resolved = resolve_image(&parent, parent_path);
                     wanted.push((parent, resolved));
                 }
             }
@@ -469,9 +488,9 @@ impl ContentStore {
                     warn(format!("Image filename lacks an extension: {arg2}"));
                     continue;
                 }
-                let (parent, resolved) = image_file(path, arg2);
+                let (parent, parent_path) = image_key(path, arg2);
                 if let Entry::Vacant(entry) = self.const_images.entry(parent.clone()) {
-                    let loaded = decoded.remove(&parent).unwrap_or_else(|| ConstImage::load(&resolved));
+                    let loaded = decoded.remove(&parent).unwrap_or_else(|| ConstImage::load(&resolve_image(&parent, parent_path)));
                     let image = match loaded {
                         Ok(image) => image,
                         Err(error) => {
@@ -526,13 +545,18 @@ impl ContentStore {
     }
 }
 
-/// `const_images` key (upper-cased path) and the file to open for an image named in a resource
-/// CSV (relative to that CSV; the upper-cased path is tried when the exact one does not exist).
-fn image_file(csv_path: &Path, name: &str) -> (String, PathBuf) {
+/// `const_images` key (upper-cased path) and the path as written for an image named in a
+/// resource CSV (relative to that CSV). No file system access: variants list the same sheet for
+/// thousands of sprites, so the existence check is left to [`resolve_image`] for new keys only.
+fn image_key(csv_path: &Path, name: &str) -> (String, PathBuf) {
     let parent_path = csv_path.parent().unwrap_or_else(|| Path::new("")).join(name.replace('\\', std::path::MAIN_SEPARATOR_STR));
     let parent = parent_path.to_string_lossy().to_uppercase();
-    let resolved = if parent_path.is_file() { parent_path } else { PathBuf::from(&parent) };
-    (parent, resolved)
+    (parent, parent_path)
+}
+
+/// The file to open for [`image_key`]'s result: the path as written, else the upper-cased one.
+fn resolve_image(parent: &str, parent_path: PathBuf) -> PathBuf {
+    if parent_path.is_file() { parent_path } else { PathBuf::from(parent) }
 }
 
 fn numbers<const N: usize>(tokens: &[&str], first: usize) -> Option<[i32; N]> {

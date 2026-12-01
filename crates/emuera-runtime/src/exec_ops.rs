@@ -1060,6 +1060,7 @@ mod tests {
             next_request_id: &mut request_id,
             llm: &mut crate::llm::LlmRuntimeState::default(),
             in_method: false,
+            arg_cache: &mut Default::default(),
         };
         let arg = InstructionArg::RawStr("message".into());
         env.state.skip_disp = true;
