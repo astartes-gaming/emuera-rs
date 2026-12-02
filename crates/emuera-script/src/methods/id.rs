@@ -83,6 +83,8 @@ impl BuiltinMethodId {
                 | Self::LlmJsonBool
                 | Self::LlmEscapeHtml
                 | Self::LlmHistoryCount
+                | Self::LlmCharaProfile
+                | Self::LlmMemCount
         )
     }
 }
@@ -327,6 +329,8 @@ define_builtin_methods! {
     (LlmJsonBool, "LLM_JSON_BOOL", Int, false, false),
     (LlmEscapeHtml, "LLM_ESCAPE_HTML", Str, false, false),
     (LlmHistoryCount, "LLM_HISTORY_COUNT", Int, false, false),
+    (LlmCharaProfile, "LLM_CHARA_PROFILE", Str, false, false),
+    (LlmMemCount, "LLM_MEM_COUNT", Int, false, false),
     (ArrayMSortEx, "ARRAYMSORTEX", Int, false, true),
     (XmlDocument, "XML_DOCUMENT", Int, false, true),
     (XmlRelease, "XML_RELEASE", Int, false, true),
@@ -395,6 +399,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 275);
+        assert_eq!(BUILTIN_METHODS.len(), 277);
     }
 }

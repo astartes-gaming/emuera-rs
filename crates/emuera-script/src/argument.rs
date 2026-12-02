@@ -282,6 +282,10 @@ pub enum InstructionArg {
     LlmHistoryClear {
         thread: Option<Expr>,
     },
+    LlmHistoryPop {
+        thread: Expr,
+        count: Option<Expr>,
+    },
     LlmMemAdd {
         key: Expr,
         text: Expr,

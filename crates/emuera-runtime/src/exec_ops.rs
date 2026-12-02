@@ -68,7 +68,7 @@ pub(crate) fn exec_non_flow_instruction(
     use FunctionCode::*;
     let pos = position(env);
     match code {
-        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH | LLM_HISTORY_ADD | LLM_HISTORY_CLEAR => {
+        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH | LLM_HISTORY_ADD | LLM_HISTORY_CLEAR | LLM_HISTORY_POP => {
             return exec_llm(env, code, arg);
         }
         PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
@@ -724,6 +724,19 @@ fn exec_llm(
         (FunctionCode::LLM_HISTORY_CLEAR, InstructionArg::LlmHistoryClear { thread }) => {
             let thread = env.with_eval_ctx(pos, |ctx| thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose())?;
             env.llm.memory.history_clear(thread.as_deref());
+            return Ok(StepResult::Continue);
+        }
+        (FunctionCode::LLM_HISTORY_POP, InstructionArg::LlmHistoryPop { thread, count }) => {
+            let (thread, count) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
+                eval_str(thread, ctx)?,
+                count.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(1),
+            )))?;
+            let removed = if count <= 0 {
+                0
+            } else {
+                env.llm.memory.history_pop(&thread, usize::try_from(count).unwrap_or(usize::MAX))
+            };
+            env.vars.set_result(removed as i64);
             return Ok(StepResult::Continue);
         }
         (FunctionCode::LLM_MEM_SEARCH, InstructionArg::LlmMemSearch { query, top_k, scope }) => {

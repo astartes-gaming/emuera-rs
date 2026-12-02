@@ -261,6 +261,24 @@ fn real_game_read_only_title_smoke() {
 }
 
 #[test]
+fn llm_demo_loads_and_reaches_shop_menu() {
+    let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/llm-demo");
+    let saves = TempDir::new();
+    let mut app = AppSession::new();
+    let snapshot = app.load_game(game, Some(saves.0.clone()), false);
+    assert_loaded(&snapshot);
+    assert!(snapshot.warnings.is_empty(), "{:?}", snapshot.warnings);
+    assert_eq!(snapshot.pending_input.unwrap().input_type, InputType::IntButton);
+    assert!(app.get_plain_log().contains("喫茶ひだまり"));
+    let opening = app.submit_text_input("0".into(), false, false);
+    assert!(opening.error.is_none() && opening.warnings.is_empty(), "{:?} {:?}", opening.error, opening.warnings);
+    let shop = app.submit_text_input(String::new(), false, false);
+    assert!(shop.error.is_none() && shop.warnings.is_empty(), "{:?} {:?}", shop.error, shop.warnings);
+    let log = app.get_plain_log();
+    assert!(log.contains("[100] 話す相手を変える") && log.contains("日向灯"), "{log}");
+}
+
+#[test]
 fn timeout_only_resumes_the_matching_request() {
     let game = fixture("INPUTMOUSEKEY 1000\nPRINTFORML {RESULT:0}\nQUIT");
     let mut app = AppSession::new();
@@ -553,7 +571,8 @@ WAIT"#);
         let server = tokio::spawn(async move {
             let (socket, payload) = receive(&listener).await;
             let system = payload["messages"][0]["content"].as_str().unwrap();
-            assert!(emuera_llm::estimate_tokens(system) <= 1024 && !system.contains("SYSTEM_TAIL_SENTINEL"));
+            let system_tokens = emuera_llm::estimate_tokens(system);
+            assert!(system_tokens > 1024 && system_tokens <= 2048 && !system.contains("SYSTEM_TAIL_SENTINEL"));
             assert_eq!(payload["messages"][1]["content"], "日本語の依頼");
             assert_eq!(payload["response_format"]["json_schema"]["schema"]["properties"]["count"]["maximum"], 3);
             chat_reply(socket, r#"{"count":2}"#).await;

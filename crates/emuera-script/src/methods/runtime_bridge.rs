@@ -6,7 +6,8 @@ use crate::methods::id::BuiltinMethodId;
 use crate::methods::{check_fixed_types, check_min_max, optional_arg, require_arg};
 use crate::value::{EvalContext, Value, ValueType};
 use emuera_core::{EmueraError, ScriptPosition, WarningLevel};
-use emuera_data::{ConstantData, UserDefCharaArray, UserDefinedVarStorage, VariableCode, VariableData};
+use emuera_data::{CharacterData, ConstantData, CsvNameTable, UserDefCharaArray, UserDefinedVarStorage, VariableCode, VariableData};
+use std::collections::HashSet;
 
 pub fn check_args(
     id: BuiltinMethodId,
@@ -32,7 +33,16 @@ pub fn check_args(
             check_fixed_types(name, args, &[])
         }
         BuiltinMethodId::LlmCharaBrief => check_fixed_types(name, args, &[ValueType::Int]),
+        BuiltinMethodId::LlmCharaProfile => {
+            check_min_max(name, args, 1, 2)?;
+            require_arg(name, args, 0, ValueType::Int)?;
+            optional_arg(name, args, 1, ValueType::Int)
+        }
         BuiltinMethodId::LlmEscapeHtml | BuiltinMethodId::LlmHistoryCount => check_fixed_types(name, args, &[ValueType::Str]),
+        BuiltinMethodId::LlmMemCount => {
+            check_min_max(name, args, 0, 1)?;
+            optional_arg(name, args, 0, ValueType::Str)
+        }
         BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonStr | BuiltinMethodId::LlmJsonBool => {
             check_min_max(name, args, 1, 2)?;
             require_arg(name, args, 0, ValueType::Str)?;
@@ -531,52 +541,376 @@ fn build_graphics_call(
     })
 }
 
+#[derive(Clone)]
+enum ExposedVal {
+    Int(i64),
+    Str(String),
+}
+
+fn csv_table_for_var(code: VariableCode) -> Option<CsvNameTable> {
+    Some(match code {
+        VariableCode::ABL => CsvNameTable::Abl,
+        VariableCode::EXP => CsvNameTable::Exp,
+        VariableCode::TALENT => CsvNameTable::Talent,
+        VariableCode::PALAM => CsvNameTable::Palam,
+        VariableCode::MARK => CsvNameTable::Mark,
+        VariableCode::ITEM => CsvNameTable::Item,
+        VariableCode::BASE | VariableCode::MAXBASE => CsvNameTable::Base,
+        VariableCode::SOURCE => CsvNameTable::Source,
+        VariableCode::EX => CsvNameTable::Ex,
+        VariableCode::EQUIP => CsvNameTable::Equip,
+        VariableCode::TEQUIP => CsvNameTable::Tequip,
+        VariableCode::FLAG => CsvNameTable::Flag,
+        VariableCode::TFLAG => CsvNameTable::Tflag,
+        VariableCode::CFLAG => CsvNameTable::Cflag,
+        VariableCode::TCVAR => CsvNameTable::Tcvar,
+        VariableCode::CSTR => CsvNameTable::Cstr,
+        VariableCode::STAIN => CsvNameTable::Stain,
+        VariableCode::STR => CsvNameTable::StrName,
+        VariableCode::TSTR => CsvNameTable::TstrName,
+        VariableCode::SAVESTR => CsvNameTable::SaveStrName,
+        VariableCode::GLOBAL => CsvNameTable::Global,
+        VariableCode::GLOBALS => CsvNameTable::Globals,
+        _ => return None,
+    })
+}
+
+fn scalar_chara_str(chara: &CharacterData, code: VariableCode) -> Option<&str> {
+    match code {
+        VariableCode::NAME => Some(chara.name()),
+        VariableCode::CALLNAME => Some(chara.callname()),
+        VariableCode::NICKNAME => Some(chara.data_string[VariableCode::NICKNAME.slot_index()].as_deref().unwrap_or("")),
+        VariableCode::MASTERNAME => Some(chara.data_string[VariableCode::MASTERNAME.slot_index()].as_deref().unwrap_or("")),
+        _ => None,
+    }
+}
+
+fn read_indexed_var(code: VariableCode, chara: &CharacterData, vars: &VariableData, i: usize) -> Option<ExposedVal> {
+    let slot = code.slot_index();
+    match (code.is_chara(), code.is_str()) {
+        (true, false) => chara.data_integer_array.get(slot).and_then(|v| v.get(i)).copied().map(ExposedVal::Int),
+        (true, true) => chara.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned())),
+        (false, false) => vars.data_integer_array.get(slot).and_then(|v| v.get(i)).copied().map(ExposedVal::Int),
+        (false, true) => vars.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned())),
+    }
+}
+
+fn read_user_def_var(
+    code: VariableCode,
+    name: &str,
+    ignore_case: bool,
+    chara: &CharacterData,
+    vars: &VariableData,
+) -> Option<ExposedVal> {
+    let norm = |s: &str| crate::ident::normalize_key(s, ignore_case);
+    match (code, vars.user_def_storage.get(&norm(name))) {
+        (VariableCode::GLOBAL, Some(UserDefinedVarStorage::Int1D(v))) => v.first().copied().map(ExposedVal::Int),
+        (VariableCode::GLOBALS, Some(UserDefinedVarStorage::Str1D(v))) => {
+            v.first().map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned()))
+        }
+        (VariableCode::CFLAG | VariableCode::CSTR, _) => vars.user_def_chara_defs.iter()
+            .position(|def| norm(&def.name) == norm(name) && def.is_str == code.is_str())
+            .and_then(|slot| chara.user_def_vars.get(slot))
+            .and_then(|storage| match storage {
+                UserDefCharaArray::Int1D(v) => v.first().copied().map(ExposedVal::Int),
+                UserDefCharaArray::Str1D(v) => v.first().map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned())),
+                UserDefCharaArray::Int2D(v) => v.get(0, 0).copied().map(ExposedVal::Int),
+                UserDefCharaArray::Str2D(v) => v.get(0, 0).map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned())),
+            }),
+        _ => None,
+    }
+}
+
+fn resolve_explicit_index(constant: &ConstantData, code: VariableCode, name: &str) -> Option<usize> {
+    constant
+        .try_keyword_to_int(code, name, -1)
+        .or_else(|| name.parse().ok())
+        .and_then(|i| usize::try_from(i).ok())
+}
+
+fn collect_wildcard_indexed(
+    code: VariableCode,
+    constant: &ConstantData,
+    chara: &CharacterData,
+    vars: &VariableData,
+) -> Vec<(Option<usize>, String, ExposedVal)> {
+    let mut out = Vec::new();
+    if let Some(table) = csv_table_for_var(code) {
+        for (i, label) in constant.csv_name_list(table).iter().enumerate() {
+            let Some(label) = label.as_deref().filter(|s| !s.is_empty()) else { continue };
+            let Some(val) = read_indexed_var(code, chara, vars, i) else { continue };
+            let keep = match &val {
+                ExposedVal::Str(s) => !s.is_empty(),
+                ExposedVal::Int(n) => {
+                    if code == VariableCode::BASE {
+                        let max_v = chara.data_integer_array.get(VariableCode::MAXBASE.slot_index())
+                            .and_then(|v| v.get(i)).copied().unwrap_or(0);
+                        max_v > 0 || *n != 0
+                    } else {
+                        *n != 0
+                    }
+                }
+            };
+            if keep {
+                out.push((Some(i), label.to_owned(), val));
+            }
+        }
+    }
+    if matches!(code, VariableCode::CFLAG | VariableCode::CSTR) {
+        for (slot, def) in vars.user_def_chara_defs.iter().enumerate() {
+            if def.is_str != code.is_str() { continue; }
+            let Some(storage) = chara.user_def_vars.get(slot) else { continue };
+            let val = match storage {
+                UserDefCharaArray::Int1D(v) => v.first().copied().map(ExposedVal::Int),
+                UserDefCharaArray::Str1D(v) => v.first().map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned())),
+                UserDefCharaArray::Int2D(v) => v.get(0, 0).copied().map(ExposedVal::Int),
+                UserDefCharaArray::Str2D(v) => v.get(0, 0).map(|s| ExposedVal::Str(s.as_deref().unwrap_or("").to_owned())),
+            };
+            if let Some(val) = val && match &val {
+                ExposedVal::Str(s) => !s.is_empty(),
+                ExposedVal::Int(n) => *n != 0,
+            } {
+                out.push((None, def.name.clone(), val));
+            }
+        }
+    } else if matches!(code, VariableCode::GLOBAL | VariableCode::GLOBALS) {
+        for (def_name, storage) in &vars.user_def_storage {
+            match (code, storage) {
+                (VariableCode::GLOBAL, UserDefinedVarStorage::Int1D(v)) if v.first().copied().unwrap_or(0) != 0 => {
+                    out.push((None, def_name.clone(), ExposedVal::Int(v[0])));
+                }
+                (VariableCode::GLOBALS, UserDefinedVarStorage::Str1D(v))
+                    if v.first().and_then(|s| s.as_deref()).is_some_and(|s| !s.is_empty()) =>
+                {
+                    out.push((None, def_name.clone(), ExposedVal::Str(v[0].clone().unwrap_or_default())));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn chara_display_name(chara: &CharacterData) -> &str {
+    if !chara.callname().is_empty() { chara.callname() } else { chara.name() }
+}
+
+fn resolve_relation_target_name(constant: &ConstantData, vars: &VariableData, target_no: i64) -> String {
+    if let Some(ch) = vars.characters.iter().find(|c| c.no() == target_no) {
+        let name = chara_display_name(ch);
+        if !name.is_empty() { return name.to_owned(); }
+    }
+    if let Some(tmpl) = constant.get_character_template(target_no) {
+        let name = tmpl.callname.as_deref().filter(|s| !s.is_empty())
+            .or_else(|| tmpl.name.as_deref().filter(|s| !s.is_empty()));
+        if let Some(name) = name { return name.to_owned(); }
+    }
+    format!("No.{target_no}")
+}
+
+fn collect_relations(
+    name: &str,
+    chara_idx: usize,
+    chara: &CharacterData,
+    constant: &ConstantData,
+    vars: &VariableData,
+) -> Vec<(i64, String, i64)> {
+    let mut out = Vec::new();
+    let rel_arr = &chara.data_integer_array[VariableCode::RELATION.slot_index()];
+    if name == "*" {
+        for (idx, other) in vars.characters.iter().enumerate() {
+            if idx == chara_idx { continue; }
+            let target_no = other.no();
+            let Some(val) = usize::try_from(target_no).ok().and_then(|i| rel_arr.get(i).copied()) else { continue };
+            if val != 0 {
+                out.push((target_no, resolve_relation_target_name(constant, vars, target_no), val));
+            }
+        }
+    } else if let Some(target_no) = constant
+        .try_keyword_to_int(VariableCode::RELATION, name, -1)
+        .or_else(|| name.parse::<i64>().ok())
+        && let Some(val) = usize::try_from(target_no).ok().and_then(|i| rel_arr.get(i).copied())
+    {
+        out.push((target_no, resolve_relation_target_name(constant, vars, target_no), val));
+    }
+    out
+}
+
+fn push_brief_pair(brief: &mut String, label: &str, value: &str) {
+    let count = brief.chars().count();
+    if count >= 800 {
+        return;
+    }
+    let remaining = 800 - count;
+    brief.extend(" ".chars().chain(label.chars()).chain("=".chars()).chain(value.chars()).take(remaining));
+}
+
 pub fn format_chara_brief(constant: &ConstantData, vars: &VariableData, chara_id: i64) -> String {
     let Some(exposure) = &vars.llm_chara_exposure else { return String::new() };
     let Ok(index) = usize::try_from(chara_id) else { return String::new() };
-    let norm_var = |name: &str| crate::ident::normalize_key(name, exposure.ignore_case);
     let Some(chara) = vars.characters.get(index) else { return String::new() };
-    let mut brief: String = if chara.callname().is_empty() { chara.name() } else { chara.callname() }
-        .chars().take(800).collect();
+    let mut brief: String = chara_display_name(chara).chars().take(800).collect();
+
     for (table, name) in &exposure.allowed_vars {
-        if brief.chars().count() == 800 {
+        if brief.chars().count() >= 800 {
             break;
         }
         let Some(code) = VariableCode::from_name(table, true) else { continue };
-        let value = if matches!(code, VariableCode::NAME | VariableCode::CALLNAME) {
+        if matches!(code, VariableCode::NAME | VariableCode::CALLNAME) {
             continue;
-        } else if let Some(i) = constant.try_keyword_to_int(code, name, -1)
-            .or_else(|| name.parse().ok()).and_then(|i| usize::try_from(i).ok())
-        {
-            let slot = code.slot_index();
-            match (code.is_chara(), code.is_str()) {
-                (true, false) => chara.data_integer_array.get(slot).and_then(|v| v.get(i)).map(i64::to_string),
-                (true, true) => chara.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| s.as_deref().unwrap_or("").to_owned()),
-                (false, false) => vars.data_integer_array.get(slot).and_then(|v| v.get(i)).map(i64::to_string),
-                (false, true) => vars.data_string_array.get(slot).and_then(|v| v.get(i)).map(|s| s.as_deref().unwrap_or("").to_owned()),
+        }
+        if matches!(code, VariableCode::NICKNAME | VariableCode::MASTERNAME) {
+            if let Some(val) = scalar_chara_str(chara, code).filter(|s| !s.is_empty()) {
+                let label = if code == VariableCode::NICKNAME { "NICKNAME" } else { "MASTERNAME" };
+                push_brief_pair(&mut brief, label, val);
             }
+            continue;
+        }
+        if code == VariableCode::RELATION {
+            for (_, target_name, val) in collect_relations(name, index, chara, constant, vars) {
+                push_brief_pair(&mut brief, &target_name, &format!("{val}%"));
+            }
+            continue;
+        }
+        if name == "*" {
+            for (_, label, val) in collect_wildcard_indexed(code, constant, chara, vars) {
+                let text = match val { ExposedVal::Int(n) => n.to_string(), ExposedVal::Str(s) => s };
+                push_brief_pair(&mut brief, &label, &text);
+            }
+            continue;
+        }
+        let val = if let Some(i) = resolve_explicit_index(constant, code, name) {
+            read_indexed_var(code, chara, vars, i)
         } else {
-            match (code, vars.user_def_storage.get(&norm_var(name))) {
-                (VariableCode::GLOBAL, Some(UserDefinedVarStorage::Int1D(v))) => v.first().map(i64::to_string),
-                (VariableCode::GLOBALS, Some(UserDefinedVarStorage::Str1D(v))) => v.first().map(|s| s.as_deref().unwrap_or("").to_owned()),
-                (VariableCode::CFLAG | VariableCode::CSTR, _) => vars.user_def_chara_defs.iter()
-                    .position(|def| norm_var(&def.name) == norm_var(name) && def.is_str == code.is_str())
-                    .and_then(|slot| chara.user_def_vars.get(slot))
-                    .and_then(|storage| match storage {
-                        UserDefCharaArray::Int1D(v) => v.first().map(i64::to_string),
-                        UserDefCharaArray::Str1D(v) => v.first().map(|s| s.as_deref().unwrap_or("").to_owned()),
-                        UserDefCharaArray::Int2D(v) => v.get(0, 0).map(i64::to_string),
-                        UserDefCharaArray::Str2D(v) => v.get(0, 0).map(|s| s.as_deref().unwrap_or("").to_owned()),
-                    }),
-                _ => None,
-            }
+            read_user_def_var(code, name, exposure.ignore_case, chara, vars)
         };
-        if let Some(value) = value {
-            let remaining = 800 - brief.chars().count();
-            brief.extend(" ".chars().chain(name.chars()).chain("=".chars()).chain(value.chars()).take(remaining));
+        if let Some(val) = val {
+            let text = match val { ExposedVal::Int(n) => n.to_string(), ExposedVal::Str(s) => s };
+            push_brief_pair(&mut brief, name, &text);
         }
     }
     brief
+}
+
+/// Formats exposed CSV character settings, parameters, talents, and relations for LLM prompts.
+pub fn format_chara_profile(
+    constant: &ConstantData,
+    vars: &VariableData,
+    chara_id: i64,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let Some(exposure) = &vars.llm_chara_exposure else { return String::new() };
+    let Ok(index) = usize::try_from(chara_id) else { return String::new() };
+    let Some(chara) = vars.characters.get(index) else { return String::new() };
+
+    let max_chars = max_chars.min(8000);
+    let norm = |s: &str| crate::ident::normalize_key(s, exposure.ignore_case);
+    let expose_nickname = exposure.allowed_vars.iter().any(|(t, _)| t.eq_ignore_ascii_case("NICKNAME"));
+    let expose_mastername = exposure.allowed_vars.iter().any(|(t, _)| t.eq_ignore_ascii_case("MASTERNAME"));
+    let has_base_expose = exposure.allowed_vars.iter().any(|(t, _)| t.eq_ignore_ascii_case("BASE"));
+
+    let mut header = match (chara.name(), chara.callname()) {
+        (n, c) if !n.is_empty() && !c.is_empty() && n != c => format!("名前: {n}（呼び名: {c}）"),
+        (_, c) if !c.is_empty() => format!("名前: {c}"),
+        (n, _) if !n.is_empty() => format!("名前: {n}"),
+        _ => String::new(),
+    };
+    if expose_nickname && let Some(nick) = scalar_chara_str(chara, VariableCode::NICKNAME).filter(|s| !s.is_empty()) {
+        if !header.is_empty() { header.push_str(" / "); }
+        header.push_str(&format!("あだ名: {nick}"));
+    }
+    if expose_mastername && let Some(master) = scalar_chara_str(chara, VariableCode::MASTERNAME).filter(|s| !s.is_empty()) {
+        if !header.is_empty() { header.push_str(" / "); }
+        header.push_str(&format!("プレイヤーの呼び方: {master}"));
+    }
+
+    let mut seen_settings: HashSet<(VariableCode, String)> = HashSet::new();
+    let mut settings: Vec<String> = Vec::new();
+    let mut seen_params: HashSet<(VariableCode, String)> = HashSet::new();
+    let mut params: Vec<String> = Vec::new();
+    let mut paired_base_indices: HashSet<usize> = HashSet::new();
+    let mut seen_talents: HashSet<String> = HashSet::new();
+    let mut talents: Vec<String> = Vec::new();
+    let mut seen_relations: HashSet<i64> = HashSet::new();
+    let mut relations: Vec<String> = Vec::new();
+
+    for (table, name) in &exposure.allowed_vars {
+        let Some(code) = VariableCode::from_name(table, true) else { continue };
+        if matches!(code, VariableCode::NAME | VariableCode::CALLNAME | VariableCode::NICKNAME | VariableCode::MASTERNAME) {
+            continue;
+        }
+        if code == VariableCode::RELATION {
+            for (target_no, target_name, val) in collect_relations(name, index, chara, constant, vars) {
+                if seen_relations.insert(target_no) {
+                    relations.push(format!("{target_name}={val}%"));
+                }
+            }
+            continue;
+        }
+
+        let items: Vec<(Option<usize>, String, ExposedVal)> = if name == "*" {
+            collect_wildcard_indexed(code, constant, chara, vars)
+        } else if let Some(i) = resolve_explicit_index(constant, code, name) {
+            let label = csv_table_for_var(code)
+                .and_then(|t| constant.csv_name_list(t).get(i).and_then(|s| s.as_deref()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name)
+                .to_owned();
+            read_indexed_var(code, chara, vars, i).map(|v| vec![(Some(i), label, v)]).unwrap_or_default()
+        } else {
+            read_user_def_var(code, name, exposure.ignore_case, chara, vars)
+                .into_iter().map(|v| (None, name.clone(), v)).collect()
+        };
+
+        for (opt_idx, label, val) in items {
+            if matches!(code, VariableCode::CSTR | VariableCode::STR | VariableCode::TSTR | VariableCode::SAVESTR | VariableCode::GLOBALS) {
+                if let ExposedVal::Str(s) = val && !s.is_empty() && seen_settings.insert((code, norm(&label))) {
+                    settings.push(format!("- {label}: {s}"));
+                }
+            } else if code == VariableCode::TALENT {
+                if let ExposedVal::Int(n) = val && n != 0 && seen_talents.insert(norm(&label)) {
+                    talents.push(if n == 1 { label } else { format!("{label}({n})") });
+                }
+            } else if let ExposedVal::Int(n) = val {
+                if code == VariableCode::BASE {
+                    if let Some(i) = opt_idx {
+                        let max_v = chara.data_integer_array.get(VariableCode::MAXBASE.slot_index())
+                            .and_then(|v| v.get(i)).copied().unwrap_or(0);
+                        paired_base_indices.insert(i);
+                        if seen_params.insert((VariableCode::BASE, norm(&label))) {
+                            if max_v > 0 {
+                                params.push(format!("{label}={n}/{max_v}"));
+                            } else {
+                                params.push(format!("{label}={n}"));
+                            }
+                        }
+                    } else if seen_params.insert((VariableCode::BASE, norm(&label))) {
+                        params.push(format!("{label}={n}"));
+                    }
+                } else if code == VariableCode::MAXBASE {
+                    if opt_idx.is_some_and(|i| paired_base_indices.contains(&i) || (has_base_expose && exposure.allowed_vars.iter().any(|(t, bn)| t.eq_ignore_ascii_case("BASE") && (bn == "*" || resolve_explicit_index(constant, VariableCode::BASE, bn) == Some(i))))) {
+                        continue;
+                    }
+                    if seen_params.insert((VariableCode::MAXBASE, norm(&label))) {
+                        params.push(format!("MAX{label}={n}"));
+                    }
+                } else if seen_params.insert((code, norm(&label))) {
+                    params.push(format!("{label}={n}"));
+                }
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    if !header.is_empty() { sections.push(header); }
+    if !settings.is_empty() { sections.push(format!("【設定・背景】\n{}", settings.join("\n"))); }
+    if !params.is_empty() { sections.push(format!("【パラメーター】\n{}", params.join(", "))); }
+    if !talents.is_empty() { sections.push(format!("【素質】\n{}", talents.join("、"))); }
+    if !relations.is_empty() { sections.push(format!("【他キャラとの相性】\n{}", relations.join("、"))); }
+    sections.join("\n").chars().take(max_chars).collect()
 }
 
 pub fn eval(
@@ -621,9 +955,27 @@ pub fn eval(
             let thread = arg_str(args, 0, ctx)?;
             Ok(Value::Int(ctx.console.llm_history_count(&thread)))
         }
+        BuiltinMethodId::LlmMemCount => {
+            let scope = match args.first().and_then(Option::as_ref) {
+                Some(expr) => eval_str(expr, ctx)?,
+                None => String::new(),
+            };
+            Ok(Value::Int(ctx.console.llm_mem_count(&scope)))
+        }
         BuiltinMethodId::LlmCharaBrief => {
             let chara_id = arg_int(args, 0, ctx)?;
             Ok(Value::Str(format_chara_brief(ctx.constant, ctx.vars, chara_id)))
+        }
+        BuiltinMethodId::LlmCharaProfile => {
+            let chara_id = arg_int(args, 0, ctx)?;
+            let max_chars = match args.get(1).and_then(Option::as_ref) {
+                Some(expr) => {
+                    let n = eval_int(expr, ctx)?;
+                    if n <= 0 { 2400 } else { usize::try_from(n).unwrap_or(8000).min(8000) }
+                }
+                None => 2400,
+            };
+            Ok(Value::Str(format_chara_profile(ctx.constant, ctx.vars, chara_id, max_chars)))
         }
         BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonBool => {
             let field = arg_str(args, 0, ctx)?;

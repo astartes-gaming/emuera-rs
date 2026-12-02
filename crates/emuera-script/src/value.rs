@@ -99,6 +99,9 @@ pub trait ConsoleQuery {
     fn llm_history_count(&self, _thread: &str) -> i64 {
         0
     }
+    fn llm_mem_count(&self, _scope: &str) -> i64 {
+        0
+    }
     fn llm_last_error(&self) -> String {
         String::new()
     }

@@ -1,253 +1,551 @@
 ﻿;=====================================================================
-; 灯との会話
+; 会話・行動・複数キャラ掛け合い・チュートリアル（TALK.ERB）
 ;=====================================================================
 
 ;---------------------------------------------------------------------
-; [101] 自由会話：プレイヤーの自由入力に LLM_JSON で返答する
-;   - LLM_MEM_SEARCH で関連する思い出を探し、プロンプトに添える
-;   - 返答・気分・好感度の変化・覚えておくべきことを JSON で受け取る
-;   - 覚えておくべきことは LLM_MEM_ADD で長期記憶に保存する
+; [100] 話す相手を変える（CSV 登録されたキャラクターを動的に一覧表示）
+;---------------------------------------------------------------------
+@話相手選択
+#DIM 選択
+DRAWLINE
+PRINTL 誰に声をかけますか？
+FOR LOCAL, 1, CHARANUM
+	PRINTFORML [{LOCAL}] %NAME:LOCAL%（%CALLNAME:LOCAL%）　— %CSTR:LOCAL:肩書%　[関係：%CSTR:LOCAL:関係% / 好感度：{CFLAG:LOCAL:好感度}]
+NEXT
+PRINTL [99] やめる
+INPUT
+選択 = RESULT
+IF 選択 < 1 || 選択 >= CHARANUM
+	RETURN 0
+ENDIF
+TARGET = 選択
+DRAWLINE
+IF CFLAG:TARGET:会話回数 == 0
+	CALL キャラ台詞(TARGET, CSTR:TARGET:初期挨拶, CSTR:TARGET:気分)
+ELSE
+	CALL キャラ台詞(TARGET, CSTR:TARGET:再来店挨拶, CSTR:TARGET:気分)
+ENDIF
+WAIT
+
+;---------------------------------------------------------------------
+; [101] 自由会話：LLM_MEM_SEARCH ＋ LLM_JSON ＋ スレッド置換（LLM_HISTORY_POP/ADD）
 ;---------------------------------------------------------------------
 @自由会話
-#DIMS 発言
+#DIMS 発話
 #DIMS 思い出
 #DIMS 指示
-#DIMS 返答
-#DIMS 新しい気分
-#DIMS 覚えること
-#DIM 変化
+#DIMS 返答文
+#DIMS 新気分
+#DIMS 覚える文
+#DIM 変_好感
+#DIM 変_信頼
+#DIM 変_緊張
+#DIM 変_気力
 #DIM 件数
-PRINTFORML %CALLNAME:灯%に何を話しかけますか？（何も入力せずに Enter で戻る）
+
+PRINTFORML %CALLNAME:TARGET%に何を話しかけますか？（空欄＋Enter で戻る）
 INPUTS
-発言 '= RESULTS
-SIF 発言 == ""
+発話 '= RESULTS
+SIF 発話 == ""
 	RETURN 0
-PRINTFORML あなた「%発言%」
+PRINTFORML あなた「%発話%」
 
 IF !LLM_READY()
-	CALL オフライン返答
+	CALL オフライン返答(TARGET)
 	RETURN 0
 ENDIF
 
-; 関連する思い出を最大3件検索（キーが "akari:" で始まるものだけ）
-LLM_MEM_SEARCH 発言, 3, 思い出キー
-件数 = MAX(RESULT, 0)
-FOR LOCAL, 0, 件数
-	思い出 += "・" + RESULTS:LOCAL + " "
-NEXT
-SIF 件数 > 0
-	PRINTFORML （%CALLNAME:灯%は何かを思い出したようだ…）
+; このキャラ個人の記憶（例 "chara1:"）と店共通記憶（"cafe:"）の両方を検索
+CALL 関連思い出検索(TARGET, 発話)
+思い出 '= RESULTS
+SIF 思い出 != ""
+	PRINTFORML （%CALLNAME:TARGET%はこれまでの出来事を思い出しているようだ…）
 
-指示 '= "客が灯に話しかけた。客の発言は次の通り：「" + 発言 + "」 灯として自然に返答し、そのときの気分、好感度の変化(-2〜3)、この会話で灯が覚えておくべきことがあるか(remember)と、その内容(memory、灯の視点で短く)を返して。"
-LLM_JSON 指示, 会話スキーマ, 灯の設定(思い出), 400
+指示 '= "客が話しかけてきた。客の発言：『" + 発話 + "』。現在のパラメーター・口調ルールに沿って返答し、気分・パラメーター変動・覚えておくべきことがあるか(remember/memory、あなたの視点で短く)を JSON で返せ。"
+LLM_JSON 指示, 会話スキーマ, キャラシステムプロンプト(TARGET, 思い出, 1), 450, , スレッド名(TARGET)
 IF RESULT != 0
-	CALL AI失敗表示(RESULT)
+	CALL AI失敗表示(TARGET, RESULT)
 	RETURN 0
 ENDIF
 
-返答 '= LLM_JSON_STR("reply", "……")
-新しい気分 '= LLM_JSON_STR("mood", "calm")
-変化 = LLM_JSON_INT("affection_delta", 0)
-CALL 灯の台詞(返答, 新しい気分)
-CALL 好感度変化(変化)
-CSTR:灯:気分 '= 新しい気分
-CFLAG:灯:会話回数 += 1
-CALL 記録に追加(@"客「%発言%」灯「%返答%」")
+返答文 '= LLM_JSON_STR("reply", "……")
+新気分 '= LLM_JSON_STR("mood", "calm")
+変_好感 = LLM_JSON_INT("affection_delta", 0)
+変_信頼 = LLM_JSON_INT("trust_delta", 0)
+変_緊張 = LLM_JSON_INT("tension_delta", 0)
+変_気力 = LLM_JSON_INT("energy_delta", -2)
+
+; LLM_JSON が会話スレッド末尾に追加した「JSON指示＋生JSON応答」の 2 発言を取り消し、
+; 後続の会話（[102] 等）でも読みやすい純粋な（客の言葉／キャラの台詞）に差し替える。
+LLM_HISTORY_POP スレッド名(TARGET), 2
+LLM_HISTORY_ADD スレッド名(TARGET), "user", 発話
+LLM_HISTORY_ADD スレッド名(TARGET), "assistant", 返答文
+
+CALL キャラ台詞(TARGET, 返答文, 新気分)
+CSTR:TARGET:気分 '= 新気分
+CFLAG:TARGET:会話回数 += 1
+CALL パラメーター変動(TARGET, 変_好感, 変_信頼, 変_緊張, 0, 変_気力)
+CALL 記録に追加(@"【対 %CALLNAME:TARGET%】客「%発話%」 %CALLNAME:TARGET%「%返答文%」")
 
 IF LLM_JSON_BOOL("remember")
-	覚えること '= LLM_JSON_STR("memory", "")
-	IF 覚えること != ""
+	覚える文 '= LLM_JSON_STR("memory", "")
+	IF 覚える文 != ""
 		思い出番号 += 1
-		LLM_MEM_ADD @"%思い出キー%{思い出番号}", @"{DAY}日目: %覚えること%", 3
+		LLM_MEM_ADD @"%キャラ記憶キー(TARGET)%{思い出番号}", @"{DAY}日目: %覚える文%", 3
 		SETCOLOR 0x909090
-		PRINTFORML （%CALLNAME:灯%はこのことを覚えたようだ：%覚えること%）
+		PRINTFORML （%CALLNAME:TARGET%の記憶に保存：%覚える文%）
 		RESETCOLOR
 	ENDIF
 ENDIF
 WAIT
 
 ;---------------------------------------------------------------------
-; [102] 話題をふる：選んだ話題について LLM_STREAM で返答を流す
+; [102] 話題をふる：CSV の固有話題 ＋ LLM_STREAM ＋ キャラ別スレッド
 ;---------------------------------------------------------------------
 @話題会話
 #DIMS 話題, 5
 #DIMS 指示
-話題:0 = コーヒーのこだわり
-話題:1 = 看板猫のこむぎ
-話題:2 = 商店街のうわさ話
-話題:3 = 店を継いだおばあちゃんのこと
-話題:4 = 最近ちょっと困っていること
-PRINTL どんな話題をふりますか？
+#DIM 選択
+
+話題:0 '= CSTR:TARGET:固有話題1
+話題:1 '= CSTR:TARGET:固有話題2
+話題:2 '= CSTR:TARGET:固有話題3
+話題:3 = 商店街の最近の出来事
+話題:4 = 疲れていないか気遣う
+
+PRINTFORML %CALLNAME:TARGET%にどんな話題をふりますか？
 FOR LOCAL, 0, 5
-	PRINTFORML [{LOCAL}] %話題:LOCAL%
+	SIF 話題:LOCAL != ""
+		PRINTFORML [{LOCAL}] %話題:LOCAL%
 NEXT
 PRINTL [9] やめる
 INPUT
-SIF RESULT < 0 || RESULT > 4
+選択 = RESULT
+SIF 選択 < 0 || 選択 > 4 || 話題:選択 == ""
 	RETURN 0
-LOCAL = RESULT
-PRINTFORML あなたは「%話題:LOCAL%」について聞いてみた。
+PRINTFORML あなたは「%話題:選択%」について話をふってみた。
 
 IF !LLM_READY()
-	CALL オフライン返答
+	CALL オフライン返答(TARGET)
 	RETURN 0
 ENDIF
 
-指示 '= "客が「" + 話題:LOCAL + "」について話をふってきた。灯として、その話題について2〜4文で楽しそうに話して。台詞の本文だけを書き、鉤括弧や名前は付けないこと。"
-; 名前を表示してから、返答を受信した端からストリーミング表示する
-HTML_PRINT @"<font color='#FFB0C8'>%LLM_ESCAPE_HTML(CALLNAME:灯)%</font>："
-LLM_STREAM 指示, 灯の設定(""), 300
+指示 '= "客が『" + 話題:選択 + "』について話をふってきた。現在の関係・口調ルールを踏まえて、2〜4文で自然に話して。台詞の本文だけを書くこと。"
+HTML_PRINT @"<font color='%キャラ色(TARGET)%'>%LLM_ESCAPE_HTML(CALLNAME:TARGET)%</font>："
+LLM_STREAM 指示, キャラシステムプロンプト(TARGET, "", 0), 320, , スレッド名(TARGET)
 IF RESULT != 0
-	CALL AI失敗表示(RESULT)
+	CALL AI失敗表示(TARGET, RESULT)
 	RETURN 0
 ENDIF
-CALL 記録に追加(@"客が「%話題:LOCAL%」の話をふった。灯「%RESULTS%」")
-CALL 好感度変化(1)
-CFLAG:灯:会話回数 += 1
+CALL 記録に追加(@"【話題:%CALLNAME:TARGET%】「%話題:選択%」→「%RESULTS%」")
+CFLAG:TARGET:会話回数 += 1
+CALL パラメーター変動(TARGET, 1, 1, -3, 0, -3)
 WAIT
 
 ;---------------------------------------------------------------------
-; [103] 思い出話：LLM_MEM_SEARCH で思い出を探し、LLM_CHAT で語ってもらう
+; [103] 行動・差し入れ：パラメーターと素質が応答を変えるデモ
 ;---------------------------------------------------------------------
-@思い出話
-#DIMS 話題
-#DIMS 思い出
-#DIMS 指示
-#DIM 件数
-PRINTL どんな思い出について聞きますか？（例：好きなもの、初めて会った日。空欄なら「楽しかったこと」）
-INPUTS
-話題 '= RESULTS
-SIF 話題 == ""
-	話題 = 楽しかったこと
+@行動メニュー
+#DIM 選択
+#DIMS 行動説明
+#DIMS 反応
 
-IF !LLM_READY()
-	CALL 灯の台詞("ごめんなさい、今日はちょっと……思い出せないみたいです", "shy")
-	PRINTL （思い出話には LLM 接続が必要です）
+PRINTFORML %CALLNAME:TARGET%に対してどう接しますか？
+PRINTL [0] 温かいコーヒーを注文して一口褒める
+PRINTL [1] クリームたっぷりの甘いケーキを差し入れる
+PRINTL [2] 店や作業の手伝いを申し出る
+PRINTL [3] 季節の花や古い文庫本の話題で褒める
+PRINTL [4] わざとそっけない冷たい態度をとる（悪化・疎遠の変化をテスト）
+PRINTL [9] やめる
+INPUT
+選択 = RESULT
+SIF 選択 < 0 || 選択 > 4
+	RETURN 0
+
+SELECTCASE 選択
+	CASE 0
+		行動説明 = あなたが注文したコーヒーを一口飲み、香りや味を静かに褒めた。
+		IF TALENT:TARGET:コーヒー通
+			CALL パラメーター変動(TARGET, 3, 2, -5, 0, -2)
+		ELSE
+			CALL パラメーター変動(TARGET, 1, 1, -2, 0, -1)
+		ENDIF
+	CASE 1
+		行動説明 = あなたがクリームたっぷりの甘いケーキを「よかったらどうぞ」と差し入れた。
+		IF TALENT:TARGET:隠れ甘党
+			PRINTFORML （%CALLNAME:TARGET%の目がほんの一瞬だけケーキに釘付けになった……！）
+			CALL パラメーター変動(TARGET, 5, 3, -6, 10, 15)
+		ELSE
+			CALL パラメーター変動(TARGET, 3, 2, -4, 10, 12)
+		ENDIF
+	CASE 2
+		行動説明 = あなたが「何か手伝おうか」と気遣って手を差し伸べた。
+		IF TALENT:TARGET:努力家 || TALENT:TARGET:世話焼き
+			CALL パラメーター変動(TARGET, 2, 4, -4, -3, -2)
+		ELSE
+			CALL パラメーター変動(TARGET, 1, 3, -3, 0, -2)
+		ENDIF
+	CASE 3
+		行動説明 = あなたが季節の花や古い文庫本の話を穏やかに振って感心したように聞いた。
+		IF TALENT:TARGET:読書家 || TALENT:TARGET:花好き
+			CALL パラメーター変動(TARGET, 4, 3, -6, 0, 5)
+		ELSE
+			CALL パラメーター変動(TARGET, 2, 1, -3, 0, 0)
+		ENDIF
+	CASE 4
+		行動説明 = あなたが目を合わせず、用件だけ吐き捨てるような冷たくそっけない態度をとった。
+		CALL パラメーター変動(TARGET, -8, -5, 15, 0, -5)
+ENDSELECT
+
+CFLAG:TARGET:会話回数 += 1
+IF LLM_READY()
+	LLM_CHAT 行動説明 + " 変動したばかりの今のパラメーターと口調ルールに沿って、今の正直な反応を1〜2文の台詞だけで返せ。", キャラシステムプロンプト(TARGET, "", 0), 220, , スレッド名(TARGET)
+	IF RESULT == 0
+		反応 '= RESULTS
+		CALL キャラ台詞(TARGET, 反応, CSTR:TARGET:気分)
+		CALL 記録に追加(@"【行動:%CALLNAME:TARGET%】%行動説明% %CALLNAME:TARGET%「%反応%」")
+	ELSE
+		CALL AI失敗表示(TARGET, RESULT)
+	ENDIF
+ELSE
+	CALL オフライン反応(TARGET, 選択)
+ENDIF
+WAIT
+
+;---------------------------------------------------------------------
+; [104] みんなの掛け合い（複数キャラクター間の会話＋RELATION 反映）
+;---------------------------------------------------------------------
+@掛け合い会話
+#DIM 相手A
+#DIM 相手B
+#DIM 相性AB
+#DIM 相性BA
+#DIM 番号A
+#DIM 番号B
+#DIMS 議題選択, 4
+#DIMS 議題
+#DIMS 台詞A
+#DIMS 台詞B
+#DIMS 指示A
+#DIMS 指示B
+#DIM 選択
+
+PRINTL 掛け合いをする【1人目】を選んでください：
+FOR LOCAL, 1, CHARANUM
+	PRINTFORML [{LOCAL}] %CALLNAME:LOCAL%（%CSTR:LOCAL:肩書%）
+NEXT
+PRINTL [99] やめる
+INPUT
+相手A = RESULT
+SIF 相手A < 1 || 相手A >= CHARANUM
+	RETURN 0
+
+PRINTFORML 掛け合いをする【2人目】を選んでください（1人目：%CALLNAME:相手A%）：
+FOR LOCAL, 1, CHARANUM
+	SIF LOCAL == 相手A
+		CONTINUE
+	PRINTFORML [{LOCAL}] %CALLNAME:LOCAL%（%CSTR:LOCAL:肩書%）
+NEXT
+PRINTL [99] やめる
+INPUT
+相手B = RESULT
+IF 相手B < 1 || 相手B >= CHARANUM || 相手B == 相手A
+	PRINTL 正しい相手が選ばれませんでした。
 	WAIT
 	RETURN 0
 ENDIF
 
-LLM_MEM_SEARCH 話題, 3, 思い出キー
+番号A = NO:相手A
+番号B = NO:相手B
+相性AB = RELATION:相手A:番号B
+相性BA = RELATION:相手B:番号A
+
+議題選択:0 = 今日の喫茶ひだまりの雰囲気と新メニューについて
+議題選択:1 = さっき店に来たお客さん（あなた）の印象について
+議題選択:2 = 商店街の最近の出来事について
+議題選択:3 = 実は疲れているのではと互いを気遣う会話
+
+PRINTL どんな話題で二人に話してもらいますか？
+FOR LOCAL, 0, 4
+	PRINTFORML [{LOCAL}] %議題選択:LOCAL%
+NEXT
+INPUT
+選択 = LIMIT(RESULT, 0, 3)
+議題 '= 議題選択:選択
+
+DRAWLINE
+PRINTFORML ―― %CALLNAME:相手A% × %CALLNAME:相手B% の掛け合い（相性：%CALLNAME:相手A%→%CALLNAME:相手B%={相性AB}\% ／ %CALLNAME:相手B%→%CALLNAME:相手A%={相性BA}\%）――
+PRINTL
+
+IF LLM_READY()
+	指示A '= @"あなたは%CALLNAME:相手A%として、同じ店内にいる「%NAME:相手B%（%CALLNAME:相手B%、あなたからの相性={相性AB}\%）」に向けて、『%議題%』について自然に1〜2文で話しかけよ。台詞本文のみ。"
+	LLM_CHAT 指示A, キャラシステムプロンプト(相手A, "", 0), 200
+	IF RESULT != 0
+		CALL AI失敗表示(相手A, RESULT)
+		WAIT
+		RETURN 0
+	ENDIF
+	台詞A '= RESULTS
+	CALL キャラ台詞(相手A, 台詞A, CSTR:相手A:気分)
+
+	指示B '= @"あなたは%CALLNAME:相手B%として、今「%CALLNAME:相手A%（あなたからの相性={相性BA}\%）」が言った次の台詞に返事せよ。%CALLNAME:相手A%の台詞：「%台詞A%」。現在の自分設定・口調ルールに沿って1〜2文の台詞本文のみで返せ。"
+	LLM_CHAT 指示B, キャラシステムプロンプト(相手B, "", 0), 200
+	IF RESULT != 0
+		CALL AI失敗表示(相手B, RESULT)
+		WAIT
+		RETURN 0
+	ENDIF
+	台詞B '= RESULTS
+	CALL キャラ台詞(相手B, 台詞B, CSTR:相手B:気分)
+
+	思い出番号 += 1
+	LLM_MEM_ADD @"%店記憶キー%{思い出番号}", @"{DAY}日目: %CALLNAME:相手A%と%CALLNAME:相手B%が「%議題%」を話した（%CALLNAME:相手A%「%SUBSTRINGU(台詞A, 0, 30)%」 %CALLNAME:相手B%「%SUBSTRINGU(台詞B, 0, 30)%」）", 2
+ELSE
+	台詞A '= @"……ところで%CALLNAME:相手B%さん、%議題%なんだけどさ。（オフライン簡易台詞）"
+	台詞B '= @"ええ、%CALLNAME:相手A%さん。ちょうど私も同じことを考えていたところなの。（オフライン簡易台詞）"
+	CALL キャラ台詞(相手A, 台詞A, CSTR:相手A:気分)
+	CALL キャラ台詞(相手B, 台詞B, CSTR:相手B:気分)
+ENDIF
+
+CALL 記録に追加(@"【掛け合い】%CALLNAME:相手A%「%台詞A%」 / %CALLNAME:相手B%「%台詞B%」")
+CALL パラメーター変動(相手A, 1, 1, -2, 0, -2)
+CALL パラメーター変動(相手B, 1, 1, -2, 0, -2)
+WAIT
+
+;---------------------------------------------------------------------
+; [105] 思い出話：キャラ個人記憶 / 店共通記憶の検索と語らい
+;---------------------------------------------------------------------
+@思い出話
+#DIMS 検索範囲
+#DIMS 検索語
+#DIMS 思い出
+#DIMS 指示
+#DIM 件数
+#DIM 選択
+
+PRINTL どちらの思い出を振り返りますか？
+PRINTFORML [0] %CALLNAME:TARGET%個人の記憶（{LLM_MEM_COUNT(キャラ記憶キー(TARGET))}件）
+PRINTFORML [1] 喫茶ひだまり全体の記憶（{LLM_MEM_COUNT(店記憶キー)}件）
+PRINTL [9] やめる
+INPUT
+選択 = RESULT
+IF 選択 == 0
+	検索範囲 '= キャラ記憶キー(TARGET)
+ELSEIF 選択 == 1
+	検索範囲 '= 店記憶キー
+ELSE
+	RETURN 0
+ENDIF
+
+PRINTL どんな思い出について聞きますか？（空欄＋Enter なら「最近あったこと」）
+INPUTS
+検索語 '= RESULTS
+SIF 検索語 == ""
+	検索語 = 最近あったこと
+
+IF !LLM_READY()
+	CALL キャラ台詞(TARGET, "ごめん、今はうまく思い出せないみたい……（思い出話には LLM 接続が必要です）", "shy")
+	WAIT
+	RETURN 0
+ENDIF
+
+LLM_MEM_SEARCH 検索語, 4, 検索範囲
 IF RESULT < 0
-	CALL AI失敗表示(-RESULT)
+	CALL AI失敗表示(TARGET, -RESULT)
+	WAIT
 	RETURN 0
 ENDIF
 件数 = RESULT
 IF 件数 == 0
-	CALL 灯の台詞("えっと……まだ、あなたとの思い出があんまりなくて。これからたくさん作りましょうね", "shy")
-	PRINTL （まずは [101] で話しかけて、灯に色々なことを覚えてもらいましょう）
+	CALL キャラ台詞(TARGET, "まだその話題に当てはまる記録が残っていないみたい。これからもっとお話ししましょう", "calm")
+	PRINTL （[101] で会話するか [104] で掛け合いをすると記憶が溜まります）
 	WAIT
 	RETURN 0
 ENDIF
+
+思い出 =
 SETCOLOR 0x909090
-PRINTFORML （見つかった思い出：{件数}件）
+PRINTFORML （見つかった記憶：{件数}件）
 FOR LOCAL, 0, 件数
 	PRINTFORML 　・%RESULTS:LOCAL%
 	思い出 += "・" + RESULTS:LOCAL + " "
 NEXT
 RESETCOLOR
 
-指示 '= "客から「" + 話題 + "」について聞かれた。次の思い出をもとに、懐かしそうに2〜3文で語って。思い出に無いことは作らないこと。思い出：" + 思い出
-LLM_CHAT 指示, 灯の設定(""), 300
+指示 '= "客から『" + 検索語 + "』にまつわる思い出を聞かれた。次の記録をもとに、今の関係と口調で2〜3文ほど懐かしそうに語って。記録に無いことは捏造しないこと。記憶：" + 思い出
+LLM_CHAT 指示, キャラシステムプロンプト(TARGET, "", 0), 300
 IF RESULT != 0
-	CALL AI失敗表示(RESULT)
-	RETURN 0
-ENDIF
-CALL 灯の台詞(RESULTS, "happy")
-CALL 好感度変化(1)
-WAIT
-
-;---------------------------------------------------------------------
-; [104] 灯のプロフィール：LLM_CHARA_BRIEF が LLM に渡す内容を見せる
-;---------------------------------------------------------------------
-@灯のプロフィール
-#DIMS 要約
-要約 '= LLM_CHARA_BRIEF(灯)
-DRAWLINE
-PRINTFORML %NAME:灯%（%CALLNAME:灯%）　喫茶ひだまりの二代目店主。19歳。
-PRINTL 祖母から店を継いだばかり。看板猫のこむぎと二人（一人と一匹）で店を切り盛りしている。
-PRINTL
-PRINTL 【LLM に渡しているキャラ情報】LLM_CHARA_BRIEF(灯) の値：
-SETCOLOR 0x90EE90
-PRINTFORML 　%要約%
-RESETCOLOR
-PRINTL 　※ 00_LLM.ERH の #LLM_EXPOSE に書いた変数だけが含まれます（それ以外は LLM に渡りません）。
-DRAWLINE
-IF LLM_READY()
-	LLM_CHAT "今のあなた（灯）の気持ちを、心の中のひとりごととして1文だけ書いて。鉤括弧は付けないこと。", 灯の設定(""), 120
-	IF RESULT == 0
-		SETCOLOR 0xC0C0FF
-		PRINTFORML （%CALLNAME:灯%の心の声：%RESULTS%）
-		RESETCOLOR
-	ELSE
-		CALL AI失敗表示(RESULT)
-	ENDIF
-ENDIF
-WAIT
-
-;---------------------------------------------------------------------
-; [106] 一日の終わり：今日の会話から LLM_STREAM で灯の日記を書く
-;---------------------------------------------------------------------
-@一日の終わり
-#DIMS 指示
-#DIMS 日記
-DRAWLINE
-PRINTFORML 閉店の時間だ。%CALLNAME:灯%に見送られて、あなたは店を出た。
-PRINTL
-PRINTFORML ―― その夜、%CALLNAME:灯%の日記 ――
-SETCOLOR 0xF5DEB3
-IF LLM_READY()
-	IF 今日の記録 == ""
-		指示 '= "今日は特に客と話さなかった。灯として、今日の店の様子を日記に2文で書いて。日付や見出しは書かないこと。"
-	ELSE
-		指示 '= "今日の客との会話を振り返って、灯として日記を3文程度で書いて。日付や見出しは書かないこと。今日の会話：" + 今日の記録
-	ENDIF
-	LLM_STREAM 指示, 灯の設定(""), 300
-	日記 '= RESULTS
-	SIF RESULT != 0
-		CALL AI失敗表示(RESULT)
-ELSE
-	IF CFLAG:灯:会話回数 > 0
-		PRINTL 今日もお客さんとお話しできた。明日も来てくれるといいな。
-	ELSE
-		PRINTL 今日は静かな一日だった。こむぎがずっと窓際で寝ていた。
-	ENDIF
-ENDIF
-RESETCOLOR
-; 日記の冒頭を、その日の思い出として残す
-IF 日記 != ""
-	思い出番号 += 1
-	LLM_MEM_ADD @"%思い出キー%{思い出番号}", @"{DAY}日目の日記: %SUBSTRINGU(日記, 0, 80)%", 1
-ENDIF
-CALL 関係の更新
-今日の記録 =
-DAY += 1
-CFLAG:灯:来店日数 += 1
-PRINTL
-PRINTFORML ―― {DAY}日目 ――
-WAIT
-
-;---------------------------------------------------------------------
-; [105] AI 接続状態
-;---------------------------------------------------------------------
-@AI状態
-DRAWLINE
-PRINTFORML LLM_READY() = {LLM_READY()}　（1 = 接続が有効 / 0 = 無効）
-PRINTFORML LLM_LAST_ERROR() = "%LLM_LAST_ERROR()%"
-PRINTL
-IF !LLM_READY()
-	PRINTL LLM 接続が無効です。GUI のメニュー「設定 → LLM 接続設定」で接続先とモデルを指定し、
-	PRINTL 「LLM 接続機能を有効にする」をオンにして保存すると、灯が AI で会話するようになります。
-	PRINTL （LM Studio などのローカル LLM サーバーがおすすめです。CLI の run モードでは常に 0 になります）
+	CALL AI失敗表示(TARGET, RESULT)
 	WAIT
 	RETURN 0
 ENDIF
-PRINTL 接続テストとして、灯にひとこと挨拶してもらいます……
-LLM_CHAT "客に向けて、ひとことだけ挨拶して。", 灯の設定(""), 80
-PRINTFORML RESULT = {RESULT}
-IF RESULT == 0
-	CALL 灯の台詞(RESULTS, "happy")
-ELSE
-	CALL AI失敗表示(RESULT)
+CALL キャラ台詞(TARGET, RESULTS, "happy")
+CALL パラメーター変動(TARGET, 2, 1, -2, 0, -2)
+WAIT
+
+;---------------------------------------------------------------------
+; [106] キャラ設定・プロンプト確認：CSV→LLM 渡しの構造を可視化
+;---------------------------------------------------------------------
+@プロフィール確認
+#DIMS 要約
+#DIMS 詳細文
+
+要約 '= LLM_CHARA_BRIEF(TARGET)
+詳細文 '= LLM_CHARA_PROFILE(TARGET, 2400)
+DRAWLINE
+PRINTFORML 【%NAME:TARGET%】LLM_CHARA_PROFILE(TARGET) が出力する文字列（#LLM_EXPOSE 許可分のみ）：
+SETCOLOR 0x90EE90
+PRINTSL 詳細文
+RESETCOLOR
+DRAWLINE
+PRINTFORML 【動的状態ガイド（@状態ガイド）】現在値（段階={CFLAG:TARGET:関係段階} / 体力={BASE:TARGET:体力}/{MAXBASE:TARGET:体力} / 反発={MARK:TARGET:反発刻印}）により自動切替：
+SETCOLOR 0x87CEFA
+PRINTSL 状態ガイド(TARGET)
+RESETCOLOR
+DRAWLINE
+PRINTFORML 【参考】LLM_CHARA_BRIEF(TARGET)（800文字までの簡易版）：
+SETCOLOR 0xC0C0C0
+PRINTSL 要約
+RESETCOLOR
+PRINTL ※ CSTR:口調_疎遠 / 口調_親密 / 口調_疲労 や テーマ色・オフライン返答* は #LLM_EXPOSE 外のため非公開です。
+DRAWLINE
+IF LLM_READY()
+	LLM_CHAT "今のあなた（対象キャラクター）の本音を、客には聞こえない心のひとりごととして1文だけ書いて。設定とパラメーターを忠実に反映し、鉤括弧は付けないこと。", キャラシステムプロンプト(TARGET, "", 0), 140
+	IF RESULT == 0
+		SETCOLOR 0xC0C0FF
+		PRINTFORML （%CALLNAME:TARGET%の心の声：%RESULTS%）
+		RESETCOLOR
+	ELSE
+		CALL AI失敗表示(TARGET, RESULT)
+	ENDIF
 ENDIF
 WAIT
+
+;---------------------------------------------------------------------
+; [108] 店を出る（一日を終える）：LLM_STREAM で日記生成・翌日体力回復
+;---------------------------------------------------------------------
+@一日の終わり
+#DIMS 指示
+#DIMS 日記文
+DRAWLINE
+PRINTFORML 閉店の時間だ。%CALLNAME:TARGET%たちに見送られて、あなたは喫茶店を出た。
+PRINTL
+PRINTFORML ―― その夜、%CALLNAME:TARGET%の日記 ――
+SETCOLOR 0xF5DEB3
+IF LLM_READY()
+	IF 今日の記録 == ""
+		指示 '= "今日は大きな会話イベントは無かった。自分の性格・口調を保ったまま、今日の自分の店の過ごし方や気持ちを日記に2文で書いて。日付や見出しは書かないこと。"
+	ELSE
+		指示 '= "今日のやり取りを振り返って、自分の性格・今の相手への印象を込めて日記を2〜3文で書いて。日付や見出しは書かないこと。今日の記録：" + 今日の記録
+	ENDIF
+	LLM_STREAM 指示, キャラシステムプロンプト(TARGET, "", 0), 300
+	日記文 '= RESULTS
+	SIF RESULT != 0
+		CALL AI失敗表示(TARGET, RESULT)
+ELSE
+	PRINTFORML 今日一日の出来事を思い返しながら、静かにペンを置いた。明日もいい一日になりますように。
+ENDIF
+RESETCOLOR
+IF 日記文 != ""
+	思い出番号 += 1
+	LLM_MEM_ADD @"%キャラ記憶キー(TARGET)%{思い出番号}", @"{DAY}日目の日記: %SUBSTRINGU(日記文, 0, 80)%", 1
+ENDIF
+
+今日の記録 =
+DAY += 1
+FOR LOCAL, 1, CHARANUM
+	CFLAG:LOCAL:来店日数 += 1
+	BASE:LOCAL:体力 = MAXBASE:LOCAL:体力
+	BASE:LOCAL:気力 = MAXBASE:LOCAL:気力
+	CFLAG:LOCAL:緊張度 = MAX(CFLAG:LOCAL:緊張度 - 5, 0)
+	CALL キャラ状態更新(LOCAL, 0)
+NEXT
+PRINTL
+PRINTFORML ―― {DAY}日目 ――（全員の体力・気力が回復しました）
+WAIT
+
+;---------------------------------------------------------------------
+; [109] AI 接続状態・実装チュートリアル（ゲーム内 5 章解説）
+;---------------------------------------------------------------------
+@AI状態とチュートリアル
+#DIM 選択
+$LOOP
+DRAWLINE
+PRINTFORML LLM_READY() = {LLM_READY()}　（1 = 有効 / 0 = オフライン）
+PRINTFORML LLM_LAST_ERROR() = "%LLM_LAST_ERROR()%"
+PRINTL
+PRINTL [0] 接続テスト（対象キャラに一言挨拶させる）
+PRINTL [1] チュートリアル 第1章：.ERH オプトインと #LLM_EXPOSE ホワイトリスト
+PRINTL [2] チュートリアル 第2章：CSV でキャラ設定・口調・背景・相性を定義する
+PRINTL [3] チュートリアル 第3章：パラメーター変動で応答と口調を劇的に変える設計
+PRINTL [4] チュートリアル 第4章：会話スレッド（LLM_HISTORY_POP/ADD）と長期記憶
+PRINTL [5] チュートリアル 第5章：複数キャラ掛け合い・HTML 安全化・オフライン両立
+PRINTL [99] メニューへ戻る
+INPUT
+選択 = RESULT
+SELECTCASE 選択
+	CASE 0
+		IF !LLM_READY()
+			PRINTL LLM 接続が無効です。GUI「設定 → LLM 接続設定」から接続先とモデルを設定して有効化してください。
+		ELSE
+			PRINTFORML %CALLNAME:TARGET%に接続テスト挨拶を依頼します……
+			LLM_CHAT "客に向けて今の関係性に合う短い挨拶を1文で返せ。", キャラシステムプロンプト(TARGET, "", 0), 100
+			PRINTFORML RESULT = {RESULT}
+			IF RESULT == 0
+				CALL キャラ台詞(TARGET, RESULTS, CSTR:TARGET:気分)
+			ELSE
+				CALL AI失敗表示(TARGET, RESULT)
+			ENDIF
+		ENDIF
+		WAIT
+		GOTO LOOP
+	CASE 1 TO 5
+		CALL チュートリアル章表示(選択)
+		WAIT
+		GOTO LOOP
+	CASE 99
+		RETURN 0
+	CASEELSE
+		GOTO LOOP
+ENDSELECT
+
+@チュートリアル章表示(番号)
+#DIM 番号
+DRAWLINE
+SELECTCASE 番号
+	CASE 1
+		PRINTL 【第1章：.ERH オプトインと #LLM_EXPOSE】
+		PRINTL 1. ERB/00_LLM.ERH に #LLM_ENABLE を書くと、LLM_* 命令と式中関数が有効になります。
+		PRINTL    （書かない既存ゲームでは識別子が予約されず、100% 互換を保てます）
+		PRINTL 2. #LLM_EXPOSE は LLM_CHARA_PROFILE / LLM_CHARA_BRIEF が読んでよい変数の許可リストです。
+		PRINTL    - #LLM_EXPOSE NICKNAME, MASTERNAME       （スカラー省略記法）
+		PRINTL    - #LLM_EXPOSE BASE:*, TALENT:*, ABL:*    （* ワイルドカードで非0のみ展開）
+		PRINTL    - #LLM_EXPOSE CSTR:肩書, CFLAG:好感度    （特定項目のみ安全に公開）
+		PRINTL    ※ ゲーム内部専用フラグや非公開パラメータを書かなければ LLM には渡りません。
+	CASE 2
+		PRINTL 【第2章：CSV で設定・背景・口調を定義する】
+		PRINTL 1. CHARA*.CSV に「肩書 / 性格 / 背景 / 口調 / 口調_疎遠 / 口調_親密 / 口調_疲労」等を定義します。
+		PRINTL 2. CSTR 内のテキストには半角カンマ(,)を使わず読点(、)を使ってください（CSV 列区切りと衝突するため）。
+		PRINTL 3. ERB 側はキャラ番号をハードコードせず、TARGET や FOR LOCAL, 1, CHARANUM で汎用処理します。
+		PRINTL 4. LLM_CHARA_PROFILE(TARGET, 2400) が CSV と現在パラメーターを構造化テキストにまとめます。
+		PRINTL    （新しい CHARA4.CSV を作って ADDCHARA 4 するだけでキャラ追加が完結します）
+	CASE 3
+		PRINTL 【第3章：パラメーター変動と応答変化の仕組み】
+		PRINTL 1. CFLAG（好感度・信頼度・緊張度）、BASE（体力・気力）、MARK（反発刻印）が行動や会話で増減します。
+		PRINTL 2. @キャラ状態更新 で節目（打ち解け→心許し→恋慕／警戒）を超えると動的 TALENT と呼び方が変化。
+		PRINTL 3. @状態ガイド(TARGET) が現在値に応じて CSV の 4 種口調（疎遠／通常／親密／疲労）を切り替えます。
+		PRINTL 4. LLM_JSON のスキーマ "affection_delta:int(-5..5)..." は範囲外の数値を自動クランプします。
+	CASE 4
+		PRINTL 【第4章：会話スレッドと長期記憶】
+		PRINTL 1. LLM_CHAT/STREAM/JSON の第 5(6) 引数にスレッド名（例: "akari"）を渡すと履歴が自動継承されます。
+		PRINTL 2. LLM_JSON にスレッドを渡すと生 JSON が積まれるため、このデモでは：
+		PRINTL    LLM_HISTORY_POP スレッド, 2  →  LLM_HISTORY_ADD で純粋な発話/返答へ差し替えています。
+		PRINTL 3. LLM_MEM_ADD key, text, 重要度 で記憶保存（上限200件・重要度順維持）、LLM_MEM_SEARCH で検索。
+		PRINTL 4. どちらも <savファイル名>.llm_mem.json へ自動保存され、元セーブデータを改変しません。
+	CASE 5
+		PRINTL 【第5章：複数キャラ・安全対策・オフライン互換】
+		PRINTL 1. 複数キャラを CHARA*.CSV と ADDCHARA で追加し、CHARA1〜3 間の 相性(RELATION:*) を公開できます。
+		PRINTL 2. 掛け合いデモ（[104]）では、キャラ A の LLM_CHAT 出力をキャラ B のプロンプトへ渡しています。
+		PRINTL 3. HTML_PRINT で LLM の文章を出すときは、必ず LLM_ESCAPE_HTML() で < や & を無害化します。
+		PRINTL 4. LLM_READY() == 0 のときも CSV のオフライン返答へフォールバックし全機能が動作します。
+ENDSELECT

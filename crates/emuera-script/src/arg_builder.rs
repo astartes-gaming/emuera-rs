@@ -1637,6 +1637,13 @@ pub fn build_instruction_arg(
                     check_len_range(&args, 0, 1, fn_name)?;
                     Ok(InstructionArg::LlmHistoryClear { thread: opt_str_at(&args, 0, fn_name)? })
                 }
+                FunctionCode::LLM_HISTORY_POP => {
+                    check_len_range(&args, 1, 2, fn_name)?;
+                    Ok(InstructionArg::LlmHistoryPop {
+                        thread: require_str_at(&args, 0, fn_name)?,
+                        count: opt_int_at(&args, 1, fn_name)?,
+                    })
+                }
                 FunctionCode::LLM_MEM_ADD => {
                     check_len_range(&args, 2, 3, fn_name)?;
                     Ok(InstructionArg::LlmMemAdd {

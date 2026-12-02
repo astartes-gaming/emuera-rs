@@ -173,7 +173,7 @@ LLM 接続が有効なとき、画面右下のステータスバーに接続状�
 - **推定トークン上限**: ASCII 文字は 4 バイト≒1 トークン（切り上げ）、非 ASCII 文字（日本語など）は 1 文字＝1 トークンとして概算し、超過分は末尾を切り詰めて `\n...(truncated)` を付与します。
   - GUI AI アシスト機能：システム指示 最大 **1,024** トークン / コンテキスト 最大 **4,096** トークン（トレース保存スニペットは先頭 256 トークン）
   - 意味検索 / `LLM_MEM_SEARCH` の Embedding：クエリ 最大 **1,024** トークン、検索対象チャンク群・記憶エントリ群を残余／4,096 トークンの予算内に分割収容
-  - スクリプト命令：プロンプト 最大 **4,096** トークン / システム指示 最大 **1,024** トークン / `LLM_JSON` の JSON Schema 文字列 最大 **4,096** トークン
+  - スクリプト命令：プロンプト 最大 **4,096** トークン / システム指示 最大 **2,048** トークン / `LLM_JSON` の JSON Schema 文字列 最大 **4,096** トークン
 
 ### GPU 競合制御・スケジューラとエポック保護
 
@@ -293,30 +293,33 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 ```
 
 - **引数は指定できません**（指定するとエラー）。
-- 宣言されていない場合、8 つの `LLM_*` 命令および 8 つの `LLM_*` 式中関数は一切予約語として登録されず、通常識別子として従来通り使用できます。
+- 宣言されていない場合、9 つの `LLM_*` 命令および 10 個の `LLM_*` 式中関数は一切予約語として登録されず、通常識別子として従来通り使用できます。
 - `#LLM_ENABLE` 宣言時点で既に同じ名前の `#DEFINE`・`#DIM`/`#DIMS` 変数・`@` ユーザー定義関数などが定義されていると、衝突エラー（`#LLM_ENABLEで予約される名前...は既に使われています`）になります。
 - `.ERH` をロード順で他のファイルより先に読み込まれるヘッダ（例：`00_llm.ERH` 等）に記述するのが安全です。
 
 #### `#LLM_EXPOSE TABLE:NAME, ...`
 
-`LLM_CHARA_BRIEF(chara_id)` が LLM へ渡す情報に含めてよい変数・テーブルを **ホワイトリスト形式** で指定します。
+`LLM_CHARA_PROFILE(chara_id[, max_chars])` および `LLM_CHARA_BRIEF(chara_id)` が LLM へ渡す情報に含めてよい変数・テーブルを **ホワイトリスト形式** で指定します。
 
 ```erb
 #LLM_ENABLE
-#LLM_EXPOSE CFLAG:好感度, TALENT:恋慕, BASE:体力, ABL:話術
+#LLM_EXPOSE NICKNAME, MASTERNAME
+#LLM_EXPOSE CFLAG:好感度, TALENT:*, BASE:*, ABL:*, MARK:*, RELATION:*
 #LLM_EXPOSE STR:"特殊,状態;ラベル"
 ```
 
 - 事前に `#LLM_ENABLE` が有効である必要があります（無い場合はエラー）。複数行に分けて何度でも追記できます。
 - `,`（カンマ）区切りで `TABLE:NAME` 形式を列挙します。`;` 以降は ERB コメントとして扱われます。
+- **ワイルドカード（`TABLE:*`）**: `:*` を指定すると、そのテーブルで CSV 定義済みの項目をすべて対象にします（`CSTR:*` などの文字列系は非空のみ、`CFLAG:*` / `TALENT:*` / `ABL:*` / `MARK:*` 等は `!= 0` のみ、`BASE:*` は `MAXBASE > 0` または `BASE != 0` のみ、`RELATION:*` は登録済み他キャラとの相性 `!= 0` を自動展開）。一方、`CFLAG:好感度` のような個別指定は値が `0` でも出力されます。
+- **スカラー省略記法**: `NAME` / `CALLNAME` / `NICKNAME` / `MASTERNAME` に限り `:` を省いて `#LLM_EXPOSE NICKNAME, MASTERNAME` のようにも記述できます。
 - 変数名に `,`・`;`・`:`・`"` などの記号を含む場合は `"..."` のようにダブルクォートで囲んで指定します。
-- **指定できるテーブル（全 28 種）**:
-  - キャラ配列 / キャラ変数系：`ABL`, `EXP`, `TALENT`, `PALAM`, `TRAIN`, `MARK`, `ITEM`, `BASE`, `SOURCE`, `EX`, `STR`, `EQUIP`, `TEQUIP`, `FLAG`, `TFLAG`, `CFLAG`, `TCVAR`, `CSTR`, `STAIN`, `CDFLAG1`, `CDFLAG2`, `STRNAME`, `TSTR`, `SAVESTR`, `GLOBAL`, `GLOBALS`, `NAME`, `CALLNAME`
-- 値を取得する際、CSV 定義名・数値添字に加え、`GLOBAL`/`GLOBALS`（先頭要素）や `#DIM CHARADATA`/`#DIMS CHARADATA` のユーザー定義 `CFLAG`/`CSTR`（1 次元の先頭 `[0]`、2 次元の `[0, 0]`）も解決できます。`NAME` / `CALLNAME` はヘッダ検証上許可されており、実際の本文生成では常に先頭に付与されます（重複出力はされません）。
+- **指定できるテーブル（全 32 種）**:
+  - キャラ配列 / キャラ変数 / スカラー系：`ABL`, `EXP`, `TALENT`, `PALAM`, `TRAIN`, `MARK`, `ITEM`, `BASE`, `MAXBASE`, `SOURCE`, `EX`, `STR`, `EQUIP`, `TEQUIP`, `FLAG`, `TFLAG`, `CFLAG`, `TCVAR`, `CSTR`, `STAIN`, `CDFLAG1`, `CDFLAG2`, `STRNAME`, `TSTR`, `SAVESTR`, `GLOBAL`, `GLOBALS`, `NAME`, `CALLNAME`, `NICKNAME`, `MASTERNAME`, `RELATION`
+- 値を取得する際、CSV 定義名・数値添字に加え、`GLOBAL`/`GLOBALS`（先頭要素）や `#DIM CHARADATA`/`#DIMS CHARADATA` のユーザー定義 `CFLAG`/`CSTR`（1 次元の先頭 `[0]`、2 次元の `[0, 0]`）も解決できます。`NAME` / `CALLNAME` はヘッダ検証上許可されており、実際の出力先頭に自動付与されます（重複出力はされません）。
 
 ---
 
-### 命令リファレンス（8 命令）
+### 命令リファレンス（9 命令）
 
 > [!IMPORTANT]
 > いずれの `LLM_*` 命令も **`#FUNCTION` / `#FUNCTIONS`（式中関数）の内部からは呼び出せません**（実行時エラー `LLM instructions cannot run inside #FUNCTION` になります）。必ず通常の `@` ラベル関数から呼び出してください。
@@ -333,6 +336,7 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 | `LLM_MEM_SEARCH query[, top_k[, scope]]` | 非同期 | 長期記憶から検索。`scope` 指定時は `key` が `scope` で前方一致する記憶のみ対象（省略時は全件）。`top_k` 省略時は `5`（上限は `RESULTS` 配列長）。成功時は `RESULTS` 配列を一旦クリアした上で `RESULTS:0`〜`RESULTS:(件数-1)` へ本文（`text`）を格納し、**`RESULT` にヒット件数（`0` 以上）** を返す。エラー・中断時は `RESULTS` をクリアし **`RESULT` に `-ステータスコード`（負値：`OfflineOrError=-1`, `Timeout=-2`, `Cancelled=-3`, `RemoteBlocked=-5`）** を返す |
 
 | `LLM_HISTORY_ADD thread, role, text` | 同期 | 会話スレッド `thread` の末尾に発言を追加。`role` は `"user"` か `"assistant"`（大文字小文字は区別しない）。成功で `RESULT = 1`、スレッド名が空・`role` が不正・スレッド数の上限超過なら `RESULT = 0` |
+| `LLM_HISTORY_POP thread[, count=1]` | 同期 | 会話スレッド `thread` の末尾から最大 `count` 件を削除し（スレッドが空になれば削除）、**`RESULT` に実際に削除した件数** を返す。`LLM_JSON` が積んだ生 JSON 履歴を取り除いてクリーンな発話に差し替える用途などに利用 |
 | `LLM_HISTORY_CLEAR [thread]` | 同期 | スレッド `thread` の履歴を消去。省略または空文字なら全スレッドを消去 |
 
 > [!NOTE]
@@ -340,17 +344,19 @@ ERB スクリプト作者は、LLM を使って動的会話・判定・キャラ
 
 ---
 
-### 式中関数リファレンス（8 関数）
+### 式中関数リファレンス（10 関数）
 
 | 関数シグネチャ | 戻り値型 | 説明・既定値仕様 |
 |---|---|---|
 | `LLM_READY()` | 整数 (`Int`) | ホスト側（GUI 設定または `ai-playtest`）で LLM 接続が有効なら `1`、無効または非対応環境（`emuera-cli run` 等）なら `0` |
 | `LLM_LAST_ERROR()` | 文字列 (`Str`) | 直近の LLM 命令（またはセーブ保存失敗等）のエラー文字列。直近呼び出しが成功なら `""`（空文字） |
-| `LLM_CHARA_BRIEF(chara_id)` | 文字列 (`Str`) | キャラ登録番号 `chara_id` の要約文字列を生成。`CALLNAME`（空なら `NAME`）を先頭に、`.ERH` の `#LLM_EXPOSE` で許可した変数を `名前=値` 形式で空白区切り追記し、**最大 800 文字** で打ち切る。対象キャラ不在・負の番号・`#LLM_EXPOSE` 未設定時は `""` |
+| `LLM_CHARA_PROFILE(chara_id[, max_chars=2400])` | 文字列 (`Str`) | CSV 設定（`CSTR` 等）・`NICKNAME`/`MASTERNAME`・`BASE/MAXBASE` ペア・`CFLAG`/`ABL`/`MARK`/`EXP`・非 0 `TALENT`・`RELATION`（相性）を `#LLM_EXPOSE` 許可範囲内で構造化日本語テキストとして生成（`max_chars` 上限 `8000`、`<=0` は `2400`）。システムプロンプト向け推奨 |
+| `LLM_CHARA_BRIEF(chara_id)` | 文字列 (`Str`) | キャラ登録番号 `chara_id` の 1 行要約文字列を生成。`CALLNAME`（空なら `NAME`）を先頭に、`.ERH` の `#LLM_EXPOSE` で許可した変数を `名前=値` 形式で空白区切り追記（`*` 展開にも対応）し、**最大 800 文字** で打ち切る。対象キャラ不在・負の番号・`#LLM_EXPOSE` 未設定時は `""` |
 | `LLM_JSON_INT(field[, default=0])` | 整数 (`Int`) | 直前の `LLM_JSON` 成功結果から整数フィールド `field` を取得。存在しない・失敗時・型不一致なら `default`（省略時 `0`） |
 | `LLM_JSON_STR(field[, default=""])` | 文字列 (`Str`) | 直前の `LLM_JSON` 成功結果から文字列（または `enum`）フィールド `field` を取得。取得不能時は `default`（省略時 `""`） |
 | `LLM_JSON_BOOL(field[, default=0])` | 整数 (`Int`) | 直前の `LLM_JSON` 成功結果から真偽値フィールド `field` を `1` / `0` で取得。取得不能時は `default != 0` なら `1`、そうでなければ `0`（省略時 `0`） |
 | `LLM_HISTORY_COUNT(thread)` | 整数 (`Int`) | 会話スレッド `thread` に保存されている発言数（存在しなければ `0`） |
+| `LLM_MEM_COUNT([scope])` | 整数 (`Int`) | 長期記憶（`LLM_MEM_ADD`）に保存されている件数。`scope` を指定するとその接頭辞を持つキーのみ数える（省略時は全件数） |
 | `LLM_ESCAPE_HTML(text)` | 文字列 (`Str`) | `text` 内の `&`・`<`・`>`・`"`・`'` を HTML エンティティ（それぞれ `&amp;`・`&lt;`・`&gt;`・`&quot;`・`&#39;`）へ変換。LLM 出力を `HTML_PRINT` で安全に表示する際に必ず使用する |
 
 ---
@@ -420,7 +426,7 @@ LLM_HISTORY_CLEAR "npc1"
 
 ### デモ用バリアント「喫茶ひだまり」
 
-全命令・関数を使った遊べるサンプルとして、[examples/llm-demo](../examples/llm-demo/README.md) を同梱しています。GUI でこのフォルダを開くと、自由入力で会話でき、会話の記憶がセーブされるデモを試せます。LLM 接続が無効なときは定型文で動作します。
+全命令・関数と複数キャラクター／CSV 設定駆動／パラメーター連動応答／ゲーム内 5 章チュートリアルを実装したサンプルとして、[examples/llm-demo](../examples/llm-demo/README.md) を同梱しています。GUI でこのフォルダを開くと、日向灯・桐生蓮・宵待詩織の 3 名と自由入力で会話・掛け合いでき、パラメーター状態に応じた口調変化や記憶のセーブ保存を試せます。LLM 接続が無効なときは CSV 定型文で動作します。
 
 ### コピペして使える実用 ERB サンプル
 

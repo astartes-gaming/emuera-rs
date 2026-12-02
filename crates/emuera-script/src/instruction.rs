@@ -306,6 +306,7 @@ pub enum FunctionCode {
     LLM_MEM_SEARCH,
     LLM_HISTORY_ADD,
     LLM_HISTORY_CLEAR,
+    LLM_HISTORY_POP,
     DT_COLUMN_OPTIONS,
     PRINTN,
     PRINTVN,
@@ -440,7 +441,7 @@ pub struct InstructionMeta {
 }
 
 impl FunctionCode {
-    pub(crate) const LLM_OPT_IN_CODES: [Self; 8] = [
+    pub(crate) const LLM_OPT_IN_CODES: [Self; 9] = [
         Self::LLM_CHAT,
         Self::LLM_STREAM,
         Self::LLM_JSON,
@@ -449,6 +450,7 @@ impl FunctionCode {
         Self::LLM_MEM_SEARCH,
         Self::LLM_HISTORY_ADD,
         Self::LLM_HISTORY_CLEAR,
+        Self::LLM_HISTORY_POP,
     ];
 
     pub fn is_llm_opt_in(self) -> bool {
@@ -947,6 +949,7 @@ pub fn lookup_instruction(name_upper: &str) -> Option<FunctionCode> {
         "LLM_MEM_SEARCH" => FunctionCode::LLM_MEM_SEARCH,
         "LLM_HISTORY_ADD" => FunctionCode::LLM_HISTORY_ADD,
         "LLM_HISTORY_CLEAR" => FunctionCode::LLM_HISTORY_CLEAR,
+        "LLM_HISTORY_POP" => FunctionCode::LLM_HISTORY_POP,
         _ => return None,
     })
 }
@@ -1324,6 +1327,7 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
         C::LLM_MEM_SEARCH => m("LLM_MEM_SEARCH", EX, A::SpLlm),
         C::LLM_HISTORY_ADD => m("LLM_HISTORY_ADD", EX, A::SpLlm),
         C::LLM_HISTORY_CLEAR => m("LLM_HISTORY_CLEAR", EX, A::SpLlm),
+        C::LLM_HISTORY_POP => m("LLM_HISTORY_POP", EX, A::SpLlm),
     }
 }
 

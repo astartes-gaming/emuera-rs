@@ -207,7 +207,8 @@ fn disabled_names_remain_available_to_existing_scripts() {
 fn header_directives_validate_order_and_entries() {
     let (fixture, result) = Fixture::load(
         "#LLM_ENABLE ; 有効化\n#LLM_EXPOSE cflag:好感度, TALENT:恋慕 ; コメント\n\
-         #LLM_EXPOSE Name:\"愛称;別名,呼び名\", flag:進行度\n",
+         #LLM_EXPOSE Name:\"愛称;別名,呼び名\", flag:進行度\n\
+         #LLM_EXPOSE NICKNAME, MASTERNAME, MAXBASE:*, RELATION:*, CSTR:*\n",
     );
     assert!(!result.had_error);
     assert!(fixture.idents.llm_enabled());
@@ -218,12 +219,18 @@ fn header_directives_validate_order_and_entries() {
             ("TALENT".into(), "恋慕".into()),
             ("NAME".into(), "愛称;別名,呼び名".into()),
             ("FLAG".into(), "進行度".into()),
+            ("NICKNAME".into(), "*".into()),
+            ("MASTERNAME".into(), "*".into()),
+            ("MAXBASE".into(), "*".into()),
+            ("RELATION".into(), "*".into()),
+            ("CSTR".into(), "*".into()),
         ],
     );
     fixture.assert_no_warnings();
 
     for header in [
         "#LLM_EXPOSE CFLAG:好感度\n",
+        "#LLM_EXPOSE CFLAG\n",
         "#LLM_ENABLE EXTRA\n",
         "#DEFINE LLM_READY 42\n#LLM_ENABLE\n",
         "#LLM_ENABLE\n#DEFINE LLM_READY 42\n",
@@ -243,11 +250,14 @@ fn header_directives_validate_order_and_entries() {
     }
 
     assert!(fixture.idents.check_user_label_name("LLM_JSON", false).0.is_some());
+    assert!(fixture.idents.check_user_label_name("LLM_CHARA_PROFILE", false).0.is_some());
+    assert!(fixture.idents.check_user_label_name("LLM_MEM_COUNT", false).0.is_some());
+    assert!(fixture.idents.check_user_label_name("LLM_HISTORY_POP", false).0.is_some());
 }
 
 #[test]
 fn enabled_instructions_build_typed_arguments() {
-    use FunctionCode::{LLM_CANCEL, LLM_CHAT, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_JSON, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_STREAM};
+    use FunctionCode::{LLM_CANCEL, LLM_CHAT, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_HISTORY_POP, LLM_JSON, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_STREAM};
 
     let (mut fixture, result) = Fixture::load("#LLM_ENABLE\n");
     assert!(!result.had_error);
@@ -260,6 +270,8 @@ LLM_CANCEL ; 中止
 LLM_MEM_ADD "key", "記憶", 3
 LLM_MEM_SEARCH "探す", 5, "scope"
 LLM_HISTORY_ADD "npc", "assistant", "こんにちは"
+LLM_HISTORY_POP "npc", 2
+LLM_HISTORY_POP "npc"
 LLM_HISTORY_CLEAR "npc"
 LLM_HISTORY_CLEAR
 @GET_PROFILE
@@ -277,7 +289,7 @@ RETURNF "json"
         .collect();
     assert_eq!(
         nodes.iter().map(|node| node.code).collect::<Vec<_>>(),
-        [LLM_CHAT, LLM_STREAM, LLM_JSON, LLM_CANCEL, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_HISTORY_CLEAR]
+        [LLM_CHAT, LLM_STREAM, LLM_JSON, LLM_CANCEL, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_HISTORY_ADD, LLM_HISTORY_POP, LLM_HISTORY_POP, LLM_HISTORY_CLEAR, LLM_HISTORY_CLEAR]
     );
     assert!(nodes
         .iter()
@@ -324,6 +336,8 @@ RETURNF "json"
             scope: Some(string("scope")),
         },
         InstructionArg::LlmHistoryAdd { thread: string("npc"), role: string("assistant"), text: string("こんにちは") },
+        InstructionArg::LlmHistoryPop { thread: string("npc"), count: Some(Expr::Int(2)) },
+        InstructionArg::LlmHistoryPop { thread: string("npc"), count: None },
         InstructionArg::LlmHistoryClear { thread: Some(string("npc")) },
         InstructionArg::LlmHistoryClear { thread: None },
     ];
@@ -347,6 +361,10 @@ RETURNF "json"
         (LLM_MEM_ADD, r#""key", "text", "importance""#),
         (LLM_MEM_SEARCH, r#""query", "top_k""#),
         (LLM_MEM_SEARCH, r#""query", 1, 2"#),
+        (LLM_HISTORY_POP, ""),
+        (LLM_HISTORY_POP, r#"1"#),
+        (LLM_HISTORY_POP, r#""npc", "bad""#),
+        (LLM_HISTORY_POP, r#""npc", 1, 2"#),
     ] {
         assert!(
             build_instruction_arg(code, args, &mut ctx, false).is_err(),
@@ -380,6 +398,10 @@ impl ConsoleQuery for LlmConsole {
         assert_eq!(field, "present");
         i64::from(default == 0)
     }
+
+    fn llm_mem_count(&self, scope: &str) -> i64 {
+        if scope.is_empty() { 5 } else { 2 }
+    }
 }
 
 #[test]
@@ -394,6 +416,11 @@ fn enabled_methods_type_check_and_evaluate() {
         ("LLM_LAST_ERROR()", Value::Str("接続エラー".into())),
         ("LLM_CHARA_BRIEF(0)", Value::Str("人物".into())),
         ("LLM_CHARA_BRIEF(8)", Value::Str(String::new())),
+        ("LLM_CHARA_PROFILE(0)", Value::Str("名前: 人物".into())),
+        ("LLM_CHARA_PROFILE(0, 3)", Value::Str("名前:".into())),
+        ("LLM_CHARA_PROFILE(8)", Value::Str(String::new())),
+        ("LLM_MEM_COUNT()", Value::Int(5)),
+        (r#"LLM_MEM_COUNT("akari:")"#, Value::Int(2)),
         (r#"LLM_JSON_INT("count", 40)"#, Value::Int(42)),
         (r#"LLM_JSON_INT("count")"#, Value::Int(2)),
         (r#"LLM_JSON_STR("name", "花")"#, Value::Str("花様".into())),
@@ -416,6 +443,12 @@ fn enabled_methods_type_check_and_evaluate() {
         "LLM_READY(1)",
         r#"LLM_LAST_ERROR("unused")"#,
         r#"LLM_CHARA_BRIEF("8")"#,
+        "LLM_CHARA_PROFILE()",
+        r#"LLM_CHARA_PROFILE("0")"#,
+        r#"LLM_CHARA_PROFILE(0, "100")"#,
+        "LLM_CHARA_PROFILE(0, 100, 1)",
+        "LLM_MEM_COUNT(1)",
+        r#"LLM_MEM_COUNT("a", "b")"#,
         r#"LLM_JSON_INT("count", "bad")"#,
         r#"LLM_JSON_STR("name", 1)"#,
         "LLM_JSON_BOOL()",

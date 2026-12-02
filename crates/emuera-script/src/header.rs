@@ -305,51 +305,57 @@ fn parse_llm_exposures(mut input: &str) -> Result<Vec<(String, String)>, EmueraE
     let malformed = || EmueraError::code("#LLM_EXPOSEの引数はTABLE:NAME形式で指定してください");
     let mut entries = Vec::new();
     loop {
-        let colon = input.find([':', ',', ';']).ok_or_else(malformed)?;
-        if input.as_bytes()[colon] != b':' {
-            return Err(malformed());
-        }
-        let table = input[..colon].trim().to_ascii_uppercase();
-        if !matches!(
-            table.as_str(),
-            "ABL" | "EXP" | "TALENT" | "PALAM" | "TRAIN" | "MARK" | "ITEM" | "BASE"
-                | "SOURCE" | "EX" | "STR" | "EQUIP" | "TEQUIP" | "FLAG" | "TFLAG"
-                | "CFLAG" | "TCVAR" | "CSTR" | "STAIN" | "CDFLAG1" | "CDFLAG2"
-                | "STRNAME" | "TSTR" | "SAVESTR" | "GLOBAL" | "GLOBALS" | "NAME"
-                | "CALLNAME"
-        ) {
-            return Err(EmueraError::code(format!(
-                "#LLM_EXPOSEで指定できないテーブルです: {table}"
-            )));
-        }
-
-        input = input[colon + 1..].trim_start();
-        let name = if let Some(quoted) = input.strip_prefix('"') {
-            let mut name_stream = StringStream::new(quoted);
-            let name = LexicalAnalyzer::read_string(&mut name_stream, StrEndWith::DoubleQuotation)?;
-            if name_stream.current() != '"' {
+        let delim = input.find([':', ',', ';']).unwrap_or(input.len());
+        let has_colon = input.as_bytes().get(delim) == Some(&b':');
+        let table = input[..delim].trim().to_ascii_uppercase();
+        if !has_colon {
+            if !matches!(table.as_str(), "NAME" | "CALLNAME" | "NICKNAME" | "MASTERNAME") {
                 return Err(malformed());
             }
-            let end = quoted
-                .char_indices()
-                .nth(name_stream.position())
-                .ok_or_else(malformed)?
-                .0;
-            input = quoted[end + 1..].trim_start();
-            name
+            input = &input[delim..];
+            entries.push((table, "*".to_owned()));
         } else {
-            let end = input.find([',', ';']).unwrap_or(input.len());
-            let name = input[..end].trim();
-            if name.contains([':', '"']) {
+            if !matches!(
+                table.as_str(),
+                "ABL" | "EXP" | "TALENT" | "PALAM" | "TRAIN" | "MARK" | "ITEM" | "BASE"
+                    | "MAXBASE" | "SOURCE" | "EX" | "STR" | "EQUIP" | "TEQUIP" | "FLAG"
+                    | "TFLAG" | "CFLAG" | "TCVAR" | "CSTR" | "STAIN" | "CDFLAG1" | "CDFLAG2"
+                    | "STRNAME" | "TSTR" | "SAVESTR" | "GLOBAL" | "GLOBALS" | "NAME"
+                    | "CALLNAME" | "NICKNAME" | "MASTERNAME" | "RELATION"
+            ) {
+                return Err(EmueraError::code(format!(
+                    "#LLM_EXPOSEで指定できないテーブルです: {table}"
+                )));
+            }
+
+            input = input[delim + 1..].trim_start();
+            let name = if let Some(quoted) = input.strip_prefix('"') {
+                let mut name_stream = StringStream::new(quoted);
+                let name = LexicalAnalyzer::read_string(&mut name_stream, StrEndWith::DoubleQuotation)?;
+                if name_stream.current() != '"' {
+                    return Err(malformed());
+                }
+                let end = quoted
+                    .char_indices()
+                    .nth(name_stream.position())
+                    .ok_or_else(malformed)?
+                    .0;
+                input = quoted[end + 1..].trim_start();
+                name
+            } else {
+                let end = input.find([',', ';']).unwrap_or(input.len());
+                let name = input[..end].trim();
+                if name.contains([':', '"']) {
+                    return Err(malformed());
+                }
+                input = &input[end..];
+                name.to_owned()
+            };
+            if name.trim().is_empty() {
                 return Err(malformed());
             }
-            input = &input[end..];
-            name.to_owned()
-        };
-        if name.trim().is_empty() {
-            return Err(malformed());
+            entries.push((table, name));
         }
-        entries.push((table, name));
 
         if let Some(rest) = input.strip_prefix(',') {
             input = rest;

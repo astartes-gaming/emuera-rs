@@ -2943,6 +2943,12 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 collect_expr_user_calls(expr, out);
             }
         }
+        InstructionArg::LlmHistoryPop { thread, count } => {
+            collect_expr_user_calls(thread, out);
+            if let Some(expr) = count {
+                collect_expr_user_calls(expr, out);
+            }
+        }
         InstructionArg::DtColumnOptions { dt, column, options } => {
             collect_expr_user_calls(dt, out);
             collect_expr_user_calls(column, out);
