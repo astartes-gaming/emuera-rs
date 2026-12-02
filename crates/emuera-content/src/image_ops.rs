@@ -120,7 +120,7 @@ impl GraphicsImage {
         now_ms: u64,
     ) {
         if let Some((bitmap, dest, source)) = sprite.draw_plan(content, dest, now_ms) {
-            self.draw(bitmap, dest, source, cm);
+            self.draw(&bitmap, dest, source, cm);
         }
     }
 
