@@ -7,7 +7,7 @@ use crate::parser::{parse_integer_expression, ParseContext, TermEndWith};
 use crate::value::EvalContext;
 use emuera_core::{
     DiagnosticSink, EmueraError, LexAnalyzeFlag, LexEndWith, LexOptions, LexicalAnalyzer,
-    ScriptPosition, StringStream, WarningLevel,
+    PositionRef, ScriptPosition, StringStream, WarningLevel,
 };
 use emuera_data::UserDefinedVarDef;
 
@@ -78,7 +78,7 @@ pub fn parse_sharp_line(
             if !st.eos() && st.current() != ';' {
                 eval_ctx.diag.warn(
                     format!("#{upper}の後に余分な文字があります"),
-                    eval_ctx.position.cloned(),
+                    eval_ctx.position.map(PositionRef::to_owned),
                     WarningLevel::Warn,
                 );
             }
@@ -93,18 +93,19 @@ pub fn parse_sharp_line(
             })
         }
         "LOCALSIZE" | "LOCALSSIZE" => {
+            let pos = eval_ctx.position.map(PositionRef::to_owned);
             let mut wc = LexicalAnalyzer::analyse(
                 &mut st,
                 LexEndWith::EoL,
                 LexAnalyzeFlag::NONE,
                 &opts,
                 eval_ctx.idents,
-                Some((eval_ctx.diag, eval_ctx.position)),
+                Some((eval_ctx.diag, pos.as_ref())),
             )?;
             if wc.eol() {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}に引数が指定されていません"),
-                    position: eval_ctx.position.cloned(),
+                    position: pos,
                 });
             }
             let expr = {
@@ -114,27 +115,27 @@ pub fn parse_sharp_line(
                     idents: eval_ctx.idents,
                     diag: eval_ctx.diag,
                     allow_private_vars: eval_ctx.private_var_defs,
-                    position: eval_ctx.position.cloned(),
+                    position: pos.clone(),
                 };
                 parse_integer_expression(&mut wc, TermEndWith::EOL, &mut pctx)?
             };
             if !wc.eol() {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}に余分な引数があります"),
-                    position: eval_ctx.position.cloned(),
+                    position: pos,
                 });
             }
             let folded = restructure(expr, eval_ctx)?;
             let Expr::Int(sz) = folded else {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}の引数が定数ではありません"),
-                    position: eval_ctx.position.cloned(),
+                    position: pos,
                 });
             };
             if !(0..=1_000_000).contains(&sz) {
                 return Err(EmueraError::Code {
                     message: format!("#{upper}のサイズ({sz})は0以上1000000以下で指定してください"),
-                    position: eval_ctx.position.cloned(),
+                    position: pos,
                 });
             }
             let val = sz as usize;
@@ -146,15 +147,16 @@ pub fn parse_sharp_line(
         }
         "DIM" | "DIMS" => {
             let is_str = upper == "DIMS";
+            let pos = eval_ctx.position.map(PositionRef::to_owned);
             let mut wc = LexicalAnalyzer::analyse(
                 &mut st,
                 LexEndWith::EoL,
                 LexAnalyzeFlag::ALLOW_ASSIGNMENT,
                 &opts,
                 eval_ctx.idents,
-                Some((eval_ctx.diag, eval_ctx.position)),
+                Some((eval_ctx.diag, pos.as_ref())),
             )?;
-            let def = parse_dim_line(&mut wc, is_str, true, eval_ctx.position.cloned(), eval_ctx)?;
+            let def = parse_dim_line(&mut wc, is_str, true, pos, eval_ctx)?;
             Ok(if is_str {
                 SharpDirective::DimS(def)
             } else {
@@ -163,7 +165,7 @@ pub fn parse_sharp_line(
         }
         _ => Err(EmueraError::Code {
             message: format!("解釈できない#命令\"#{kw}\"です"),
-            position: eval_ctx.position.cloned(),
+            position: eval_ctx.position.map(PositionRef::to_owned),
         }),
     }
 }

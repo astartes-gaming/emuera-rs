@@ -10,22 +10,21 @@ pub enum VarTarget {
     Builtin(VariableCode),
     Local {
         code: VariableCode,
-        sub_key: Option<String>,
+        sub_key: Option<Box<str>>,
     },
-    UserGlobal(String),
+    UserGlobal(Box<str>),
     UserChara {
-        name: String,
-        slot: usize,
+        name: Box<str>,
+        slot: u32,
     },
-    UserPrivate(String),
+    UserPrivate(Box<str>),
 }
 
 /// Variable reference expression (`VariableTerm` / `VariableNoArgTerm`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariableRef {
-    pub name: String,
     pub target: VarTarget,
-    pub args: Vec<Expr>,
+    pub args: Box<[Expr]>,
     pub is_no_arg: bool,
     pub value_type: ValueType,
     pub is_const: bool,
@@ -37,6 +36,15 @@ pub struct VariableRef {
 }
 
 impl VariableRef {
+    pub fn name(&self) -> &str {
+        match &self.target {
+            VarTarget::Builtin(c) | VarTarget::Local { code: c, .. } => c.canonical_name(),
+            VarTarget::UserGlobal(n)
+            | VarTarget::UserChara { name: n, .. }
+            | VarTarget::UserPrivate(n) => n,
+        }
+    }
+
     pub fn var_code(&self) -> Option<VariableCode> {
         match self.target {
             VarTarget::Builtin(c) | VarTarget::Local { code: c, .. } => Some(c),
@@ -90,8 +98,8 @@ pub enum StrFormPart {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrFormExpr {
-    pub literals: Vec<String>,
-    pub parts: Vec<StrFormPart>,
+    pub literals: Box<[Box<str>]>,
+    pub parts: Box<[StrFormPart]>,
 }
 
 impl StrFormExpr {
@@ -101,18 +109,40 @@ impl StrFormExpr {
 
     pub fn as_const_str(&self) -> Option<&str> {
         if self.is_const() {
-            Some(self.literals[0].as_str())
+            Some(&self.literals[0])
         } else {
             None
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErdStrArgExpr {
+    pub var_name: Box<str>,
+    pub dim: u8,
+    pub str_expr: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TernaryExpr {
+    pub cond: Expr,
+    pub then_expr: Expr,
+    pub else_expr: Expr,
+    pub ty: ValueType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserCallExpr {
+    pub name: Box<str>,
+    pub args: Box<[Option<Expr>]>,
+    pub return_type: ValueType,
+}
+
 /// Expression AST node (`IOperandTerm`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expr {
     Int(i64),
-    Str(String),
+    Str(Box<str>),
     Null,
     Var(Box<VariableRef>),
     VarStrArg {
@@ -120,11 +150,7 @@ pub enum Expr {
         arg_index: i32,
         str_expr: Box<Expr>,
     },
-    ErdStrArg {
-        var_name: String,
-        dim: u8,
-        str_expr: Box<Expr>,
-    },
+    ErdStrArg(Box<ErdStrArgExpr>),
     Unary {
         op: OperatorCode,
         operand: Box<Expr>,
@@ -140,24 +166,14 @@ pub enum Expr {
         rhs: Box<Expr>,
         ty: ValueType,
     },
-    Ternary {
-        cond: Box<Expr>,
-        then_expr: Box<Expr>,
-        else_expr: Box<Expr>,
-        ty: ValueType,
-    },
-    StrForm(StrFormExpr),
+    Ternary(Box<TernaryExpr>),
+    StrForm(Box<StrFormExpr>),
     BuiltinCall {
         id: BuiltinMethodId,
-        name: String,
-        args: Vec<Option<Expr>>,
+        args: Box<[Option<Expr>]>,
         return_type: ValueType,
     },
-    UserCall {
-        name: String,
-        args: Vec<Option<Expr>>,
-        return_type: ValueType,
-    },
+    UserCall(Box<UserCallExpr>),
 }
 
 impl Expr {
@@ -166,14 +182,14 @@ impl Expr {
             Self::Int(_)
             | Self::Null
             | Self::VarStrArg { .. }
-            | Self::ErdStrArg { .. }
+            | Self::ErdStrArg(_)
             | Self::UnaryAfter { .. } => ValueType::Int,
             Self::Str(_) | Self::StrForm(_) => ValueType::Str,
             Self::Var(v) => v.value_type,
-            Self::Unary { ty, .. } | Self::Binary { ty, .. } | Self::Ternary { ty, .. } => *ty,
-            Self::BuiltinCall { return_type, .. } | Self::UserCall { return_type, .. } => {
-                *return_type
-            }
+            Self::Unary { ty, .. } | Self::Binary { ty, .. } => *ty,
+            Self::Ternary(t) => t.ty,
+            Self::BuiltinCall { return_type, .. } => *return_type,
+            Self::UserCall(u) => u.return_type,
         }
     }
 
@@ -190,7 +206,7 @@ impl Expr {
 
     pub fn as_const_str(&self) -> Option<&str> {
         match self {
-            Self::Str(s) => Some(s.as_str()),
+            Self::Str(s) => Some(s),
             _ => None,
         }
     }

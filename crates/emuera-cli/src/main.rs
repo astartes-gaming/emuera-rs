@@ -1,8 +1,8 @@
 mod ai_playtest;
 
 use emuera_core::{
-    Config, DiagnosticSink, EmueraError, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937,
-    Warning, WarningLevel,
+    Config, DiagnosticSink, EmueraError, PositionRef, RenameMap, ReplaceConfig, Sfmt19937, Warning,
+    WarningLevel,
 };
 use emuera_data::{ConstantData, GameBase, VariableData};
 use emuera_runtime::{
@@ -11,8 +11,8 @@ use emuera_runtime::{
 };
 use emuera_script::{
     ConsoleQuery, ErbLoadOptions, ErbLoader, EvalContext, HeaderFileLoader, HeaderLoadResult,
-    HeadlessConsoleQuery, IdentifierDictionary, ParseContext, TextAlignment, Value, eval_expr,
-    eval_str_form, parse_expression_str, parse_str_form_str, restructure,
+    HeadlessConsoleQuery, IdentifierDictionary, ParseContext, TextAlignment, Value, VarsRef,
+    eval_expr, eval_str_form, parse_expression_str, parse_str_form_str, restructure,
 };
 use serde::Serialize;
 use std::cell::Cell;
@@ -455,7 +455,7 @@ fn run_eval(
             config: &loaded.config,
             replace: &loaded.replace,
             constant: &loaded.constant,
-            vars: &mut loaded.var_data,
+            vars: VarsRef::ReadWrite(&mut loaded.var_data),
             rng: &mut rng,
             idents: &loaded.idents,
             diag: &mut loaded.diag,
@@ -483,7 +483,7 @@ fn run_eval(
             config: &loaded.config,
             replace: &loaded.replace,
             constant: &loaded.constant,
-            vars: &mut loaded.var_data,
+            vars: VarsRef::ReadWrite(&mut loaded.var_data),
             rng: &mut rng,
             idents: &loaded.idents,
             diag: &mut loaded.diag,
@@ -1037,7 +1037,7 @@ impl ConsoleQuery for CapturedConsole {
         emit_set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
         emit_set_tooltip_delay(self: &mut Self, ms: i32);
         emit_set_tooltip_duration(self: &mut Self, ms: i32);
-        emit_set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
+        emit_set_position(self: &mut Self, position: Option<PositionRef<'_>>, function: &str);
         emit_output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
     }
 }
@@ -1117,7 +1117,7 @@ impl RuntimeConsole for CapturedConsole {
         set_tooltip_color(self: &mut Self, fg: i64, bg: i64);
         set_tooltip_delay(self: &mut Self, ms: i32);
         set_tooltip_duration(self: &mut Self, ms: i32);
-        set_position(self: &mut Self, position: Option<&ScriptPosition>, function: &str);
+        set_position(self: &mut Self, position: Option<PositionRef<'_>>, function: &str);
         output_log(self: &Self, path: &Path, hide_info: bool, config: &Config) -> Result<bool, EmueraError>;
         last_line_is_temporary(self: &Self) -> bool;
         configure(self: &mut Self, config: &Config, replace: &ReplaceConfig);

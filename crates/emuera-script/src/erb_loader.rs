@@ -1,20 +1,23 @@
 use crate::arg_builder::build_instruction_arg;
-use crate::argument::{FunctionParam, InstructionArg, convert_call_args};
+use crate::argument::{CallArgValue, FunctionParam, InstructionArg, convert_call_args};
 use crate::ast::{CaseExpr, Expr, StrFormExpr, StrFormPart, VarTarget, VariableRef};
 use crate::erb_parser::{ParsedLine, SharpDirective, parse_line, parse_sharp_line};
 use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::instruction::{FunctionCode, match_close_name};
 use crate::parser::{ArgsEndWith, ParseContext, TermEndWith, parse_arguments, parse_expression};
-use crate::program::{FunctionLabel, InstructionNode, LabelId, LineKind, LogicalLine, Program};
-use crate::value::{EvalContext, HeadlessConsoleQuery, Value, ValueType};
+use crate::program::{
+    FunctionLabel, GotoLabelData, InstructionNode, InvalidLineData, LabelId, LineKind, LogicalLine,
+    Program,
+};
+use crate::value::{EvalContext, HeadlessConsoleQuery, Value, ValueType, VarsRef};
 use emuera_core::{
     Config, DiagnosticSink, DisplayWarningFlag, EmueraError, EraStreamReader, LexAnalyzeFlag,
-    LexEndWith, LexOptions, LexicalAnalyzer, MacroProvider, ReduceArgumentOnLoadFlag, RenameMap,
-    ReplaceConfig, ScriptPosition, Sfmt19937, StringStream, Warning, WarningLevel, Word,
+    LexEndWith, LexOptions, LexicalAnalyzer, MacroProvider, PositionRef, ReduceArgumentOnLoadFlag,
+    RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937, StringStream, Warning, WarningLevel, Word,
     decode_era_bytes,
 };
-use emuera_core::parallel::{WORKER_STACK_SIZE, for_each_ordered, map_ordered, worker_count};
+use emuera_core::parallel::{WORKER_STACK_SIZE, for_each_ordered, worker_count};
 use emuera_data::{ConstantData, VariableCode, VariableData};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -313,35 +316,69 @@ impl ErbLoader {
             config.sort_with_filename,
         )?;
         let file_count = paths.len();
-        let read_source = |p: &PathBuf| -> Result<ErbSourceFile, EmueraError> {
+        let mut program = Program::default();
+        let (min_level, analysis_mode) = (diag.min_level, diag.analysis_mode);
+        let snapshot = idents.clone();
+        let read_and_pre_parse = |p: &PathBuf| -> Result<PreParsedSource, EmueraError> {
             let bytes = fs::read(p).map_err(|e| {
                 EmueraError::exe(format!("ERB読み込み失敗 {}: {e}", p.display()))
             })?;
             let content = decode_era_bytes(&bytes, config.use_language);
+            drop(bytes);
             let rel = p
                 .strip_prefix(erb_dir)
                 .unwrap_or(p)
                 .to_string_lossy()
                 .replace('/', "\\");
-            Ok(ErbSourceFile {
+            let src = ErbSourceFile {
                 filename: rel,
                 content,
-            })
+            };
+            Ok(pre_parse_source(
+                &src,
+                config,
+                rename,
+                &snapshot,
+                opts,
+                min_level,
+                analysis_mode,
+            ))
         };
-        let sources = map_ordered(&paths, read_source)
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-        let program = Self::load_erb_sources(
-            &sources,
+        let mut first_err: Option<EmueraError> = None;
+        for_each_ordered(&paths, read_and_pre_parse, |file_order, res| {
+            if first_err.is_some() {
+                return;
+            }
+            match res {
+                Ok(pre) => apply_parsed_source(
+                    pre,
+                    file_order,
+                    config,
+                    replace,
+                    constant,
+                    vars,
+                    idents,
+                    diag,
+                    opts,
+                    &mut program,
+                ),
+                Err(e) => first_err = Some(e),
+            }
+        });
+        drop(snapshot);
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        finalize_erb_program(
+            &mut program,
             config,
             replace,
-            rename,
             constant,
             vars,
             idents,
             diag,
             opts,
-        )?;
+        );
         Ok((program, file_count))
     }
 
@@ -365,9 +402,8 @@ impl ErbLoader {
         // private #DIMs come out exactly as with a sequential load.
         let (min_level, analysis_mode) = (diag.min_level, diag.analysis_mode);
         let snapshot = idents.clone();
-        let snapshot = &snapshot;
         let pre_parse = |src: &ErbSourceFile| {
-            pre_parse_source(src, config, rename, snapshot, opts, min_level, analysis_mode)
+            pre_parse_source(src, config, rename, &snapshot, opts, min_level, analysis_mode)
         };
         for_each_ordered(sources, pre_parse, |file_order, pre| {
             apply_parsed_source(
@@ -383,26 +419,9 @@ impl ErbLoader {
                 &mut program,
             );
         });
+        drop(snapshot);
 
-        // Pass 2: Parse formal parameters `@FUNC(arg = default)` (using private #DIMs parsed in Pass 1),
-        // sort labels into event/non-event buckets, resize per-function LOCAL/LOCALS/ARG/ARGS in VariableData,
-        // and register user-defined #FUNCTION/#FUNCTIONS signatures on IdentifierDictionary.
-        set_labels_arg(
-            &mut program,
-            config,
-            replace,
-            constant,
-            vars,
-            idents,
-            diag,
-            opts,
-        );
-        program.sort_labels(idents, config, diag);
-        resize_function_locals(&program, vars);
-
-        // Pass 3: Nest check, argument AST reduction/type-check, intra/inter-function jump linking,
-        // BFS reachability depth, and uncalled/not-found warnings.
-        check_script(
+        finalize_erb_program(
             &mut program,
             config,
             replace,
@@ -415,6 +434,47 @@ impl ErbLoader {
 
         Ok(program)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_erb_program(
+    program: &mut Program,
+    config: &Config,
+    replace: &ReplaceConfig,
+    constant: &ConstantData,
+    vars: &mut VariableData,
+    idents: &mut IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    opts: ErbLoadOptions,
+) {
+    // Pass 2: Parse formal parameters `@FUNC(arg = default)` (using private #DIMs parsed in Pass 1),
+    // sort labels into event/non-event buckets, resize per-function LOCAL/LOCALS/ARG/ARGS in VariableData,
+    // and register user-defined #FUNCTION/#FUNCTIONS signatures on IdentifierDictionary.
+    set_labels_arg(
+        program,
+        config,
+        replace,
+        constant,
+        vars,
+        idents,
+        diag,
+        opts,
+    );
+    program.sort_labels(idents, config, diag);
+    resize_function_locals(program, vars);
+
+    // Pass 3: Nest check, argument AST reduction/type-check, intra/inter-function jump linking,
+    // BFS reachability depth, and uncalled/not-found warnings.
+    check_script(
+        program,
+        config,
+        replace,
+        constant,
+        vars,
+        idents,
+        diag,
+        opts,
+    );
 }
 
 fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), EmueraError> {
@@ -623,12 +683,12 @@ fn apply_parsed_source(
                         }
                     };
                     fl.lines.push(LogicalLine {
-                        position: pos,
-                        kind: LineKind::GotoLabel {
-                            name: lbl.name,
-                            key,
+                        line_no: pos.line_no,
+                        kind: LineKind::GotoLabel(Box::new(GotoLabelData {
+                            name: lbl.name.into_boxed_str(),
+                            key: key.into_boxed_str(),
                             is_duplicate,
-                        },
+                        })),
                     });
                 }
             }
@@ -647,7 +707,7 @@ fn apply_parsed_source(
                         config,
                         replace,
                         constant,
-                        vars,
+                        vars: VarsRef::ReadWrite(vars),
                         rng: &mut rng,
                         idents,
                         diag,
@@ -656,7 +716,7 @@ fn apply_parsed_source(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(&pos),
+                        position: Some(pos.as_ref()),
                     };
                     parse_sharp_line(&after_sharp, &mut eval_ctx, opts.debug_mode)
                 };
@@ -696,7 +756,7 @@ fn apply_parsed_source(
                                 config,
                                 replace,
                                 constant,
-                                vars,
+                                vars: VarsRef::ReadWrite(vars),
                                 rng: &mut rng,
                                 idents,
                                 diag,
@@ -705,7 +765,7 @@ fn apply_parsed_source(
                                 current_function_key: Some(fl.key.clone()),
                                 private_var_defs: Some(&fl.private_vars),
                                 game_dir: None,
-                                position: Some(&pos),
+                                position: Some(pos.as_ref()),
                             };
                             parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
                         };
@@ -729,16 +789,19 @@ fn apply_parsed_source(
                     (code, raw_arg)
                 };
                 program.get_label_mut(label_id).lines.push(LogicalLine {
-                    position: pos,
-                    kind: LineKind::Instruction(Box::new(InstructionNode::new(code, raw_arg))),
+                    line_no: pos.line_no,
+                    kind: LineKind::Instruction(InstructionNode::new(code, raw_arg)),
                 });
             }
             ParsedLine::Invalid { raw, message } => {
                 diag.warn(&message, Some(pos.clone()), WarningLevel::Error);
                 if let Some(label_id) = cur_label {
                     program.get_label_mut(label_id).lines.push(LogicalLine {
-                        position: pos,
-                        kind: LineKind::Invalid { raw, message },
+                        line_no: pos.line_no,
+                        kind: LineKind::Invalid(Box::new(InvalidLineData {
+                            raw: raw.into_boxed_str(),
+                            message: message.into_boxed_str(),
+                        })),
                     });
                 }
             }
@@ -1080,7 +1143,7 @@ fn set_labels_arg(
                         config,
                         replace,
                         constant,
-                        vars,
+                        vars: VarsRef::ReadWrite(vars),
                         rng: &mut rng,
                         idents,
                         diag,
@@ -1089,7 +1152,7 @@ fn set_labels_arg(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(&fl.position),
+                        position: Some(fl.position.as_ref()),
                     };
                     let mut sub_ok = true;
                     for item in subs {
@@ -1194,7 +1257,7 @@ fn set_labels_arg(
                         config,
                         replace,
                         constant,
-                        vars,
+                        vars: VarsRef::ReadWrite(vars),
                         rng: &mut rng,
                         idents,
                         diag,
@@ -1203,10 +1266,10 @@ fn set_labels_arg(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(&fl.position),
+                        position: Some(fl.position.as_ref()),
                     };
                     let mut ok = true;
-                    for a in &mut v.args {
+                    for a in v.args.iter_mut() {
                         let taken = std::mem::replace(a, Expr::Null);
                         match restructure(taken, &mut eval_ctx) {
                             Ok(folded) => *a = folded,
@@ -1240,14 +1303,14 @@ fn set_labels_arg(
             };
 
             if var.is_calc || var.is_const {
-                let msg = format!("関数@{}の引数には代入可能な変数を指定してください({})", fl.name, var.name);
+                let msg = format!("関数@{}の引数には代入可能な変数を指定してください({})", fl.name, var.name());
                 diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
                 fl.mark_error(msg);
                 failed = true;
                 break;
             }
             if !var.is_ref && var.is_no_arg && (var.dimensions > 1 || var.is_chara) {
-                let msg = format!("関数@{}の配列引数{}の要素が指定されていません", fl.name, var.name);
+                let msg = format!("関数@{}の配列引数{}の要素が指定されていません", fl.name, var.name());
                 diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
                 fl.mark_error(msg);
                 failed = true;
@@ -1269,7 +1332,7 @@ fn set_labels_arg(
             }
 
             if config.check_duplicate_identifier {
-                warn_erd_identifier_duplicate(&var.name, constant, diag, &fl.position);
+                warn_erd_identifier_duplicate(var.name(), constant, diag, &fl.position);
             }
 
             // Track ARG/ARGS required minimum length (`LabelDictionary.SortLabels`)
@@ -1278,7 +1341,7 @@ fn set_labels_arg(
                     code: VariableCode::ARG,
                     ..
                 } => {
-                    if let [Expr::Int(i)] = var.args.as_slice()
+                    if let [Expr::Int(i)] = var.args.as_ref()
                         && *i >= 0
                     {
                         max_arg_len = max_arg_len.max(*i as usize + 1);
@@ -1288,7 +1351,7 @@ fn set_labels_arg(
                     code: VariableCode::ARGS,
                     ..
                 } => {
-                    if let [Expr::Int(i)] = var.args.as_slice()
+                    if let [Expr::Int(i)] = var.args.as_ref()
                         && *i >= 0
                     {
                         max_args_len = max_args_len.max(*i as usize + 1);
@@ -1298,10 +1361,10 @@ fn set_labels_arg(
             }
 
             // Duplicate check (`checkSameTerm` Lv1 warning)
-            let sig_key = format!("{}::{:?}", var.name, var.args);
+            let sig_key = format!("{}::{:?}", var.name(), var.args);
             if !seen_vars.insert(sig_key) {
                 diag.warn(
-                    format!("関数@{}の引数{}が重複して指定されています", fl.name, var.name),
+                    format!("関数@{}の引数{}が重複して指定されています", fl.name, var.name()),
                     Some(fl.position.clone()),
                     WarningLevel::Warn,
                 );
@@ -1330,7 +1393,7 @@ fn set_labels_arg(
                 if var.is_ref {
                     let msg = format!(
                         "関数@{}の参照型引数{}に初期値は定義できません",
-                        fl.name, var.name
+                        fl.name, var.name()
                     );
                     diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
                     fl.mark_error(msg);
@@ -1360,7 +1423,7 @@ fn set_labels_arg(
                             config,
                             replace,
                             constant,
-                            vars,
+                            vars: VarsRef::ReadWrite(vars),
                             rng: &mut rng,
                             idents,
                             diag,
@@ -1369,14 +1432,14 @@ fn set_labels_arg(
                             current_function_key: Some(fl.key.clone()),
                             private_var_defs: Some(&fl.private_vars),
                             game_dir: None,
-                            position: Some(&fl.position),
+                            position: Some(fl.position.as_ref()),
                         };
                         match restructure(e, &mut eval_ctx) {
                             Ok(Expr::Int(i)) => {
                                 if var.value_type != ValueType::Int {
                                     let msg = format!(
                                         "関数@{}の引数{}の型と初期値の型が一致していません",
-                                        fl.name, var.name
+                                        fl.name, var.name()
                                     );
                                     diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
                                     fl.mark_error(msg);
@@ -1389,14 +1452,14 @@ fn set_labels_arg(
                                 if var.value_type != ValueType::Str {
                                     let msg = format!(
                                         "関数@{}の引数{}の型と初期値の型が一致していません",
-                                        fl.name, var.name
+                                        fl.name, var.name()
                                     );
                                     diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
                                     fl.mark_error(msg);
                                     failed = true;
                                     break;
                                 }
-                                default_val = Some(Value::Str(s));
+                                default_val = Some(Value::Str(s.into_string()));
                             }
                             Ok(_) => {
                                 let msg = format!(
@@ -1419,7 +1482,7 @@ fn set_labels_arg(
                     Ok(None) => {
                         let msg = format!(
                             "関数@{}の引数{}の'='の後に初期値がありません",
-                            fl.name, var.name
+                            fl.name, var.name()
                         );
                         diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
                         fl.mark_error(msg);
@@ -1486,6 +1549,12 @@ fn set_labels_arg(
             }
         }
     }
+    // Formal parameters are now parsed; drop raw signature text so it does not linger in RAM.
+    for fl in &mut program.labels {
+        if !fl.raw_arg_text.is_empty() {
+            fl.raw_arg_text = String::new();
+        }
+    }
 }
 
 fn resize_function_locals(program: &Program, vars: &mut VariableData) {
@@ -1536,7 +1605,7 @@ fn check_script(
     config: &Config,
     replace: &ReplaceConfig,
     constant: &ConstantData,
-    vars: &mut VariableData,
+    vars: &VariableData,
     idents: &IdentifierDictionary,
     diag: &mut DiagnosticSink,
     opts: ErbLoadOptions,
@@ -1557,40 +1626,46 @@ fn check_script(
     };
     let label_count = program.labels.len();
     let mut use_call_form = false;
+    let mut extra_user_calls = vec![Vec::new(); label_count];
 
-    // Steps A/B only touch their own label, so large programs check chunks of labels on worker
-    // threads. Building arguments only reads `vars`, but it takes `&mut`, so each worker gets its
-    // own copy. Diagnostics are replayed in label order afterwards, exactly as a sequential run.
+    // Steps A/B only read `vars` (enforced via `VarsRef::ReadOnly`), so workers share `&VariableData`
+    // without cloning it. Diagnostics are replayed in label order afterwards.
     const CHUNK: usize = 256;
     const MAX_WORKERS: usize = 8;
     let workers = worker_count(label_count / CHUNK, MAX_WORKERS);
     if workers <= 1 {
-        for fl in &mut program.labels {
-            use_call_form |= check_label_args(fl, &env, vars, diag);
+        for (idx, fl) in program.labels.iter_mut().enumerate() {
+            use_call_form |= check_label_args(fl, &env, vars, diag, &mut extra_user_calls[idx]);
         }
     } else {
         let (min_level, analysis_mode) = (diag.min_level, diag.analysis_mode);
-        let shared_vars: &VariableData = vars;
         let queue = std::sync::Mutex::new(program.labels.chunks_mut(CHUNK).enumerate());
         let results = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let work = || {
-                    let mut vars = shared_vars.clone();
                     loop {
                         let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                         let Some((chunk_idx, chunk)) = next else {
                             break;
                         };
+                        let base = chunk_idx * CHUNK;
                         let mut local = DiagnosticSink::new(min_level, analysis_mode);
                         let mut chunk_call_form = false;
-                        for fl in chunk {
-                            chunk_call_form |= check_label_args(fl, &env, &mut vars, &mut local);
+                        let mut chunk_user_calls = Vec::new();
+                        for (offset, fl) in chunk.iter_mut().enumerate() {
+                            let mut calls = Vec::new();
+                            chunk_call_form |=
+                                check_label_args(fl, &env, vars, &mut local, &mut calls);
+                            if !calls.is_empty() {
+                                chunk_user_calls.push((base + offset, calls));
+                            }
                         }
                         results.lock().unwrap_or_else(|e| e.into_inner()).push((
                             chunk_idx,
                             local.drain(),
                             chunk_call_form,
+                            chunk_user_calls,
                         ));
                     }
                 };
@@ -1602,10 +1677,13 @@ fn check_script(
         });
         let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
         results.sort_by_key(|(chunk_idx, ..)| *chunk_idx);
-        for (_, warnings, chunk_call_form) in results {
+        for (_, warnings, chunk_call_form, chunk_user_calls) in results {
             use_call_form |= chunk_call_form;
             for w in warnings {
                 diag.warn(w.message, w.position, w.level);
+            }
+            for (idx, calls) in chunk_user_calls {
+                extra_user_calls[idx] = calls;
             }
         }
     }
@@ -1615,11 +1693,44 @@ fn check_script(
         if program.labels[label_idx].is_error {
             continue;
         }
-        set_jump_to_label(program, LabelId(label_idx), config, idents, diag);
+        set_jump_to_label(
+            program,
+            LabelId(label_idx),
+            config,
+            idents,
+            diag,
+            !need_reduce,
+        );
     }
 
     // Step D: BFS call graph depth & uncalled warnings
-    compute_call_depth_and_warn(program, config, idents, diag, use_call_form);
+    compute_call_depth_and_warn(
+        program,
+        config,
+        idents,
+        diag,
+        use_call_form,
+        &extra_user_calls,
+    );
+}
+
+fn is_link_checked_code(code: FunctionCode) -> bool {
+    matches!(
+        code,
+        FunctionCode::GOTO
+            | FunctionCode::TRYGOTO
+            | FunctionCode::TRYCGOTO
+            | FunctionCode::RETURNF
+            | FunctionCode::CALLEVENT
+            | FunctionCode::CALL
+            | FunctionCode::JUMP
+            | FunctionCode::TRYCALL
+            | FunctionCode::TRYJUMP
+            | FunctionCode::TRYCCALL
+            | FunctionCode::TRYCJUMP
+            | FunctionCode::CALLF
+            | FunctionCode::FUNC
+    )
 }
 
 /// Read-only inputs of Pass 3 steps A/B.
@@ -1638,8 +1749,9 @@ struct ArgCheckEnv<'a> {
 fn check_label_args(
     fl: &mut FunctionLabel,
     env: &ArgCheckEnv<'_>,
-    vars: &mut VariableData,
+    vars: &VariableData,
     diag: &mut DiagnosticSink,
+    extra_user_calls: &mut Vec<String>,
 ) -> bool {
     if fl.is_error {
         return false;
@@ -1652,6 +1764,7 @@ fn check_label_args(
 
     // Step B: setArgument
     let label_key = fl.key.clone();
+    let file = fl.position.filename.clone();
     let mut rng = env.seeded_rng.clone();
     let mut console = HeadlessConsoleQuery::default();
     let FunctionLabel {
@@ -1660,10 +1773,8 @@ fn check_label_args(
         ..
     } = fl;
     for line in lines.iter_mut() {
-        let LogicalLine {
-            position: line_pos,
-            kind,
-        } = line;
+        let LogicalLine { line_no, kind } = line;
+        let line_no = *line_no;
         let LineKind::Instruction(node) = kind else {
             continue;
         };
@@ -1684,10 +1795,11 @@ fn check_label_args(
         ) {
             use_call_form = true;
         }
+        let pos_ref = PositionRef::new(&file, line_no);
         if node.code == FunctionCode::REPEAT && env.idents.is_forbidden_var(VariableCode::COUNT) {
             diag.warn(
                 "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります",
-                Some(line_pos.clone()),
+                Some(pos_ref.to_owned()),
                 WarningLevel::Warn,
             );
         }
@@ -1701,7 +1813,7 @@ fn check_label_args(
                 config: env.config,
                 replace: env.replace,
                 constant: env.constant,
-                vars: &mut *vars,
+                vars: VarsRef::ReadOnly(vars),
                 rng: &mut rng,
                 idents: env.idents,
                 diag: &mut *diag,
@@ -1710,15 +1822,24 @@ fn check_label_args(
                 current_function_key: Some(label_key.clone()),
                 private_var_defs: Some(&*private_vars),
                 game_dir: None,
-                position: Some(&line_pos),
+                position: Some(pos_ref),
             };
             build_instruction_arg(node.code, &node.raw_arg, &mut eval_ctx, opts.debug_mode)
         };
         match built {
-            Ok(arg) => node.arg = Some(Box::new(arg)),
+            Ok(arg) => {
+                if env.need_reduce
+                    || matches!(arg, InstructionArg::Void)
+                    || is_link_checked_code(node.code)
+                {
+                    node.set_arg(arg);
+                } else {
+                    collect_arg_user_calls(&arg, extra_user_calls);
+                }
+            }
             Err(e) => {
                 let msg = e.to_string();
-                diag.warn(&msg, Some(line_pos.clone()), WarningLevel::Error);
+                diag.warn(&msg, Some(pos_ref.to_owned()), WarningLevel::Error);
                 node.mark_error(msg);
             }
         }
@@ -1730,10 +1851,11 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
     let mut stack: Vec<NestFrame> = Vec::new();
     let mut pending_sif: Option<usize> = None;
     let is_method = fl.method_return_type.is_some();
+    let file = fl.position.filename.clone();
 
     let line_len = fl.lines.len();
     for idx in 0..line_len {
-        let pos = fl.lines[idx].position.clone();
+        let pos = ScriptPosition::new(file.clone(), fl.lines[idx].line_no);
         match &fl.lines[idx].kind {
             LineKind::GotoLabel { .. } => {
                 if let Some(sif_idx) = pending_sif.take() {
@@ -1791,7 +1913,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             n.mark_error(msg);
                         }
                     } else if let Some(sif_node) = fl.lines[sif_idx].as_instruction_mut() {
-                        sif_node.jump_to_line = Some(idx + 1);
+                        sif_node.set_jump_to_line(Some(idx + 1));
                     }
                 }
 
@@ -1877,7 +1999,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                     && let Some(prev_node) =
                                         fl.lines[prev_branch].as_instruction_mut()
                                 {
-                                    prev_node.jump_to_line = Some(idx);
+                                    prev_node.set_jump_to_line(Some(idx));
                                 }
                                 top.branches.push(idx);
                                 if code == FunctionCode::ELSE {
@@ -1901,11 +2023,11 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                 && let Some(prev_node) =
                                     fl.lines[prev_branch].as_instruction_mut()
                             {
-                                prev_node.jump_to_line = Some(idx);
+                                prev_node.set_jump_to_line(Some(idx));
                             }
                             for b in frame.branches {
                                 if let Some(b_node) = fl.lines[b].as_instruction_mut() {
-                                    b_node.jump_to_end = Some(idx);
+                                    b_node.set_jump_to_end(Some(idx));
                                 }
                             }
                         } else {
@@ -1934,13 +2056,13 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                     && let Some(prev_node) =
                                         fl.lines[prev_branch].as_instruction_mut()
                                 {
-                                    prev_node.jump_to_line = Some(idx);
+                                    prev_node.set_jump_to_line(Some(idx));
                                 }
                                 top.branches.push(idx);
                                 top.has_case = true;
                                 if let Some(sel_node) = fl.lines[top.open_idx].as_instruction_mut()
                                 {
-                                    sel_node.case_jumps.push(idx);
+                                    sel_node.push_case_jump(idx);
                                 }
                                 if code == FunctionCode::CASEELSE {
                                     top.in_else_or_catch = true;
@@ -1964,14 +2086,14 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                 && let Some(prev_node) =
                                     fl.lines[prev_branch].as_instruction_mut()
                             {
-                                prev_node.jump_to_line = Some(idx);
+                                prev_node.set_jump_to_line(Some(idx));
                             }
                             if let Some(sel_node) = fl.lines[frame.open_idx].as_instruction_mut() {
-                                sel_node.case_jumps.push(idx);
+                                sel_node.push_case_jump(idx);
                             }
                             for b in frame.branches {
                                 if let Some(b_node) = fl.lines[b].as_instruction_mut() {
-                                    b_node.jump_to_end = Some(idx);
+                                    b_node.set_jump_to_end(Some(idx));
                                 }
                             }
                         } else {
@@ -1999,8 +2121,8 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             let frame = stack.pop().unwrap();
                             if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
                             {
-                                open_node.jump_to_line = Some(idx);
-                                open_node.jump_to_end = Some(idx);
+                                open_node.set_jump_to_line(Some(idx));
+                                open_node.set_jump_to_end(Some(idx));
                             }
                             for &b in &frame.branches {
                                 if b != frame.open_idx
@@ -2010,13 +2132,13 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                         bn.code,
                                         FunctionCode::BREAK | FunctionCode::CONTINUE
                                     ) {
-                                        bn.jump_to_line = Some(idx);
+                                        bn.set_jump_to_line(Some(idx));
                                     }
-                                    bn.jump_to_end = Some(idx);
+                                    bn.set_jump_to_end(Some(idx));
                                 }
                             }
                             if let Some(close_node) = fl.lines[idx].as_instruction_mut() {
-                                close_node.jump_to_line = Some(frame.open_idx);
+                                close_node.set_jump_to_line(Some(frame.open_idx));
                             }
                         } else {
                             let msg = format!(
@@ -2060,7 +2182,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                 if let Some(open_node) =
                                     fl.lines[top.open_idx].as_instruction_mut()
                                 {
-                                    open_node.jump_to_line = Some(idx);
+                                    open_node.set_jump_to_line(Some(idx));
                                 }
                             }
                         } else {
@@ -2078,9 +2200,9 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             let frame = stack.pop().unwrap();
                             for b in frame.branches {
                                 if let Some(bn) = fl.lines[b].as_instruction_mut() {
-                                    bn.jump_to_end = Some(idx);
-                                    if bn.jump_to_line.is_none() {
-                                        bn.jump_to_line = Some(idx);
+                                    bn.set_jump_to_end(Some(idx));
+                                    if bn.jump_to_line().is_none() {
+                                        bn.set_jump_to_line(Some(idx));
                                     }
                                 }
                             }
@@ -2099,8 +2221,8 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             let frame = stack.pop().unwrap();
                             if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
                             {
-                                open_node.jump_to_line = Some(idx);
-                                open_node.jump_to_end = Some(idx);
+                                open_node.set_jump_to_line(Some(idx));
+                                open_node.set_jump_to_end(Some(idx));
                             }
                         } else {
                             let msg = "対応するNOSKIPのないENDNOSKIPです";
@@ -2117,8 +2239,8 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             let frame = stack.pop().unwrap();
                             if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
                             {
-                                open_node.jump_to_line = Some(idx);
-                                open_node.jump_to_end = Some(idx);
+                                open_node.set_jump_to_line(Some(idx));
+                                open_node.set_jump_to_end(Some(idx));
                             }
                         } else {
                             let msg = "対応するDATALISTのないENDLISTです";
@@ -2135,8 +2257,8 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             let frame = stack.pop().unwrap();
                             if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
                             {
-                                open_node.jump_to_line = Some(idx);
-                                open_node.jump_to_end = Some(idx);
+                                open_node.set_jump_to_line(Some(idx));
+                                open_node.set_jump_to_end(Some(idx));
                             }
                         } else {
                             let msg = "対応するPRINTDATA/STRDATAのないENDDATAです";
@@ -2153,8 +2275,8 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             let frame = stack.pop().unwrap();
                             if let Some(open_node) = fl.lines[frame.open_idx].as_instruction_mut()
                             {
-                                open_node.jump_to_line = Some(idx);
-                                open_node.jump_to_end = Some(idx);
+                                open_node.set_jump_to_line(Some(idx));
+                                open_node.set_jump_to_end(Some(idx));
                             }
                         } else {
                             let msg = "対応するTRY*LISTのないENDFUNCです";
@@ -2196,7 +2318,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
     }
 
     if let Some(sif_idx) = pending_sif {
-        let pos = fl.lines[sif_idx].position.clone();
+        let pos = fl.pos_for_line(fl.lines[sif_idx].line_no);
         let msg = "SIF文の直後に関数が終了しています";
         diag.warn(msg, Some(pos), WarningLevel::Error);
         if let Some(n) = fl.lines[sif_idx].as_instruction_mut() {
@@ -2205,7 +2327,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
     }
 
     for unclosed in stack {
-        let pos = fl.lines[unclosed.open_idx].position.clone();
+        let pos = fl.pos_for_line(fl.lines[unclosed.open_idx].line_no);
         let closer = match_close_name(unclosed.code);
         let msg = format!(
             "{}に対応する{}がありません",
@@ -2225,6 +2347,7 @@ fn set_jump_to_label(
     config: &Config,
     idents: &IdentifierDictionary,
     diag: &mut DiagnosticSink,
+    drop_linked_goto_arg: bool,
 ) {
     let line_len = program.labels[label_id.0].lines.len();
     let method_ret_type = program.labels[label_id.0].method_return_type;
@@ -2232,32 +2355,17 @@ fn set_jump_to_label(
 
     for line_idx in 0..line_len {
         let (pos, code, arg_opt) = {
-            let line = &program.labels[label_id.0].lines[line_idx];
+            let fl = &program.labels[label_id.0];
+            let line = &fl.lines[line_idx];
             let Some(node) = line.as_instruction() else {
                 continue;
             };
             // Only these codes are linked below; skip the rest before cloning their argument
             // (IF/ENDIF/CASE... make up most lines of a large variant).
-            let linked = matches!(
-                node.code,
-                FunctionCode::GOTO
-                    | FunctionCode::TRYGOTO
-                    | FunctionCode::TRYCGOTO
-                    | FunctionCode::RETURNF
-                    | FunctionCode::CALLEVENT
-                    | FunctionCode::CALL
-                    | FunctionCode::JUMP
-                    | FunctionCode::TRYCALL
-                    | FunctionCode::TRYJUMP
-                    | FunctionCode::TRYCCALL
-                    | FunctionCode::TRYCJUMP
-                    | FunctionCode::CALLF
-                    | FunctionCode::FUNC
-            );
-            if node.is_error || !linked {
+            if node.is_error || !is_link_checked_code(node.code) {
                 continue;
             }
-            (line.position.clone(), node.code, node.arg.as_deref().cloned())
+            (fl.line_position(line_idx), node.code, node.arg.get().cloned())
         };
 
         let Some(arg) = arg_opt else {
@@ -2267,16 +2375,24 @@ fn set_jump_to_label(
         match code {
             FunctionCode::GOTO | FunctionCode::TRYGOTO | FunctionCode::TRYCGOTO => {
                 if let InstructionArg::Goto {
-                    label: Expr::Str(target_name),
+                    label,
                     is_form: false,
                 } = arg
+                    && let Expr::Str(target_name) = *label
                 {
                     let target_key = idents.norm_func(&target_name);
                     if let Some(&target_idx) = goto_map.get(&target_key) {
+                        let target_ok = !program.labels[label_id.0]
+                            .lines
+                            .get(target_idx)
+                            .is_some_and(|l| l.is_error());
                         if let Some(node) =
                             program.labels[label_id.0].lines[line_idx].as_instruction_mut()
                         {
-                            node.jump_to_line = Some(target_idx);
+                            node.set_jump_to_line(Some(target_idx));
+                            if drop_linked_goto_arg && target_ok {
+                                node.arg.set(InstructionArg::Void);
+                            }
                         }
                     } else if code == FunctionCode::GOTO {
                         let msg = format!("ジャンプ先ラベル\"${target_name}\"が見つかりません");
@@ -2321,7 +2437,7 @@ fn set_jump_to_label(
                         if let Some(node) =
                             program.labels[label_id.0].lines[line_idx].as_instruction_mut()
                         {
-                            node.jump_to_event = Some(key);
+                            node.set_jump_to_event(Some(key));
                         }
                     } else if !idents.is_event_label_name(sub_name) {
                         let msg =
@@ -2342,13 +2458,11 @@ fn set_jump_to_label(
             | FunctionCode::TRYCCALL
             | FunctionCode::TRYCJUMP
             | FunctionCode::CALLF => {
-                if let InstructionArg::Call {
-                    name: Expr::Str(target_name),
-                    args,
-                    is_form: false,
-                    ..
-                } = &arg
+                if let InstructionArg::Call(call_arg) = &arg
+                    && !call_arg.is_form
+                    && let Expr::Str(target_name) = &call_arg.name
                 {
+                    let args = &call_arg.args;
                     let key = idents.norm_func(target_name);
                     if let Some(target_id) = program.non_event_labels.get(&key).copied() {
                         let target_fn = &program.labels[target_id.0];
@@ -2383,12 +2497,14 @@ fn set_jump_to_label(
                                     if let Some(node) = program.labels[label_id.0].lines[line_idx]
                                         .as_instruction_mut()
                                     {
-                                        node.jump_to_label = Some(target_id);
-                                        if let Some(InstructionArg::Call {
-                                            converted: slot, ..
-                                        }) = node.arg.as_deref_mut()
+                                        node.set_jump_to_label(Some(target_id));
+                                        if let Some(InstructionArg::Call(call_mut)) =
+                                            node.arg.get_mut()
                                         {
-                                            *slot = Some(converted);
+                                            call_mut.converted = Some(converted);
+                                            if code != FunctionCode::CALLF {
+                                                call_mut.args = Box::new([]);
+                                            }
                                         }
                                     }
                                 }
@@ -2405,7 +2521,7 @@ fn set_jump_to_label(
                         } else if let Some(node) =
                             program.labels[label_id.0].lines[line_idx].as_instruction_mut()
                         {
-                            node.jump_to_label = Some(target_id);
+                            node.set_jump_to_label(Some(target_id));
                         }
                     } else if code != FunctionCode::CALLF
                         && config.compati_call_event
@@ -2414,7 +2530,7 @@ fn set_jump_to_label(
                         if let Some(node) =
                             program.labels[label_id.0].lines[line_idx].as_instruction_mut()
                         {
-                            node.jump_to_event = Some(key);
+                            node.set_jump_to_event(Some(key));
                         }
                     } else if !code.is_try() {
                         warn_with_flag(
@@ -2427,13 +2543,11 @@ fn set_jump_to_label(
                 }
             }
             FunctionCode::FUNC => {
-                if let InstructionArg::Call {
-                    name: Expr::StrForm(sf),
-                    args,
-                    ..
-                } = &arg
+                if let InstructionArg::Call(call_arg) = &arg
+                    && let Expr::StrForm(sf) = &call_arg.name
                     && sf.parts.is_empty()
                 {
+                    let args = &call_arg.args;
                     let target_name = sf.literals.join("");
                     let key = idents.norm_func(&target_name);
                     if let Some(target_id) = program.non_event_labels.get(&key).copied() {
@@ -2445,12 +2559,10 @@ fn set_jump_to_label(
                             && let Some(node) =
                                 program.labels[label_id.0].lines[line_idx].as_instruction_mut()
                         {
-                            node.jump_to_label = Some(target_id);
-                            if let Some(InstructionArg::Call {
-                                converted: slot, ..
-                            }) = node.arg.as_deref_mut()
-                            {
-                                *slot = Some(converted);
+                            node.set_jump_to_label(Some(target_id));
+                            if let Some(InstructionArg::Call(call_mut)) = node.arg.get_mut() {
+                                call_mut.converted = Some(converted);
+                                call_mut.args = Box::new([]);
                             }
                         }
                     }
@@ -2481,6 +2593,7 @@ fn compute_call_depth_and_warn(
     idents: &IdentifierDictionary,
     diag: &mut DiagnosticSink,
     use_call_form: bool,
+    extra_user_calls: &[Vec<String>],
 ) {
     let mut queue: VecDeque<LabelId> = VecDeque::new();
     for label in &mut program.labels {
@@ -2494,21 +2607,24 @@ fn compute_call_depth_and_warn(
     while let Some(caller_id) = queue.pop_front() {
         let caller_depth = program.labels[caller_id.0].depth.unwrap_or(0);
         let mut outgoing: Vec<LabelId> = Vec::new();
-        let mut user_call_names: Vec<String> = Vec::new();
+        let mut user_call_names: Vec<String> = extra_user_calls
+            .get(caller_id.0)
+            .cloned()
+            .unwrap_or_default();
 
         for line in &program.labels[caller_id.0].lines {
             let Some(node) = line.as_instruction() else {
                 continue;
             };
-            if let Some(target_id) = node.jump_to_label {
+            if let Some(target_id) = node.jump_to_label() {
                 outgoing.push(target_id);
             }
-            if let Some(event_key) = &node.jump_to_event
+            if let Some(event_key) = node.jump_to_event()
                 && let Some(bucket) = program.event_labels.get(event_key)
             {
                 outgoing.extend(bucket.ordered_labels());
             }
-            if let Some(arg) = &node.arg {
+            if let Some(arg) = node.arg.get() {
                 collect_arg_user_calls(arg, &mut user_call_names);
             }
         }
@@ -2580,9 +2696,9 @@ fn collect_form_user_calls(sf: &StrFormExpr, out: &mut Vec<String>) {
 
 fn collect_expr_user_calls(expr: &Expr, out: &mut Vec<String>) {
     match expr {
-        Expr::UserCall { name, args, .. } => {
-            out.push(name.clone());
-            for a in args.iter().flatten() {
+        Expr::UserCall(u) => {
+            out.push(u.name.to_string());
+            for a in u.args.iter().flatten() {
                 collect_expr_user_calls(a, out);
             }
         }
@@ -2600,19 +2716,13 @@ fn collect_expr_user_calls(expr: &Expr, out: &mut Vec<String>) {
             collect_expr_user_calls(lhs, out);
             collect_expr_user_calls(rhs, out);
         }
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            collect_expr_user_calls(cond, out);
-            collect_expr_user_calls(then_expr, out);
-            collect_expr_user_calls(else_expr, out);
+        Expr::Ternary(t) => {
+            collect_expr_user_calls(&t.cond, out);
+            collect_expr_user_calls(&t.then_expr, out);
+            collect_expr_user_calls(&t.else_expr, out);
         }
-        Expr::VarStrArg { str_expr, .. } | Expr::ErdStrArg { str_expr, .. } => {
-            collect_expr_user_calls(str_expr, out);
-        }
+        Expr::VarStrArg { str_expr, .. } => collect_expr_user_calls(str_expr, out),
+        Expr::ErdStrArg(e) => collect_expr_user_calls(&e.str_expr, out),
         Expr::Int(_) | Expr::Str(_) | Expr::Null => {}
     }
 }
@@ -2631,15 +2741,18 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
         InstructionArg::OptInt(Some(e))
         | InstructionArg::OptStr(Some(e))
         | InstructionArg::ReturnF(Some(e)) => collect_expr_user_calls(e, out),
-        InstructionArg::StrOptInt { text: file, int: hide_info } => {
-            file.iter().chain(hide_info.iter()).for_each(|e| collect_expr_user_calls(e, out));
+        InstructionArg::StrOptInt(a) => {
+            a.text
+                .iter()
+                .chain(a.int.iter())
+                .for_each(|e| collect_expr_user_calls(e, out));
         }
         InstructionArg::OptInt(None)
         | InstructionArg::OptionalVar(_)
         | InstructionArg::OptStr(None)
         | InstructionArg::ReturnF(None) => {}
-        InstructionArg::PrintImg { srcs, dims } => {
-            for e in srcs.iter().chain(dims) {
+        InstructionArg::PrintImg(a) => {
+            for e in a.srcs.iter().chain(&a.dims) {
                 collect_expr_user_calls(e, out);
             }
         }
@@ -2654,21 +2767,30 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 collect_form_user_calls(sf, out);
             }
         }
-        InstructionArg::Set {
-            lhs, rhs, raw_str, ..
-        } => {
-            collect_var_user_calls(lhs, out);
-            for e in rhs {
+        InstructionArg::Set(a) => {
+            collect_var_user_calls(&a.lhs, out);
+            for e in &a.rhs {
                 collect_expr_user_calls(e, out);
             }
-            if let Some(sf) = raw_str {
+            if let Some(sf) = &a.raw_str {
                 collect_form_user_calls(sf, out);
             }
         }
-        InstructionArg::Call { name, args, .. } => {
-            collect_expr_user_calls(name, out);
-            for a in args.iter().flatten() {
-                collect_expr_user_calls(a, out);
+        InstructionArg::Call(a) => {
+            collect_expr_user_calls(&a.name, out);
+            for arg_expr in a.args.iter().flatten() {
+                collect_expr_user_calls(arg_expr, out);
+            }
+            if let Some(conv) = &a.converted {
+                for val in &conv.values {
+                    match val {
+                        CallArgValue::Expr(e) | CallArgValue::AutoToStr(e) => {
+                            collect_expr_user_calls(e, out);
+                        }
+                        CallArgValue::RefVar(v) => collect_var_user_calls(v, out),
+                        CallArgValue::DefaultInt(_) | CallArgValue::DefaultStr(_) => {}
+                    }
+                }
             }
         }
         InstructionArg::Goto { label, .. } => collect_expr_user_calls(label, out),
@@ -2679,154 +2801,102 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 }
             }
         }
-        InstructionArg::PrintButton { text, val } => {
-            collect_expr_user_calls(text, out);
-            collect_expr_user_calls(val, out);
+        InstructionArg::PrintButton(a) => {
+            collect_expr_user_calls(&a.text, out);
+            collect_expr_user_calls(&a.val, out);
         }
-        InstructionArg::Times { var, .. } | InstructionArg::StrData(var) => {
-            collect_var_user_calls(var, out);
-        }
+        InstructionArg::Times(a) => collect_var_user_calls(&a.var, out),
+        InstructionArg::StrData(var) => collect_var_user_calls(var, out),
         InstructionArg::PrintData(Some(var)) => collect_var_user_calls(var, out),
         InstructionArg::PrintData(None) => {}
-        InstructionArg::Bar { val, max, width } => {
-            collect_expr_user_calls(val, out);
-            collect_expr_user_calls(max, out);
-            collect_expr_user_calls(width, out);
+        InstructionArg::Bar(a) => {
+            collect_expr_user_calls(&a.val, out);
+            collect_expr_user_calls(&a.max, out);
+            collect_expr_user_calls(&a.width, out);
         }
-        InstructionArg::Swap { lhs, rhs } => {
-            collect_var_user_calls(lhs, out);
-            collect_var_user_calls(rhs, out);
+        InstructionArg::Swap(a) => {
+            collect_var_user_calls(&a.lhs, out);
+            collect_var_user_calls(&a.rhs, out);
         }
-        InstructionArg::BitOp { var, bits } => {
-            collect_var_user_calls(var, out);
-            for b in bits {
+        InstructionArg::BitOp(a) => {
+            collect_var_user_calls(&a.var, out);
+            for b in &a.bits {
                 collect_expr_user_calls(b, out);
             }
         }
-        InstructionArg::VarSet {
-            var,
-            val,
-            start,
-            end,
-        } => {
-            collect_var_user_calls(var, out);
-            if let Some(e) = val {
-                collect_expr_user_calls(e, out);
-            }
-            if let Some(e) = start {
-                collect_expr_user_calls(e, out);
-            }
-            if let Some(e) = end {
+        InstructionArg::VarSet(a) => {
+            collect_var_user_calls(&a.var, out);
+            for e in [&a.val, &a.start, &a.end].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::CVarSet {
-            var,
-            index,
-            val,
-            start,
-            end,
-        } => {
-            collect_var_user_calls(var, out);
-            if let Some(e) = index {
-                collect_expr_user_calls(e, out);
-            }
-            if let Some(e) = val {
-                collect_expr_user_calls(e, out);
-            }
-            if let Some(e) = start {
-                collect_expr_user_calls(e, out);
-            }
-            if let Some(e) = end {
+        InstructionArg::CVarSet(a) => {
+            collect_var_user_calls(&a.var, out);
+            for e in [&a.index, &a.val, &a.start, &a.end].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::ArrayShift {
-            var,
-            shift,
-            fill,
-            start,
-            count,
-        } => {
-            collect_var_user_calls(var, out);
-            collect_expr_user_calls(shift, out);
-            collect_expr_user_calls(fill, out);
-            if let Some(e) = start {
-                collect_expr_user_calls(e, out);
-            }
-            if let Some(e) = count {
+        InstructionArg::ArrayShift(a) => {
+            collect_var_user_calls(&a.var, out);
+            collect_expr_user_calls(&a.shift, out);
+            collect_expr_user_calls(&a.fill, out);
+            for e in [&a.start, &a.count].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::ArrayRemove { var, start, count } => {
-            collect_var_user_calls(var, out);
-            collect_expr_user_calls(start, out);
-            collect_expr_user_calls(count, out);
+        InstructionArg::ArrayRemove(a) => {
+            collect_var_user_calls(&a.var, out);
+            collect_expr_user_calls(&a.start, out);
+            collect_expr_user_calls(&a.count, out);
         }
-        InstructionArg::ArraySort {
-            var, start, count, locale, ..
-        } => {
-            collect_var_user_calls(var, out);
-            for e in [start, count, locale].into_iter().flatten() {
+        InstructionArg::ArraySort(a) => {
+            collect_var_user_calls(&a.var, out);
+            for e in [&a.start, &a.count, &a.locale].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::MatchAll { var, value, start, end, .. } => {
-            collect_var_user_calls(var, out);
-            collect_expr_user_calls(value, out);
-            for e in [start, end].into_iter().flatten() {
+        InstructionArg::MatchAll(a) => {
+            collect_var_user_calls(&a.var, out);
+            collect_expr_user_calls(&a.value, out);
+            for e in [&a.start, &a.end].into_iter().flatten() {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::ArrayCopy { src, dst } => {
-            collect_expr_user_calls(src, out);
-            collect_expr_user_calls(dst, out);
+        InstructionArg::ArrayCopy(a) => {
+            collect_expr_user_calls(&a.src, out);
+            collect_expr_user_calls(&a.dst, out);
         }
-        InstructionArg::Split {
-            src,
-            sep,
-            dst,
-            count_var,
-        } => {
-            collect_expr_user_calls(src, out);
-            collect_expr_user_calls(sep, out);
-            collect_var_user_calls(dst, out);
-            if let Some(cv) = count_var {
+        InstructionArg::Split(a) => {
+            collect_expr_user_calls(&a.src, out);
+            collect_expr_user_calls(&a.sep, out);
+            collect_var_user_calls(&a.dst, out);
+            if let Some(cv) = &a.count_var {
                 collect_var_user_calls(cv, out);
             }
         }
-        InstructionArg::HtmlTagSplit {
-            src,
-            dst,
-            count_var,
-        } => {
-            collect_expr_user_calls(src, out);
-            collect_var_user_calls(dst, out);
-            if let Some(cv) = count_var {
+        InstructionArg::HtmlTagSplit(a) => {
+            collect_expr_user_calls(&a.src, out);
+            collect_var_user_calls(&a.dst, out);
+            if let Some(cv) = &a.count_var {
                 collect_var_user_calls(cv, out);
             }
         }
-        InstructionArg::HtmlPrint { html, no_newline } => {
-            collect_expr_user_calls(html, out);
-            if let Some(nn) = no_newline {
+        InstructionArg::HtmlPrint(a) => {
+            collect_expr_user_calls(&a.html, out);
+            if let Some(nn) = &a.no_newline {
                 collect_expr_user_calls(nn, out);
             }
         }
-        InstructionArg::SortChara { sort_key, .. } => {
-            if let Some((var, _)) = sort_key {
+        InstructionArg::SortChara(a) => {
+            if let Some((var, _)) = &a.sort_key {
                 collect_var_user_calls(var, out);
             }
         }
-        InstructionArg::For {
-            var,
-            start,
-            end,
-            step,
-        } => {
-            collect_var_user_calls(var, out);
-            collect_expr_user_calls(start, out);
-            collect_expr_user_calls(end, out);
-            if let Some(e) = step {
+        InstructionArg::For(a) => {
+            collect_var_user_calls(&a.var, out);
+            collect_expr_user_calls(&a.start, out);
+            collect_expr_user_calls(&a.end, out);
+            if let Some(e) = &a.step {
                 collect_expr_user_calls(e, out);
             }
         }
@@ -2842,138 +2912,113 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 }
             }
         }
-        InstructionArg::Input { default_val, mouse, can_skip, .. } => {
-            for expr in [default_val, mouse, can_skip].into_iter().flatten() {
+        InstructionArg::Input(a) => {
+            for expr in [&a.default_val, &a.mouse, &a.can_skip].into_iter().flatten() {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::TInput {
-            timeout,
-            default_val,
-            disp_time,
-            timeout_msg,
-            mouse,
-            can_skip,
-            ..
-        } => {
-            collect_expr_user_calls(timeout, out);
-            collect_expr_user_calls(default_val, out);
-            collect_expr_user_calls(disp_time, out);
-            for expr in [timeout_msg, mouse, can_skip].into_iter().flatten() {
+        InstructionArg::TInput(a) => {
+            collect_expr_user_calls(&a.timeout, out);
+            collect_expr_user_calls(&a.default_val, out);
+            collect_expr_user_calls(&a.disp_time, out);
+            for expr in [&a.timeout_msg, &a.mouse, &a.can_skip]
+                .into_iter()
+                .flatten()
+            {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::BgImage { sprite, depth, opacity } => {
-            collect_expr_user_calls(sprite, out);
-            for expr in [depth, opacity].into_iter().flatten() {
+        InstructionArg::BgImage(a) => {
+            collect_expr_user_calls(&a.sprite, out);
+            for expr in [&a.depth, &a.opacity].into_iter().flatten() {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::TWait { time, force } => {
-            collect_expr_user_calls(time, out);
-            collect_expr_user_calls(force, out);
+        InstructionArg::TWait(a) => {
+            collect_expr_user_calls(&a.time, out);
+            collect_expr_user_calls(&a.force, out);
         }
         InstructionArg::Color { args } => {
             for e in args {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::TooltipColor { fg, bg } => {
-            collect_expr_user_calls(fg, out);
-            collect_expr_user_calls(bg, out);
+        InstructionArg::TooltipColor(a) => {
+            collect_expr_user_calls(&a.fg, out);
+            collect_expr_user_calls(&a.bg, out);
         }
-        InstructionArg::SaveData { slot, desc } => {
-            collect_expr_user_calls(slot, out);
-            collect_expr_user_calls(desc, out);
+        InstructionArg::SaveData(a) => {
+            collect_expr_user_calls(&a.slot, out);
+            collect_expr_user_calls(&a.desc, out);
         }
-        InstructionArg::SaveChara {
-            filename,
-            desc,
-            charas,
-        } => {
-            collect_expr_user_calls(filename, out);
-            collect_expr_user_calls(desc, out);
-            for e in charas {
+        InstructionArg::SaveChara(a) => {
+            collect_expr_user_calls(&a.filename, out);
+            collect_expr_user_calls(&a.desc, out);
+            for e in &a.charas {
                 collect_expr_user_calls(e, out);
             }
         }
-        InstructionArg::SaveVar {
-            filename,
-            desc,
-            vars,
-        } => {
-            collect_expr_user_calls(filename, out);
-            collect_expr_user_calls(desc, out);
-            for v in vars {
+        InstructionArg::SaveVar(a) => {
+            collect_expr_user_calls(&a.filename, out);
+            collect_expr_user_calls(&a.desc, out);
+            for v in &a.vars {
                 collect_var_user_calls(v, out);
             }
         }
-        InstructionArg::Ref { dst, src } => {
-            collect_var_user_calls(dst, out);
-            match src {
+        InstructionArg::Ref(a) => {
+            collect_var_user_calls(&a.dst, out);
+            match &a.src {
                 crate::argument::RefSource::Var(v) => collect_var_user_calls(v, out),
                 crate::argument::RefSource::Name(e) => collect_expr_user_calls(e, out),
             }
         }
-        InstructionArg::Power { dst, base, exp } => {
-            collect_var_user_calls(dst, out);
-            collect_expr_user_calls(base, out);
-            collect_expr_user_calls(exp, out);
+        InstructionArg::Power(a) => {
+            collect_var_user_calls(&a.dst, out);
+            collect_expr_user_calls(&a.base, out);
+            collect_expr_user_calls(&a.exp, out);
         }
-        InstructionArg::LlmRequest {
-            prompt,
-            schema,
-            system,
-            max_tokens,
-            profile,
-            thread,
-        } => {
-            collect_expr_user_calls(prompt, out);
-            for expr in [schema, system, max_tokens, profile, thread].into_iter().flatten() {
+        InstructionArg::LlmRequest(a) => {
+            collect_expr_user_calls(&a.prompt, out);
+            for expr in [&a.schema, &a.system, &a.max_tokens, &a.profile, &a.thread]
+                .into_iter()
+                .flatten()
+            {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::LlmHistoryAdd { thread, role, text } => {
-            for expr in [thread, role, text] {
+        InstructionArg::LlmHistoryAdd(a) => {
+            for expr in [&a.thread, &a.role, &a.text] {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::LlmHistoryClear { thread } => {
-            if let Some(expr) = thread {
+        InstructionArg::LlmHistoryClear(a) => {
+            if let Some(expr) = &a.thread {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::LlmHistoryPop { thread, count } => {
-            collect_expr_user_calls(thread, out);
-            if let Some(expr) = count {
+        InstructionArg::LlmHistoryPop(a) => {
+            collect_expr_user_calls(&a.thread, out);
+            if let Some(expr) = &a.count {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::DtColumnOptions { dt, column, options } => {
-            collect_expr_user_calls(dt, out);
-            collect_expr_user_calls(column, out);
-            for (_, expr) in options {
+        InstructionArg::DtColumnOptions(a) => {
+            collect_expr_user_calls(&a.dt, out);
+            collect_expr_user_calls(&a.column, out);
+            for (_, expr) in &a.options {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::LlmMemAdd {
-            key,
-            text,
-            importance,
-        } => {
-            collect_expr_user_calls(key, out);
-            collect_expr_user_calls(text, out);
-            if let Some(expr) = importance {
+        InstructionArg::LlmMemAdd(a) => {
+            collect_expr_user_calls(&a.key, out);
+            collect_expr_user_calls(&a.text, out);
+            if let Some(expr) = &a.importance {
                 collect_expr_user_calls(expr, out);
             }
         }
-        InstructionArg::LlmMemSearch {
-            query,
-            top_k,
-            scope,
-        } => {
-            collect_expr_user_calls(query, out);
-            for expr in [top_k, scope].into_iter().flatten() {
+        InstructionArg::LlmMemSearch(a) => {
+            collect_expr_user_calls(&a.query, out);
+            for expr in [&a.top_k, &a.scope].into_iter().flatten() {
                 collect_expr_user_calls(expr, out);
             }
         }

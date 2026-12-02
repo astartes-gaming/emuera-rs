@@ -18,7 +18,7 @@ pub use config::{
     resolve_game_dir,
 };
 pub use encoding::{decode_era_bytes, encode_era_str, read_era_file};
-pub use error::{DiagnosticSink, EmueraError, ScriptPosition, Warning, WarningLevel};
+pub use error::{DiagnosticSink, EmueraError, PositionRef, ScriptPosition, Warning, WarningLevel};
 pub use key_macro::KeyMacroStore;
 pub use lang::{
     char_byte_len_lang, strlen_lang, substring_lang, to_full_width, to_half_width,

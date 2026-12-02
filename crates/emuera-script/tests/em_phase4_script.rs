@@ -2,7 +2,7 @@ use emuera_core::{Config, DiagnosticSink, ReplaceConfig, Sfmt19937};
 use emuera_data::{ConstantData, GameBase, VariableData};
 use emuera_script::{
     ArgKind, ConsoleQuery, EvalContext, FunctionCode, IdentifierDictionary, InstructionArg, InstructionFlags,
-    ParseContext, Value, build_instruction_arg, eval_expr, parse_expression_str,
+    ParseContext, Value, VarsRef, build_instruction_arg, eval_expr, parse_expression_str,
 };
 
 fn run(console: &mut dyn ConsoleQuery, test: impl FnOnce(&mut EvalContext<'_>)) {
@@ -12,7 +12,7 @@ fn run(console: &mut dyn ConsoleQuery, test: impl FnOnce(&mut EvalContext<'_>)) 
     let mut vars = VariableData::new(GameBase::default(), &constant, &replace);
     let idents = IdentifierDictionary::new(&config, &constant);
     test(&mut EvalContext {
-        config: &config, replace: &replace, constant: &constant, vars: &mut vars,
+        config: &config, replace: &replace, constant: &constant, vars: VarsRef::ReadWrite(&mut vars),
         rng: &mut Sfmt19937::from_seed(1), idents: &idents, diag: &mut DiagnosticSink::default(),
         console, user_methods: None,
         current_function_key: None, private_var_defs: None, game_dir: None, position: None,
@@ -111,7 +111,7 @@ fn input_defaults_and_optional_flags() {
     use FunctionCode::*;
 
     run(&mut Console::default(), |ctx| {
-        ctx.vars.set_results("abc");
+        ctx.vars.as_mut().unwrap().set_results("abc");
         for (code, raw, expected, flags) in [
             (INPUT, ",1,0", None, (Some(1), Some(0))),
             (INPUT, "2,,1", Some(Value::Int(2)), (None, Some(1))),
@@ -124,25 +124,29 @@ fn input_defaults_and_optional_flags() {
             (INPUTS, r#""a,b",1,0"#, Some(Value::Str("a,b".into())), (Some(1), Some(0))),
             (INPUTS, "%RESULTS:0%,1,0", Some(Value::Str("abc".into())), (Some(1), Some(0))),
         ] {
-            let InstructionArg::Input { default_val, mouse, can_skip, is_str } =
+            let InstructionArg::Input(input_arg) =
                 build_instruction_arg(code, raw, ctx, false).unwrap()
             else { panic!("{code:?}"); };
-            assert_eq!(is_str, code == INPUTS);
-            assert_eq!(default_val.map(|expr| eval_expr(&expr, ctx).unwrap()), expected, "{raw}");
-            assert_flags(ctx, mouse, can_skip, flags);
+            assert_eq!(input_arg.is_str, code == INPUTS);
+            assert_eq!(
+                input_arg.default_val.map(|expr| eval_expr(&expr, ctx).unwrap()),
+                expected,
+                "{raw}"
+            );
+            assert_flags(ctx, input_arg.mouse, input_arg.can_skip, flags);
         }
 
         for (code, raw, expected) in [
             (TINPUT, "300,7,,,1,0", Value::Int(7)),
             (TINPUTS, r#"300,"abc",,,1,0"#, Value::Str("abc".into())),
         ] {
-            let InstructionArg::TInput { default_val, disp_time, mouse, can_skip, is_str, .. } =
+            let InstructionArg::TInput(tinput_arg) =
                 build_instruction_arg(code, raw, ctx, false).unwrap()
             else { panic!("{code:?}"); };
-            assert_eq!(is_str, code == TINPUTS);
-            assert_eq!(eval_expr(&default_val, ctx).unwrap(), expected);
-            assert_eq!(eval_expr(&disp_time, ctx).unwrap(), Value::Int(1));
-            assert_flags(ctx, mouse, can_skip, (Some(1), Some(0)));
+            assert_eq!(tinput_arg.is_str, code == TINPUTS);
+            assert_eq!(eval_expr(&tinput_arg.default_val, ctx).unwrap(), expected);
+            assert_eq!(eval_expr(&tinput_arg.disp_time, ctx).unwrap(), Value::Int(1));
+            assert_flags(ctx, tinput_arg.mouse, tinput_arg.can_skip, (Some(1), Some(0)));
         }
 
         for (code, raw) in [
@@ -170,7 +174,7 @@ fn background_image_forms_and_expressions() {
     use FunctionCode::*;
 
     run(&mut Console::default(), |ctx| {
-        ctx.vars.set_results("bg0");
+        ctx.vars.as_mut().unwrap().set_results("bg0");
         for (code, raw, sprite_name, values) in [
             (SETBGIMAGE, "bg0,10,128", "bg0", (Some(Value::Int(10)), Some(Value::Int(128)))),
             (SETBGIMAGE, r#""bg,0",-5,"10""#, "bg,0", (Some(Value::Int(-5)), Some(Value::Str("10".into())))),
@@ -178,12 +182,12 @@ fn background_image_forms_and_expressions() {
             (REMOVEBGIMAGE, "bg0", "bg0", (None, None)),
             (REMOVEBGIMAGE, r#""bg0""#, "bg0", (None, None)),
         ] {
-            let InstructionArg::BgImage { sprite, depth, opacity } =
+            let InstructionArg::BgImage(bg) =
                 build_instruction_arg(code, raw, ctx, false).unwrap()
             else { panic!("{raw}"); };
-            assert_eq!(eval_expr(&sprite, ctx).unwrap(), Value::Str(sprite_name.into()));
-            assert_eq!(depth.map(|expr| eval_expr(&expr, ctx).unwrap()), values.0);
-            assert_eq!(opacity.map(|expr| eval_expr(&expr, ctx).unwrap()), values.1);
+            assert_eq!(eval_expr(&bg.sprite, ctx).unwrap(), Value::Str(sprite_name.into()));
+            assert_eq!(bg.depth.map(|expr| eval_expr(&expr, ctx).unwrap()), values.0);
+            assert_eq!(bg.opacity.map(|expr| eval_expr(&expr, ctx).unwrap()), values.1);
         }
         for (code, raw) in [(SETBGIMAGE, ""), (SETBGIMAGE, "bg,1,2,3"), (REMOVEBGIMAGE, "bg,1")] {
             assert!(build_instruction_arg(code, raw, ctx, false).is_err(), "{code:?} {raw}");

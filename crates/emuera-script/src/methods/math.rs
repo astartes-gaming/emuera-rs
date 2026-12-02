@@ -646,7 +646,7 @@ pub(crate) fn eval_prefix_for_array(
     if vref.is_no_arg {
         return Err(EmueraError::code(format!(
             "変数{}に必要な引数が不足しています",
-            vref.name
+            vref.name()
         )));
     }
     let keep = match (vref.is_chara, vref.dimensions) {

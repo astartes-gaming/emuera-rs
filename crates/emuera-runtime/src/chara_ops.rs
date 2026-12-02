@@ -40,8 +40,10 @@ impl Operand {
                 var.is_chara = code.is_chara();
                 VarTarget::Builtin(code)
             }
-            ResolvedRefTarget::Local { code, key } => VarTarget::Local { code, sub_key: Some(key) },
-            ResolvedRefTarget::UserGlobal { name } => VarTarget::UserGlobal(name),
+            ResolvedRefTarget::Local { code, key } => {
+                VarTarget::Local { code, sub_key: Some(key.into_boxed_str()) }
+            }
+            ResolvedRefTarget::UserGlobal { name } => VarTarget::UserGlobal(name.into_boxed_str()),
             ResolvedRefTarget::UserChara { name, slot, chara } => {
                 if !var.is_chara {
                     let chara_idx = if chara == usize::MAX {
@@ -52,7 +54,10 @@ impl Operand {
                     indices.insert(0, chara_idx);
                 }
                 var.is_chara = true;
-                VarTarget::UserChara { name, slot }
+                VarTarget::UserChara {
+                    name: name.into_boxed_str(),
+                    slot: slot as u32,
+                }
             }
             target => {
                 private = Some(target);
@@ -106,7 +111,7 @@ impl Operand {
         if (!window_title && (self.var.is_const || self.var.is_calc))
             || value.value_type() != self.var.value_type
         {
-            return Err(EmueraError::code(format!("Invalid write to {}", self.var.name)));
+            return Err(EmueraError::code(format!("Invalid write to {}", self.var.name())));
         }
         Ok(())
     }
@@ -181,15 +186,14 @@ pub(crate) fn named_var(env: &mut ExecEnv<'_>, name: &str) -> Result<VariableRef
         .ok_or_else(|| EmueraError::code(format!("Unknown variable {name}")))?;
     let (target, is_str, is_const, is_calc, is_chara, is_ref, dims) = match resolved {
         ResolvedVariable::Builtin(code) => (VarTarget::Builtin(code), code.is_str(), code.is_unchangeable(), code.is_calc(), code.is_chara(), false, code.dimensions()),
-        ResolvedVariable::Local(code) => (VarTarget::Local { code, sub_key: key.map(str::to_owned) }, code.is_str(), false, false, false, false, 1),
-        ResolvedVariable::UserGlobal(def) => (VarTarget::UserGlobal(def.name), def.is_str, def.is_const, false, false, def.is_ref, def.lengths.len() as u8),
-        ResolvedVariable::UserChara { slot, def } => (VarTarget::UserChara { name: def.name, slot }, def.is_str, def.is_const, false, true, def.is_ref, def.lengths.len() as u8),
-        ResolvedVariable::UserPrivate(def) => (VarTarget::UserPrivate(def.name), def.is_str, def.is_const, false, def.chara_data, def.is_ref, def.lengths.len() as u8),
+        ResolvedVariable::Local(code) => (VarTarget::Local { code, sub_key: key.map(Into::into) }, code.is_str(), false, false, false, false, 1),
+        ResolvedVariable::UserGlobal(def) => (VarTarget::UserGlobal(def.name.into_boxed_str()), def.is_str, def.is_const, false, false, def.is_ref, def.lengths.len() as u8),
+        ResolvedVariable::UserChara { slot, def } => (VarTarget::UserChara { name: def.name.into_boxed_str(), slot: slot as u32 }, def.is_str, def.is_const, false, true, def.is_ref, def.lengths.len() as u8),
+        ResolvedVariable::UserPrivate(def) => (VarTarget::UserPrivate(def.name.into_boxed_str()), def.is_str, def.is_const, false, def.chara_data, def.is_ref, def.lengths.len() as u8),
     };
     Ok(VariableRef {
-        name: name.into(),
         target,
-        args: Vec::new(),
+        args: Box::new([]),
         is_no_arg: true,
         value_type: if is_str { ValueType::Str } else { ValueType::Int },
         is_const,
@@ -348,8 +352,8 @@ pub(crate) fn exec_chara_or_array_instruction(
             upcheck(env, target, code == CUPCHECK);
         }
         SORTCHARA => {
-            if let InstructionArg::SortChara { sort_key, order } = arg {
-                sort_characters(env, sort_key.as_ref(), *order)?;
+            if let InstructionArg::SortChara(sort) = arg {
+                sort_characters(env, sort.sort_key.as_ref(), sort.order)?;
             }
         }
         VARSET | CVARSET | ARRAYSHIFT | ARRAYREMOVE | ARRAYSORT | ARRAYSORTLOCALE | MATCHALL | ARRAYCOPY | SPLIT | HTML_TAGSPLIT => array(env, arg)?,
@@ -362,13 +366,13 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
     use InstructionArg::*;
     let pos = position(env);
     match arg {
-        VarSet { var, val, start, end } => {
-            let dst = Operand::resolve(env, var)?;
+        VarSet(vs) => {
+            let dst = Operand::resolve(env, &vs.var)?;
             let (value, start, end) = env.with_eval_ctx(pos, |ctx| {
                 Ok::<_, EmueraError>((
-                    val.as_ref().map(|e| eval_expr(e, ctx)).transpose()?.unwrap_or_else(|| dst.default_value()),
-                    start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
-                    end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+                    vs.val.as_ref().map(|e| eval_expr(e, ctx)).transpose()?.unwrap_or_else(|| dst.default_value()),
+                    vs.start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
+                    vs.end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
                 ))
             })?;
             let lengths = dst.lengths(env)?;
@@ -402,11 +406,11 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
                 })?;
             }
         }
-        CVarSet { var, index, val, start, end } => {
-            let dst = Operand::resolve(env, var)?;
+        CVarSet(cvs) => {
+            let dst = Operand::resolve(env, &cvs.var)?;
             let (index, value, start, end) = env.with_eval_ctx(pos, |ctx| {
                 Ok::<_, EmueraError>((
-                    match index.as_ref().map(|e| eval_expr(e, ctx)).transpose()? {
+                    match cvs.index.as_ref().map(|e| eval_expr(e, ctx)).transpose()? {
                         Some(Value::Int(index)) => index,
                         Some(Value::Str(keyword)) => {
                             let code = dst.var.var_code().ok_or_else(|| EmueraError::code("No keyword table for this array"))?;
@@ -414,9 +418,9 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
                         }
                         None => 0,
                     },
-                    val.as_ref().map(|e| eval_expr(e, ctx)).transpose()?.unwrap_or_else(|| dst.default_value()),
-                    start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
-                    end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+                    cvs.val.as_ref().map(|e| eval_expr(e, ctx)).transpose()?.unwrap_or_else(|| dst.default_value()),
+                    cvs.start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
+                    cvs.end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
                 ))
             })?;
             let len = env.vars.characters.len();
@@ -429,13 +433,13 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
                 dst.write_at(env, &indices, value.clone())?;
             }
         }
-        ArrayShift { var, shift, fill, start, count } => {
-            let dst = Operand::resolve(env, var)?;
+        ArrayShift(ash) => {
+            let dst = Operand::resolve(env, &ash.var)?;
             let (shift, fill, start, count) = env.with_eval_ctx(pos, |ctx| {
                 Ok::<_, EmueraError>((
-                    eval_int(shift, ctx)?, eval_expr(fill, ctx)?,
-                    start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
-                    count.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+                    eval_int(&ash.shift, ctx)?, eval_expr(&ash.fill, ctx)?,
+                    ash.start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
+                    ash.count.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
                 ))
             })?;
             if shift == 0 || count == Some(0) {
@@ -456,9 +460,9 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             }
             dst.write_row(env, start, values)?;
         }
-        ArrayRemove { var, start, count } => {
-            let dst = Operand::resolve(env, var)?;
-            let (start, count) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(start, ctx)?, eval_int(count, ctx)?)))?;
+        ArrayRemove(ar) => {
+            let dst = Operand::resolve(env, &ar.var)?;
+            let (start, count) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(&ar.start, ctx)?, eval_int(&ar.count, ctx)?)))?;
             let len = dst.row_len(env)?;
             if count == 0 {
                 return Ok(());
@@ -469,12 +473,12 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             values.resize(len - bounds.start, dst.default_value());
             dst.write_row(env, start, values)?;
         }
-        ArraySort { var, order, start, count, locale } => {
-            let dst = Operand::resolve(env, var)?;
+        ArraySort(asort) => {
+            let dst = Operand::resolve(env, &asort.var)?;
             let (start, count, locale) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
-                start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
-                count.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
-                locale.as_ref().map(|e| eval_str(e, ctx)).transpose()?,
+                asort.start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
+                asort.count.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+                asort.locale.as_ref().map(|e| eval_str(e, ctx)).transpose()?,
             )))?;
             if let Some(name) = &locale {
                 check_sort_locale(name)?;
@@ -487,19 +491,19 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
                         (Value::Str(a), Value::Str(b)) => compare_locale(a, b),
                         _ => compare(a, b, SortOrder::Ascending),
                     };
-                    if *order == SortOrder::Descending { cmp.reverse() } else { cmp }
+                    if asort.order == SortOrder::Descending { cmp.reverse() } else { cmp }
                 });
             } else {
-                values.sort_by(|a, b| compare(a, b, *order));
+                values.sort_by(|a, b| compare(a, b, asort.order));
             }
             dst.write_row(env, start, values)?;
         }
-        MatchAll { var, index, value, start, end } => {
-            let op = Operand::resolve(env, var)?;
+        MatchAll(ma) => {
+            let op = Operand::resolve(env, &ma.var)?;
             let (value, start, end) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
-                emuera_script::eval_expr(value, ctx)?,
-                start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
-                end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
+                emuera_script::eval_expr(&ma.value, ctx)?,
+                ma.start.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0),
+                ma.end.as_ref().map(|e| eval_int(e, ctx)).transpose()?,
             )))?;
             // キャラクタ変数はキャラ番号を、それ以外は配列の添字を走査する。
             let total = if op.var.is_chara { env.vars.characters.len() } else { op.row_len(env)? } as i64;
@@ -515,7 +519,7 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             }
             let mut indices = op.indices.clone();
             if op.var.is_chara && indices.len() > 1 {
-                indices[1] = index.unwrap_or(0);
+                indices[1] = ma.index.unwrap_or(0);
             }
             let mut found = vec![0];
             for i in start..end {
@@ -534,8 +538,8 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             env.vars.set_result_x(&found);
             env.vars.set_result(count);
         }
-        ArrayCopy { src, dst } => {
-            let (src, dst) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_str(src, ctx)?, eval_str(dst, ctx)?)))?;
+        ArrayCopy(ac) => {
+            let (src, dst) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_str(&ac.src, ctx)?, eval_str(&ac.dst, ctx)?)))?;
             let src = named_var(env, &src)?;
             let dst = named_var(env, &dst)?;
             let src = Operand::resolve(env, &src)?;
@@ -554,16 +558,16 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             let mut values = values.into_iter();
             for_each_index(&overlap, |idx| dst.write_at(env, idx, values.next().unwrap()))?;
         }
-        Split { src, sep, dst, count_var } => {
-            let (src, sep) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_str(src, ctx)?, eval_str(sep, ctx)?)))?;
+        Split(sp) => {
+            let (src, sep) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_str(&sp.src, ctx)?, eval_str(&sp.sep, ctx)?)))?;
             let parts = if sep.is_empty() { vec![src.as_str()] } else { src.split(&sep).collect() };
-            write_parts(env, dst, count_var.as_ref(), parts)?;
+            write_parts(env, &sp.dst, sp.count_var.as_ref(), parts)?;
         }
-        HtmlTagSplit { src, dst, count_var } => {
-            let src = env.with_eval_ctx(pos, |ctx| eval_str(src, ctx))?;
+        HtmlTagSplit(hts) => {
+            let src = env.with_eval_ctx(pos, |ctx| eval_str(&hts.src, ctx))?;
             if let Some(parts) = emuera_console::html::html_tag_split(&src) {
-                write_parts(env, dst, count_var.as_ref(), parts)?;
-            } else if let Some(var) = count_var {
+                write_parts(env, &hts.dst, hts.count_var.as_ref(), parts)?;
+            } else if let Some(var) = &hts.count_var {
                 Operand::resolve(env, var)?.write(env, Value::Int(-1))?;
             } else {
                 env.vars.set_result(-1);

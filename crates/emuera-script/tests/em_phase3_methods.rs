@@ -2,7 +2,7 @@ use emuera_core::{Config, DiagnosticSink, ReplaceConfig, Sfmt19937};
 use emuera_data::{ConstantData, GameBase, UserDefScope, UserDefinedVarDef, VariableData};
 use emuera_script::{
     EvalContext, FunctionCode, HeadlessConsoleQuery, IdentifierDictionary, InstructionArg,
-    ParseContext, Value, build_instruction_arg, eval_expr, parse_expression_str,
+    ParseContext, Value, VarsRef, build_instruction_arg, eval_expr, parse_expression_str,
 };
 
 fn run(test: impl FnOnce(&mut EvalContext<'_>)) {
@@ -25,7 +25,7 @@ fn run(test: impl FnOnce(&mut EvalContext<'_>)) {
         }, &mut vars).unwrap();
     }
     test(&mut EvalContext {
-        config: &config, replace: &replace, constant: &constant, vars: &mut vars,
+        config: &config, replace: &replace, constant: &constant, vars: VarsRef::ReadWrite(&mut vars),
         rng: &mut Sfmt19937::from_seed(1), idents: &idents, diag: &mut DiagnosticSink::default(),
         console: &mut HeadlessConsoleQuery::default(), user_methods: None,
         current_function_key: None, private_var_defs: None, game_dir: None, position: None,
@@ -55,8 +55,8 @@ fn statement(ctx: &mut EvalContext<'_>, src: &str) {
         build_instruction_arg(FunctionCode::Method, src, ctx, false).unwrap()
     else { panic!("expected method expression"); };
     match eval_expr(&expr, ctx).unwrap() {
-        Value::Int(n) => ctx.vars.set_result(n),
-        Value::Str(s) => ctx.vars.set_results(s),
+        Value::Int(n) => ctx.vars.as_mut().unwrap().set_result(n),
+        Value::Str(s) => ctx.vars.as_mut().unwrap().set_results(s),
     }
 }
 
@@ -93,7 +93,7 @@ fn xml_store_select_and_edit() {
             (r#"XML_REPLACE_BYNAME("1","/r/b","<e/>")"#, 1),
             (r#"XML_REPLACE(1,"<fresh><a/></fresh>")"#, 1),
         ]);
-        ctx.vars.set_results("<r><a/></r>");
+        ctx.vars.as_mut().unwrap().set_results("<r><a/></r>");
         ints(ctx, &[
             (r#"XML_REPLACE(RESULTS:0,"/r/a","<b/>")"#, 1),
             (r#"XML_GET(RESULTS:0,"/r/b")"#, 1),
@@ -188,8 +188,8 @@ fn table_schema_cells_rows_and_xml() {
             (r#"DT_ROW_REMOVE("t",RESULT:1)"#, 1),
             (r#"DT_COLUMN_REMOVE("t","i")"#, 1),
         ]);
-        ctx.vars.set_results("n");
-        ctx.vars.set_result(7);
+        ctx.vars.as_mut().unwrap().set_results("n");
+        ctx.vars.as_mut().unwrap().set_result(7);
         statement(ctx, r#"DT_ROW_ADD "t",RESULTS,RESULT,1"#);
         ints(ctx, &[
             (r#"DT_CELL_GET("t",0,"n")"#, 7),
@@ -204,8 +204,8 @@ fn table_schema_cells_rows_and_xml() {
 fn array_sort_permutation_and_atomic_validation() {
     use emuera_data::VariableCode;
     run(|ctx| {
-        ctx.vars.set_result_x(&[2, 1, 1, 0]);
-        ctx.vars.set_results_x(&["RESULT".into(), "MAT".into(), "CUBE".into()]);
+        ctx.vars.as_mut().unwrap().set_result_x(&[2, 1, 1, 0]);
+        ctx.vars.as_mut().unwrap().set_results_x(&["RESULT".into(), "MAT".into(), "CUBE".into()]);
         use emuera_script::{Expr, var_eval::{set_var_int_at, set_var_str_at}};
         let variable = |name| {
             let Expr::Var(var) = parse_expression_str(name, &mut ParseContext {
@@ -226,26 +226,26 @@ fn array_sort_permutation_and_atomic_validation() {
         string(ctx, "CUBE:0:1:1", "1");
         string(ctx, "CUBE:1:1:1", "2");
         string(ctx, "CUBE:2:1:1", "0");
-        ctx.vars.set_results_x(&["MAT".into(), "".into()]);
-        ctx.vars.set_result_x(&[3, 2, 1, 0]);
+        ctx.vars.as_mut().unwrap().set_results_x(&["MAT".into(), "".into()]);
+        ctx.vars.as_mut().unwrap().set_result_x(&[3, 2, 1, 0]);
         ints(ctx, &[
             ("ARRAYMSORTEX(RESULT,RESULTS)", 1),
             ("RESULT:0", 3), ("RESULT:1", 2), ("RESULT:2", 1),
             ("MAT:0:1", 10), ("MAT:2:1", 11),
         ]);
-        ctx.vars.set_result_x(&[2, 1, 0, 3]);
-        ctx.vars.set_results_x(&["RESULT".into(), "SHORT".into(), "".into()]);
+        ctx.vars.as_mut().unwrap().set_result_x(&[2, 1, 0, 3]);
+        ctx.vars.as_mut().unwrap().set_results_x(&["RESULT".into(), "SHORT".into(), "".into()]);
         ints(ctx, &[
             (r#"ARRAYMSORTEX(RESULT,RESULTS,0,4)"#, 0),
             ("RESULT:0", 2), ("RESULT:1", 1), ("RESULT:3", 3),
         ]);
-        ctx.vars.str_1d_mut(VariableCode::RESULTS)[1] = Some(String::new());
+        ctx.vars.as_mut().unwrap().str_1d_mut(VariableCode::RESULTS)[1] = Some(String::new());
         ints(ctx, &[
             ("ARRAYMSORTEX(RESULT,RESULTS,0,4)", 1),
             ("RESULT:0", 3), ("RESULT:1", 2), ("RESULT:2", 1), ("RESULT:3", 0),
         ]);
-        ctx.vars.set_result_x(&[2, 1, 0, 3]);
-        ctx.vars.set_results_x(&["RESULT".into(), "MAT".into(), "".into()]);
+        ctx.vars.as_mut().unwrap().set_result_x(&[2, 1, 0, 3]);
+        ctx.vars.as_mut().unwrap().set_results_x(&["RESULT".into(), "MAT".into(), "".into()]);
         let cols = variable("COLS");
         set_var_str_at(&cols, &[0], "RESULT".into(), ctx).unwrap();
         assert!(matches!(evaluate(r#"COLS:0"#, ctx), Value::Str(ref s) if s == "RESULT"));
@@ -253,7 +253,7 @@ fn array_sort_permutation_and_atomic_validation() {
             ("ARRAYMSORTEX(COLS:0,RESULTS,1,4)", 1),
             ("RESULT:0", 0), ("RESULT:1", 1), ("RESULT:2", 2), ("RESULT:3", 3),
         ]);
-        ctx.vars.set_results_x(&["MAT:0".into(), "".into()]);
+        ctx.vars.as_mut().unwrap().set_results_x(&["MAT:0".into(), "".into()]);
         ints(ctx, &[("ARRAYMSORTEX(COLS:0,RESULTS,1,4)", 0)]);
     });
 }
@@ -264,7 +264,7 @@ fn column_options_keyword_and_values() {
         let code = FunctionCode::DT_COLUMN_OPTIONS;
         assert!(matches!(
             build_instruction_arg(code, r#""t","n",default,3,DEFAULT,4"#, ctx, false).unwrap(),
-            InstructionArg::DtColumnOptions { options, .. } if options.len() == 2
+            InstructionArg::DtColumnOptions(opts) if opts.options.len() == 2
         ));
         for input in [r#""t","n""#, r#""t","n",UNKNOWN,1"#, r#""t","n",DEFAULT,"#] {
             assert!(build_instruction_arg(code, input, ctx, false).is_err(), "{input}");

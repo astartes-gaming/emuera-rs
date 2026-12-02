@@ -14,7 +14,7 @@ use crate::ast::{Expr, VarTarget};
 use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::value::{EvalContext, Value, ValueType};
-use emuera_core::EmueraError;
+use emuera_core::{EmueraError, PositionRef};
 pub use crate::value::{ColorMatrix, GraphicsCall};
 use id::BuiltinMethodId;
 
@@ -391,7 +391,7 @@ pub fn unique_restructure_builtin(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: None,
-                    position: ctx.position.cloned(),
+                    position: ctx.position.map(PositionRef::to_owned),
                 };
                 if let Ok(sf) = crate::parser::parse_str_form_str(template, &mut pctx) {
                     return Ok(sf.is_const());

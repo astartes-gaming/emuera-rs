@@ -17,12 +17,18 @@ pub mod var_eval;
 
 pub use arg_builder::build_instruction_arg;
 pub use argument::{
-    CallArgBinding, CallArgValue, ConvertedCallArgs, FunctionParam, InstructionArg, PrintVItem,
-    RefSource, SortOrder, TextAlignment, convert_call_args, convert_user_method_args,
-    match_ref_type,
+    ArrayCopyArg, ArrayRemoveArg, ArrayShiftArg, ArraySortArg, BarArg, BgImageArg, BitOpArg,
+    CVarSetArg, CallArg, CallArgValue, ConvertedCallArgs, DtColumnOptionsArg, ForArg,
+    FunctionParam, HtmlPrintArg, HtmlTagSplitArg, InputArg, InstructionArg, LlmHistoryAddArg,
+    LlmHistoryClearArg, LlmHistoryPopArg, LlmMemAddArg, LlmMemSearchArg, LlmRequestArg,
+    MatchAllArg, PowerArg, PrintButtonArg, PrintImgArg, PrintVItem, RefArg, RefSource,
+    SaveCharaArg, SaveDataArg, SaveVarArg, SetArg, SortCharaArg, SortOrder, SplitArg, StrOptIntArg,
+    SwapArg, TInputArg, TWaitArg, TextAlignment, TimesArg, TooltipColorArg, VarSetArg,
+    convert_call_args, convert_user_method_args, match_ref_type,
 };
 pub use ast::{
-    Align, CaseExpr, Expr, StrFormExpr, StrFormPart, TripleSymbolKind, VarTarget, VariableRef,
+    Align, CaseExpr, ErdStrArgExpr, Expr, StrFormExpr, StrFormPart, TernaryExpr, TripleSymbolKind,
+    UserCallExpr, VarTarget, VariableRef,
 };
 pub use dim::parse_dim_line;
 pub use erb_loader::{ErbLoadOptions, ErbLoader, ErbSourceFile};
@@ -44,12 +50,12 @@ pub use parser::{
     parse_str_form_word, reduce_variable_argument,
 };
 pub use program::{
-    EventLabelBucket, FunctionLabel, InstructionNode, LabelId, LineId, LineKind, LogicalLine,
-    Program,
+    EventLabelBucket, FunctionLabel, GotoLabelData, InstructionExtra, InstructionNode,
+    InvalidLineData, LabelId, LazyArg, LineId, LineKind, LogicalLine, Program,
 };
 pub use value::{
     ColorMatrix, ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, GraphicsCall,
     HeadlessConsoleQuery, SpriteSizeLookup, UserCallArg,
-    UserMethodInvoker, Value, ValueType,
+    UserMethodInvoker, Value, ValueType, VarsRef,
 };
 pub use var_eval::{set_var_int_at, set_var_str_at};

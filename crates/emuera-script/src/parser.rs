@@ -1,4 +1,7 @@
-use crate::ast::{Align, CaseExpr, Expr, StrFormExpr, StrFormPart, TripleSymbolKind, VarTarget, VariableRef};
+use crate::ast::{
+    Align, CaseExpr, ErdStrArgExpr, Expr, StrFormExpr, StrFormPart, TernaryExpr, TripleSymbolKind,
+    UserCallExpr, VarTarget, VariableRef,
+};
 use crate::ident::{IdentifierDictionary, ResolvedVariable};
 use crate::methods;
 use crate::value::ValueType;
@@ -235,8 +238,8 @@ pub fn parse_str_form_word(
                 let right_sf = match right {
                     Some(r) => parse_str_form_word(r, ctx)?,
                     None => StrFormExpr {
-                        literals: vec![String::new()],
-                        parts: Vec::new(),
+                        literals: Box::new([Box::from("")]),
+                        parts: Box::new([]),
                     },
                 };
                 parts.push(StrFormPart::Ternary {
@@ -307,8 +310,8 @@ pub fn parse_str_form_word(
     }
 
     Ok(StrFormExpr {
-        literals: wt.strs.clone(),
-        parts,
+        literals: wt.strs.iter().map(|s| s.as_str().into()).collect(),
+        parts: parts.into_boxed_slice(),
     })
 }
 
@@ -433,7 +436,7 @@ fn reduce_identifier(
         None => false,
     };
     if is_keyword {
-        return Ok(Expr::Str(id_str.to_string()));
+        return Ok(Expr::Str(id_str.into()));
     }
 
     Err(ctx
@@ -448,25 +451,24 @@ fn resolve_method_call(
 ) -> Result<Expr, EmueraError> {
     if let Some(sig) = ctx.idents.get_user_method_sig(id_str).cloned() {
         let checked_args = if sig.unchecked_args {
-            args
+            args.into_boxed_slice()
         } else {
             crate::argument::convert_user_method_args(&sig, &args, id_str, ctx.config)?
                 .into_iter()
                 .map(Some)
                 .collect()
         };
-        return Ok(Expr::UserCall {
-            name: ctx.idents.norm_func(id_str),
+        return Ok(Expr::UserCall(Box::new(UserCallExpr {
+            name: ctx.idents.norm_func(id_str).into_boxed_str(),
             args: checked_args,
             return_type: sig.ret_type,
-        });
+        })));
     }
     if let Some(id) = ctx.idents.get_builtin_method(id_str) {
         methods::check_builtin_args(id, id_str, &args, ctx.idents)?;
         return Ok(Expr::BuiltinCall {
             id,
-            name: id.canonical_name().to_string(),
-            args,
+            args: args.into_boxed_slice(),
             return_type: id.return_type(),
         });
     }
@@ -516,7 +518,7 @@ fn build_variable_ref(
     let (target, name, value_type, is_const, is_calc, is_chara, is_ref, dimensions) = match resolved {
         ResolvedVariable::Builtin(code) => (
             VarTarget::Builtin(code),
-            code.canonical_name().to_string(),
+            code.canonical_name(),
             if code.is_int() {
                 ValueType::Int
             } else {
@@ -537,13 +539,13 @@ fn build_variable_ref(
             },
         ),
         ResolvedVariable::Local(code) => {
-            let norm_sub = sub_key.map(|k| ctx.idents.norm_func(&k));
+            let norm_sub = sub_key.map(|k| ctx.idents.norm_func(&k).into_boxed_str());
             (
                 VarTarget::Local {
                     code,
                     sub_key: norm_sub,
                 },
-                code.canonical_name().to_string(),
+                code.canonical_name(),
                 if code.is_int() {
                     ValueType::Int
                 } else {
@@ -557,8 +559,8 @@ fn build_variable_ref(
             )
         }
         ResolvedVariable::UserGlobal(def) => (
-            VarTarget::UserGlobal(def.name.clone()),
-            def.name.clone(),
+            VarTarget::UserGlobal(def.name.into_boxed_str()),
+            "",
             if def.is_str {
                 ValueType::Str
             } else {
@@ -572,10 +574,10 @@ fn build_variable_ref(
         ),
         ResolvedVariable::UserChara { slot, def } => (
             VarTarget::UserChara {
-                name: def.name.clone(),
-                slot,
+                name: def.name.into_boxed_str(),
+                slot: u32::try_from(slot).expect("chara var slot overflow"),
             },
-            def.name.clone(),
+            "",
             if def.is_str {
                 ValueType::Str
             } else {
@@ -588,8 +590,8 @@ fn build_variable_ref(
             def.lengths.len() as u8,
         ),
         ResolvedVariable::UserPrivate(def) => (
-            VarTarget::UserPrivate(def.name.clone()),
-            def.name.clone(),
+            VarTarget::UserPrivate(def.name.into_boxed_str()),
+            "",
             if def.is_str {
                 ValueType::Str
             } else {
@@ -602,12 +604,15 @@ fn build_variable_ref(
             def.lengths.len() as u8,
         ),
     };
+    let name: &str = match &target {
+        VarTarget::Builtin(_) | VarTarget::Local { .. } => name,
+        VarTarget::UserGlobal(n) | VarTarget::UserChara { name: n, .. } | VarTarget::UserPrivate(n) => n,
+    };
 
     let target_var_expr = || {
         Expr::Var(Box::new(VariableRef {
-            name: "TARGET".to_string(),
             target: VarTarget::Builtin(VariableCode::TARGET),
-            args: vec![Expr::Int(0)],
+            args: Box::new([Expr::Int(0)]),
             is_no_arg: false,
             value_type: ValueType::Int,
             is_const: false,
@@ -758,11 +763,11 @@ fn build_variable_ref(
                 }
                 let dim = if is_chara { idx } else { idx + 1 } as u8;
                 let inner = std::mem::replace(arg, Expr::Null);
-                *arg = Expr::ErdStrArg {
+                *arg = Expr::ErdStrArg(Box::new(ErdStrArgExpr {
                     var_name: var_name.clone(),
                     dim,
-                    str_expr: Box::new(inner),
-                };
+                    str_expr: inner,
+                }));
             } else {
                 return Err(EmueraError::code(format!(
                     "変数{name}の要素を文字列で指定することはできません"
@@ -772,9 +777,8 @@ fn build_variable_ref(
     }
 
     Ok(VariableRef {
-        name,
         target,
-        args: final_args,
+        args: final_args.into_boxed_slice(),
         is_no_arg,
         value_type,
         is_const,
@@ -801,11 +805,11 @@ fn reduce_term(
         let word = wc.current_word().clone();
         match word {
             Word::Null => break,
-            Word::LiteralStr(s) => stack.push_expr(Expr::Str(s))?,
+            Word::LiteralStr(s) => stack.push_expr(Expr::Str(s.into_boxed_str()))?,
             Word::LiteralInt(i) => stack.push_expr(Expr::Int(i))?,
             Word::StrForm(sf) => {
                 let expr = parse_str_form_word(&sf, ctx)?;
-                stack.push_expr(Expr::StrForm(expr))?;
+                stack.push_expr(Expr::StrForm(Box::new(expr)))?;
             }
             Word::Identifier(id_str) => {
                 if eq_var_name(&id_str, "TO", ctx.config) {
@@ -1112,7 +1116,7 @@ pub fn make_unary_expr(op: OperatorCode, operand: Expr) -> Result<Expr, EmueraEr
         if !v.is_mutable_int() {
             return Err(EmueraError::code(format!(
                 "変更できない変数{}に対して単項演算子\"{}\"は使用できません",
-                v.name,
+                v.name(),
                 op.as_str()
             )));
         }
@@ -1142,7 +1146,7 @@ pub fn make_unary_after_expr(op: OperatorCode, operand: Expr) -> Result<Expr, Em
     if !v.is_mutable_int() {
         return Err(EmueraError::code(format!(
             "変更できない変数{}に対して後置演算子\"{}\"は使用できません",
-            v.name,
+            v.name(),
             op.as_str()
         )));
     }
@@ -1236,10 +1240,10 @@ pub fn make_ternary_expr(
             "三項演算子の真偽両方の結果型が一致していません",
         ));
     }
-    Ok(Expr::Ternary {
-        cond: Box::new(cond),
-        then_expr: Box::new(then_expr),
-        else_expr: Box::new(else_expr),
+    Ok(Expr::Ternary(Box::new(TernaryExpr {
+        cond,
+        then_expr,
+        else_expr,
         ty,
-    })
+    })))
 }

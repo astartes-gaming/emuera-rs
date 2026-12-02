@@ -142,7 +142,7 @@ fn parse_var(text: &str, ctx: &EvalContext<'_>) -> Option<VariableRef> {
         idents: ctx.idents,
         diag: &mut scratch,
         allow_private_vars: ctx.private_var_defs,
-        position: ctx.position.cloned(),
+        position: ctx.position.map(emuera_core::PositionRef::to_owned),
     };
     match parse_expression_str(text.trim(), &mut pctx) {
         Ok(Expr::Var(v)) => Some(*v),
@@ -259,9 +259,9 @@ fn name_matches(name: &str, upper_key: &str, id: M) -> bool {
     }
 }
 
-fn return_list(names: &[String], ctx: &mut EvalContext<'_>) -> Value {
-    ctx.vars.set_results_x(names);
-    Value::Int(names.len() as i64)
+fn return_list(names: &[String], ctx: &mut EvalContext<'_>) -> Result<Value, EmueraError> {
+    ctx.vars.as_mut()?.set_results_x(names);
+    Ok(Value::Int(names.len() as i64))
 }
 
 /// Process working set in bytes (0 where it cannot be read).
@@ -324,7 +324,7 @@ fn var_set_ex(
     ctx: &mut EvalContext<'_>,
 ) -> Result<(), EmueraError> {
     if var.is_const || var.is_calc {
-        return Err(EmueraError::code(format!("読み取り専用の変数{}に代入しようとしました", var.name)));
+        return Err(EmueraError::code(format!("読み取り専用の変数{}に代入しようとしました", var.name())));
     }
     let lengths = var_lengths(var, ctx)?;
     let explicit = if var.is_no_arg { Vec::new() } else { eval_var_indices(var, ctx)? };
@@ -410,17 +410,17 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
                 .as_deref()
                 .map(|u| filter_name_refs(u.function_names(), &key, id))
                 .unwrap_or_default();
-            Ok(return_list(&hits, ctx))
+            return_list(&hits, ctx)
         }
         M::EnumVarBeginsWith | M::EnumVarEndsWith | M::EnumVarWith => {
             let key = str_arg(args, 0, ctx)?;
             let hits = filter_names(ctx.idents.user_var_names(), &key, id);
-            Ok(return_list(&hits, ctx))
+            return_list(&hits, ctx)
         }
         M::EnumMacroBeginsWith | M::EnumMacroEndsWith | M::EnumMacroWith => {
             let key = str_arg(args, 0, ctx)?;
             let hits = filter_names(ctx.idents.macro_names(), &key, id);
-            Ok(return_list(&hits, ctx))
+            return_list(&hits, ctx)
         }
         M::IsDefined => {
             let name = str_arg(args, 0, ctx)?;
@@ -488,8 +488,9 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
             };
             match args.len() {
                 3 if int_arg(args, 2, 0, ctx)? != 0 => {
-                    ctx.vars.set_result_x(&[count, groups as i64]);
-                    ctx.vars.set_results_x(&flat());
+                    let vars = ctx.vars.as_mut()?;
+                    vars.set_result_x(&[count, groups as i64]);
+                    vars.set_results_x(&flat());
                 }
                 4 => {
                     let (Some(Expr::Var(gvar)), Some(Expr::Var(mvar))) = (&args[2], &args[3]) else {
@@ -524,7 +525,7 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
             if let Some(path) = game_relative_path(ctx, &dir).filter(|p| p.is_dir()) {
                 enum_files(&path, &pattern, recursive, &root, &mut found);
             }
-            Ok(return_list(&found, ctx))
+            return_list(&found, ctx)
         }
         M::ExistFile => {
             let rel = str_arg(args, 0, ctx)?;
@@ -554,7 +555,7 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
             let html = str_arg(args, 0, ctx)?;
             let width = int_arg(args, 1, 0, ctx)?;
             let (head, tail) = ctx.console.html_substring(&html, width, ctx.config);
-            ctx.vars.set_results_x(&[head.clone(), tail]);
+            ctx.vars.as_mut()?.set_results_x(&[head.clone(), tail]);
             Ok(Value::Str(head))
         }
         M::MoveTextBox => {

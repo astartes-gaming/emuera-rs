@@ -1,9 +1,12 @@
-use crate::ast::{Align, CaseExpr, Expr, StrFormExpr, StrFormPart, TripleSymbolKind, VarTarget, VariableRef};
+use crate::ast::{
+    Align, CaseExpr, Expr, StrFormExpr, StrFormPart, TernaryExpr, TripleSymbolKind, VarTarget,
+    VariableRef,
+};
 use crate::methods;
 use crate::parser::make_binary_expr;
 use crate::value::{EvalContext, UserCallArg, Value, ValueType};
 use crate::var_eval;
-use emuera_core::{EmueraError, OperatorCode, WarningLevel, strlen_lang};
+use emuera_core::{EmueraError, OperatorCode, PositionRef, WarningLevel, strlen_lang};
 use emuera_data::VariableCode;
 
 pub fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<Value, EmueraError> {
@@ -26,9 +29,9 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
             let key = eval_str(str_expr, ctx)?;
             ctx.constant.keyword_to_int(*parent_code, &key, *arg_index)
         }
-        Expr::ErdStrArg { var_name, dim, str_expr } => {
-            let key = eval_str(str_expr, ctx)?;
-            erd_subscript(var_name, *dim, &key, ctx)
+        Expr::ErdStrArg(e) => {
+            let key = eval_str(&e.str_expr, ctx)?;
+            erd_subscript(&e.var_name, e.dim, &key, ctx)
         }
         Expr::Unary { op, operand, .. } => match op {
             OperatorCode::Plus => eval_int(operand, ctx),
@@ -38,7 +41,7 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
                 if v == i64::MIN {
                     ctx.diag.warn(
                         "最小値(-9223372036854775808)の符号反転が行われました",
-                        ctx.position.cloned(),
+                        ctx.position.map(PositionRef::to_owned),
                         WarningLevel::Warn,
                     );
                 }
@@ -82,23 +85,18 @@ pub fn eval_int(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<i64, EmueraErr
             }
             eval_binary_int(*op, lhs, rhs, ctx)
         }
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            if eval_int(cond, ctx)? != 0 {
-                eval_int(then_expr, ctx)
+        Expr::Ternary(t) => {
+            if eval_int(&t.cond, ctx)? != 0 {
+                eval_int(&t.then_expr, ctx)
             } else {
-                eval_int(else_expr, ctx)
+                eval_int(&t.else_expr, ctx)
             }
         }
         Expr::BuiltinCall { id, args, .. } => match methods::eval_builtin(*id, args, ctx)? {
             Value::Int(v) => Ok(v),
             Value::Str(_) => Err(EmueraError::exe("組み込み関数の戻り値型不整合")),
         },
-        Expr::UserCall { name, args, .. } => eval_user_call(name, args, ctx)?.as_int(),
+        Expr::UserCall(u) => eval_user_call(&u.name, &u.args, ctx)?.as_int(),
         Expr::Str(_) | Expr::StrForm(_) => {
             Err(EmueraError::code("文字列式を整数として使用することはできません"))
         }
@@ -126,18 +124,18 @@ pub(crate) fn eval_user_call(
             None => eval_args.push(None),
         }
     }
-    let (invoker, mut env) = ctx.split_user();
-    let Some(invoker) = invoker else {
+    let pos = ctx.position.map(PositionRef::to_owned);
+    let Some((invoker, mut env)) = ctx.split_user() else {
         return Err(EmueraError::NotImpl {
             message: format!("ユーザー定義式中関数{name}()はこのコンテキストでは呼び出せません"),
-            position: env.position.cloned(),
+            position: pos,
         });
     };
     invoker.call_user_method(name, &eval_args, &mut env)
 }
 pub fn eval_str(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<String, EmueraError> {
     match expr {
-        Expr::Str(s) => Ok(s.clone()),
+        Expr::Str(s) => Ok(s.to_string()),
         Expr::Null => Ok(String::new()),
         Expr::Var(v) => var_eval::get_var_str(v, ctx),
         Expr::StrForm(sf) => eval_str_form(sf, ctx),
@@ -172,23 +170,18 @@ pub fn eval_str(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<String, Emuera
                 _ => Err(EmueraError::exe(format!("不正な文字列演算子: {}", op.as_str()))),
             }
         }
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            if eval_int(cond, ctx)? != 0 {
-                eval_str(then_expr, ctx)
+        Expr::Ternary(t) => {
+            if eval_int(&t.cond, ctx)? != 0 {
+                eval_str(&t.then_expr, ctx)
             } else {
-                eval_str(else_expr, ctx)
+                eval_str(&t.else_expr, ctx)
             }
         }
         Expr::BuiltinCall { id, args, .. } => match methods::eval_builtin(*id, args, ctx)? {
             Value::Str(s) => Ok(s),
             Value::Int(_) => Err(EmueraError::exe("組み込み関数の戻り値型不整合")),
         },
-        Expr::UserCall { name, args, .. } => eval_user_call(name, args, ctx)?.into_str(),
+        Expr::UserCall(u) => eval_user_call(&u.name, &u.args, ctx)?.into_str(),
         _ => Err(EmueraError::code("数値式を文字列として使用することはできません")),
     }
 }
@@ -284,7 +277,7 @@ fn eval_binary_int(
 
 pub fn eval_str_form(sf: &StrFormExpr, ctx: &mut EvalContext<'_>) -> Result<String, EmueraError> {
     if sf.parts.is_empty() {
-        return Ok(sf.literals.first().cloned().unwrap_or_default());
+        return Ok(sf.literals.first().map(|s| s.to_string()).unwrap_or_default());
     }
     let mut out = String::new();
     for (idx, part) in sf.parts.iter().enumerate() {
@@ -364,9 +357,8 @@ fn eval_triple_symbol(
     };
     let chara_idx = ctx.vars.int_1d(idx_var).first().copied().unwrap_or(0);
     let vref = VariableRef {
-        name: str_var.canonical_name().to_string(),
         target: VarTarget::Builtin(str_var),
-        args: vec![Expr::Int(chara_idx)],
+        args: Box::new([Expr::Int(chara_idx)]),
         is_no_arg: false,
         value_type: ValueType::Str,
         is_const: false,
@@ -404,7 +396,7 @@ pub fn eval_case_match(
             }
         }
         (Value::Str(s), CaseExpr::Is { op, rhs }) => {
-            let cmp = make_binary_expr(*op, Expr::Str(s.clone()), rhs.clone())?;
+            let cmp = make_binary_expr(*op, Expr::Str(s.as_str().into()), rhs.clone())?;
             Ok(eval_int(&cmp, ctx)? != 0)
         }
     }
@@ -425,12 +417,13 @@ fn erd_subscript(
 pub fn restructure(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, EmueraError> {
     match expr {
         Expr::Int(_) | Expr::Str(_) | Expr::Null => Ok(expr),
-        Expr::ErdStrArg { var_name, dim, str_expr } => {
-            let inner = restructure(*str_expr, ctx)?;
-            if let Expr::Str(key) = inner {
-                return Ok(Expr::Int(erd_subscript(&var_name, dim, &key, ctx)?));
+        Expr::ErdStrArg(mut e) => {
+            let inner = restructure(e.str_expr, ctx)?;
+            if let Expr::Str(ref key) = inner {
+                return Ok(Expr::Int(erd_subscript(&e.var_name, e.dim, key, ctx)?));
             }
-            Ok(Expr::ErdStrArg { var_name, dim, str_expr: Box::new(inner) })
+            e.str_expr = inner;
+            Ok(Expr::ErdStrArg(e))
         }
         Expr::VarStrArg {
             parent_code,
@@ -526,36 +519,30 @@ pub fn restructure(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, Emuera
                 ty,
             })
         }
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ty,
-        } => {
-            let c = restructure(*cond, ctx)?;
-            let t = restructure(*then_expr, ctx)?;
-            let e = restructure(*else_expr, ctx)?;
+        Expr::Ternary(t) => {
+            let c = restructure(t.cond, ctx)?;
+            let th = restructure(t.then_expr, ctx)?;
+            let el = restructure(t.else_expr, ctx)?;
             if let Expr::Int(cv) = c {
-                return Ok(if cv != 0 { t } else { e });
+                return Ok(if cv != 0 { th } else { el });
             }
-            Ok(Expr::Ternary {
-                cond: Box::new(c),
-                then_expr: Box::new(t),
-                else_expr: Box::new(e),
-                ty,
-            })
+            Ok(Expr::Ternary(Box::new(TernaryExpr {
+                cond: c,
+                then_expr: th,
+                else_expr: el,
+                ty: t.ty,
+            })))
         }
         Expr::StrForm(sf) => {
-            let folded_sf = restructure_str_form(sf, ctx)?;
+            let folded_sf = restructure_str_form(*sf, ctx)?;
             if let Some(s) = folded_sf.as_const_str() {
-                Ok(Expr::Str(s.to_string()))
+                Ok(Expr::Str(s.into()))
             } else {
-                Ok(Expr::StrForm(folded_sf))
+                Ok(Expr::StrForm(Box::new(folded_sf)))
             }
         }
         Expr::BuiltinCall {
             id,
-            name,
             mut args,
             return_type,
         } => {
@@ -579,26 +566,17 @@ pub fn restructure(expr: Expr, ctx: &mut EvalContext<'_>) -> Result<Expr, Emuera
             }
             Ok(Expr::BuiltinCall {
                 id,
-                name,
                 args,
                 return_type,
             })
         }
-        Expr::UserCall {
-            name,
-            mut args,
-            return_type,
-        } => {
-            for arg in &mut args {
+        Expr::UserCall(mut u) => {
+            for arg in &mut u.args {
                 if let Some(inner) = arg.take() {
                     *arg = Some(restructure(inner, ctx)?);
                 }
             }
-            Ok(Expr::UserCall {
-                name,
-                args,
-                return_type,
-            })
+            Ok(Expr::UserCall(u))
         }
     }
 }
@@ -610,9 +588,9 @@ fn restructure_str_form(
     if sf.parts.is_empty() {
         return Ok(sf);
     }
-    let mut new_literals = Vec::with_capacity(sf.literals.len());
+    let mut new_literals: Vec<Box<str>> = Vec::with_capacity(sf.literals.len());
     let mut new_parts = Vec::new();
-    let mut pending_lit = sf.literals.first().cloned().unwrap_or_default();
+    let mut pending_lit = sf.literals.first().map(|s| s.to_string()).unwrap_or_default();
 
     for (idx, part) in sf.parts.into_iter().enumerate() {
         let folded_part = match part {
@@ -625,17 +603,17 @@ fn restructure_str_form(
                 if e.is_const_literal() && w.as_ref().is_none_or(|x| x.is_const_literal()) {
                     let s = eval_str_form(
                         &StrFormExpr {
-                            literals: vec![String::new(), String::new()],
-                            parts: vec![StrFormPart::IntExpr {
+                            literals: Box::new([Box::from(""), Box::from("")]),
+                            parts: Box::new([StrFormPart::IntExpr {
                                 expr: Box::new(e),
                                 width: w,
                                 align,
-                            }],
+                            }]),
                         },
                         ctx,
                     )?;
                     pending_lit.push_str(&s);
-                    pending_lit.push_str(sf.literals.get(idx + 1).map(String::as_str).unwrap_or(""));
+                    pending_lit.push_str(sf.literals.get(idx + 1).map(AsRef::as_ref).unwrap_or(""));
                     continue;
                 }
                 StrFormPart::IntExpr {
@@ -653,17 +631,17 @@ fn restructure_str_form(
                 if e.is_const_literal() && w.as_ref().is_none_or(|x| x.is_const_literal()) {
                     let s = eval_str_form(
                         &StrFormExpr {
-                            literals: vec![String::new(), String::new()],
-                            parts: vec![StrFormPart::StrExpr {
+                            literals: Box::new([Box::from(""), Box::from("")]),
+                            parts: Box::new([StrFormPart::StrExpr {
                                 expr: Box::new(e),
                                 width: w,
                                 align,
-                            }],
+                            }]),
                         },
                         ctx,
                     )?;
                     pending_lit.push_str(&s);
-                    pending_lit.push_str(sf.literals.get(idx + 1).map(String::as_str).unwrap_or(""));
+                    pending_lit.push_str(sf.literals.get(idx + 1).map(AsRef::as_ref).unwrap_or(""));
                     continue;
                 }
                 StrFormPart::StrExpr {
@@ -681,12 +659,12 @@ fn restructure_str_form(
                     if let Some(s) = branch.as_const_str() {
                         pending_lit.push_str(s);
                         pending_lit
-                            .push_str(sf.literals.get(idx + 1).map(String::as_str).unwrap_or(""));
+                            .push_str(sf.literals.get(idx + 1).map(AsRef::as_ref).unwrap_or(""));
                         continue;
                     }
                     let empty = StrFormExpr {
-                        literals: vec![String::new()],
-                        parts: Vec::new(),
+                        literals: Box::new([Box::from("")]),
+                        parts: Box::new([]),
                     };
                     let (left, right) = if cv != 0 {
                         (branch, empty)
@@ -708,20 +686,20 @@ fn restructure_str_form(
             }
             StrFormPart::TripleSymbol(k) => StrFormPart::TripleSymbol(k),
         };
-        new_literals.push(std::mem::take(&mut pending_lit));
+        new_literals.push(std::mem::take(&mut pending_lit).into_boxed_str());
         new_parts.push(folded_part);
-        pending_lit = sf.literals.get(idx + 1).cloned().unwrap_or_default();
+        pending_lit = sf.literals.get(idx + 1).map(|s| s.to_string()).unwrap_or_default();
     }
-    new_literals.push(pending_lit);
+    new_literals.push(pending_lit.into_boxed_str());
     Ok(StrFormExpr {
-        literals: new_literals,
-        parts: new_parts,
+        literals: new_literals.into_boxed_slice(),
+        parts: new_parts.into_boxed_slice(),
     })
 }
 
 fn value_to_literal(v: Value) -> Expr {
     match v {
         Value::Int(i) => Expr::Int(i),
-        Value::Str(s) => Expr::Str(s),
+        Value::Str(s) => Expr::Str(s.into_boxed_str()),
     }
 }
