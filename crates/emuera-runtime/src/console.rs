@@ -220,6 +220,7 @@ pub(crate) struct LlmQueries {
     last_error: String,
     last_json: std::collections::BTreeMap<String, crate::LlmJsonValue>,
     history_counts: std::collections::BTreeMap<String, i64>,
+    memory_keys: Vec<String>,
 }
 
 impl LlmQueries {
@@ -229,6 +230,7 @@ impl LlmQueries {
             last_error: llm.last_error.clone(),
             last_json: llm.last_json.clone(),
             history_counts: llm.memory.history_counts(),
+            memory_keys: llm.memory.memory_keys(),
         }
     }
 }
@@ -262,6 +264,10 @@ impl ConsoleQuery for LlmConsoleQuery<'_> {
 
     fn llm_history_count(&self, thread: &str) -> i64 {
         self.llm.borrow().history_counts.get(thread).copied().unwrap_or(0)
+    }
+
+    fn llm_mem_count(&self, scope: &str) -> i64 {
+        self.llm.borrow().memory_keys.iter().filter(|key| key.starts_with(scope)).count() as i64
     }
 
     fn llm_json_int(&self, field: &str, default: i64) -> i64 {

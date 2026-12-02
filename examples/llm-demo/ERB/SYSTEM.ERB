@@ -1,14 +1,21 @@
 ﻿;=====================================================================
-; ゲームの進行（タイトル → 開店 → メニュー）
+; ゲームの進行（初期化 → 開店 → メインメニュー）
+;   キャラクターの人数・設定・パラメーター初期値はすべて CSV で定義し、
+;   ERB 側ではキャラ個別データを直書きせずに汎用処理で扱う。
 ;=====================================================================
 @EVENTFIRST
-; キャラ0（あなた）は起動時に自動で登録される
+; CSV/CHARA1〜3.CSV を登録（複数キャラ対応）
 ADDCHARA 1
-TARGET = 灯
-CFLAG:灯:好感度 = 0
-CFLAG:灯:来店日数 = 1
-CSTR:灯:気分 = calm
-CSTR:灯:関係 = 初めて来た客
+ADDCHARA 2
+ADDCHARA 3
+
+; 各キャラクターの初期パラメーターに応じた状態・関係・素質を整合
+FOR LOCAL, 1, CHARANUM
+	CALL キャラ状態更新(LOCAL, 0)
+NEXT
+
+; 初期の会話相手は店主の日向灯（登録番号 1）
+TARGET = 1
 DAY = 1
 今日の記録 =
 思い出番号 = 0
@@ -16,7 +23,7 @@ CALL OPENING
 BEGIN SHOP
 
 @EVENTLOAD
-PRINTFORML カウベルが鳴った。%CALLNAME:灯%「あ、いらっしゃいませ。……また来てくれたんですね」
+PRINTFORML カウベルが鳴った。%CALLNAME:TARGET%「%CSTR:TARGET:再来店挨拶%」
 PRINTL
 
 ;---------------------------------------------------------------------
@@ -28,55 +35,78 @@ DRAWLINE
 PRINTL 商店街のはずれ、古い木の扉を押すと、カウベルが小さく鳴った。
 PRINTL
 IF LLM_READY()
-	指示 '= "雨上がりの夕方、商店街のはずれにある小さな喫茶店『ひだまり』に、初めての客が入ってきた。店内の様子を、三人称で2文だけ描写して。人物の台詞は書かないこと。"
+	指示 '= "雨上がりの夕方、商店街のはずれにある小さな喫茶店『ひだまり』に客が入ってきた。店主の日向灯と看板猫のこむぎ、常連客たちが思い思いに過ごしている店内の様子を、三人称で2文だけ描写して。人物の台詞は書かないこと。"
 	SETCOLOR 0xB0C4DE
-	LLM_STREAM 指示, ナレーター設定(), 200
+	LLM_STREAM 指示, ナレーター設定(), 220
 	RESETCOLOR
 	SIF RESULT != 0
-		CALL AI失敗表示(RESULT)
+		CALL AI失敗表示(TARGET, RESULT)
 ELSE
 	SETCOLOR 0xB0C4DE
-	PRINTL 焙煎した豆の香りと、古いレコードの音。窓際では茶トラの猫が丸くなって眠っている。
+	PRINTL 焙煎した豆の香りと古いレコードの音。窓際では茶トラの猫が丸くなり、カウンターでは店主が静かに珈琲を淹れている。
 	RESETCOLOR
 ENDIF
 PRINTL
-CALL 灯の台詞("いらっしゃいませ。……あ、初めての方ですよね？　どうぞ、お好きな席へ", "shy")
+CALL キャラ台詞(TARGET, CSTR:TARGET:初期挨拶, CSTR:TARGET:気分)
 PRINTL
-PRINTL （ヒント：[105] で LLM の接続状態を確認できます）
+PRINTL （ヒント：[109] で LLM 接続確認と実装チュートリアルを読めます／[100] で話す相手を切り替えられます）
 WAIT
 
 ;---------------------------------------------------------------------
-; メニュー
+; メインメニュー（SHOW_SHOP / USERSHOP）
 ;---------------------------------------------------------------------
 @SHOW_SHOP
+#DIM 総記憶数
+総記憶数 = LLM_MEM_COUNT()
 DRAWLINE
-PRINTFORML {DAY}日目　喫茶ひだまり　　%CALLNAME:灯%　好感度：{CFLAG:灯:好感度}　気分：%気分名(CSTR:灯:気分)%　関係：%CSTR:灯:関係%
-PRINTFORML AI：\@ LLM_READY() ? 接続中（灯は LLM で会話します） # オフライン（定型文で動作します） \@
+PRINTFORML {DAY}日目　喫茶ひだまり　　会話相手：%NAME:TARGET%（%CALLNAME:TARGET% ／ %CSTR:TARGET:肩書%）
+PRINTFORML 状態：関係=%CSTR:TARGET:関係% ／ 気分=%気分名(CSTR:TARGET:気分)% ／ 呼び方=%MASTERNAME:TARGET%
+PRINTFORML 数値：好感度 {CFLAG:TARGET:好感度} ｜ 信頼度 {CFLAG:TARGET:信頼度} ｜ 緊張度 {CFLAG:TARGET:緊張度} ｜ 体力 {BASE:TARGET:体力}/{MAXBASE:TARGET:体力} ｜ 気力 {BASE:TARGET:気力}/{MAXBASE:TARGET:気力} ｜ 親密 {ABL:TARGET:親密} ｜ 反発 {MARK:TARGET:反発刻印}
+PRINTFORML 素質：%所持素質一覧(TARGET)%
+PRINTFORML AI：\@ LLM_READY() ? 接続中 # オフライン（定型応答） \@ ｜ 会話スレッド {LLM_HISTORY_COUNT(スレッド名(TARGET))}件 ｜ 記憶 %CALLNAME:TARGET% {LLM_MEM_COUNT(キャラ記憶キー(TARGET))}件 / 店全体 {LLM_MEM_COUNT(店記憶キー)}件（計 {総記憶数}件）
 DRAWLINE
-PRINTL [101] 話しかける（自由入力）　　　…… LLM_JSON で返答と好感度変化を生成
-PRINTL [102] 話題をふる　　　　　　　　　…… LLM_STREAM で返答をストリーミング表示
-PRINTL [103] 思い出話をする　　　　　　　…… LLM_MEM_SEARCH ＋ LLM_CHAT
-PRINTL [104] 灯のことを知る　　　　　　　…… LLM_CHARA_BRIEF ＋ #LLM_EXPOSE
-PRINTL [105] AI 接続状態
-PRINTL [106] 店を出る（一日を終える）　　…… LLM_STREAM で灯の日記を生成
-PRINTL [108] セーブ　　[109] ロード　　（思い出もセーブデータと一緒に保存されます）
+PRINT 店内の顔ぶれ：
+FOR LOCAL, 1, CHARANUM
+	PRINTFORM \@ LOCAL == TARGET ? ★ # 　 \@%CALLNAME:LOCAL%(好感:{CFLAG:LOCAL:好感度}/%CSTR:LOCAL:関係%)
+NEXT
+PRINTL
+DRAWLINE
+PRINTL [100] 話す相手を変える　　　　…… 灯・蓮・詩織（CSV から複数キャラを切替）
+PRINTL [101] 話しかける（自由入力）　…… スレッド履歴＋LLM_JSON＋記憶＋パラメーター連動
+PRINTL [102] 話題をふる　　　　　　　…… CSV 固有話題＋LLM_STREAM（キャラ別会話スレッド）
+PRINTL [103] 行動・差し入れをする　…… 行動によるパラメーター変動と状態連動の反応
+PRINTL [104] みんなの掛け合い　　　　…… 複数キャラ会話（RELATION 相性＋キャラクター間の応答）
+PRINTL [105] 思い出話をする　　　　　…… キャラ別 / 店全体の LLM_MEM_SEARCH ＋ LLM_CHAT
+PRINTL [106] キャラ設定・プロンプト　…… LLM_CHARA_PROFILE ＋ 状態ガイド確認 ＋ 心の声
+PRINTL [107] パラメーター調整（デモ）…… 状態プリセット切替／数値調整／会話履歴リセット
+PRINTL [108] 店を出る（一日を終える）…… LLM_STREAM で日記生成・翌日へ（体力気力回復）
+PRINTL [109] AI 接続状態・解説　　　 …… LLM_READY() テスト ＋ ゲーム内 5 章実装チュートリアル
+PRINTL [110] セーブ　　[111] ロード　（長期記憶・会話スレッドもセーブに連動保存されます）
 
 @USERSHOP
 SELECTCASE RESULT
+	CASE 100
+		CALL 話相手選択
 	CASE 101
 		CALL 自由会話
 	CASE 102
 		CALL 話題会話
 	CASE 103
-		CALL 思い出話
+		CALL 行動メニュー
 	CASE 104
-		CALL 灯のプロフィール
+		CALL 掛け合い会話
 	CASE 105
-		CALL AI状態
+		CALL 思い出話
 	CASE 106
-		CALL 一日の終わり
+		CALL プロフィール確認
+	CASE 107
+		CALL パラメーター調整
 	CASE 108
-		SAVEGAME
+		CALL 一日の終わり
 	CASE 109
+		CALL AI状態とチュートリアル
+	CASE 110
+		SAVEGAME
+	CASE 111
 		LOADGAME
 ENDSELECT

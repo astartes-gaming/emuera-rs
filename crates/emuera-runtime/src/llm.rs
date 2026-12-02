@@ -205,6 +205,30 @@ impl LlmMemoryStore {
         self.history.iter().map(|(name, turns)| (name.clone(), turns.len() as i64)).collect()
     }
 
+    /// Removes up to `count` trailing turns from `thread`, dropping empty threads.
+    pub fn history_pop(&mut self, thread: &str, count: usize) -> usize {
+        if thread.is_empty() || count == 0 {
+            return 0;
+        }
+        let Some(turns) = self.history.get_mut(thread) else {
+            return 0;
+        };
+        let remove = count.min(turns.len());
+        turns.truncate(turns.len() - remove);
+        if turns.is_empty() {
+            self.history.remove(thread);
+        }
+        remove
+    }
+
+    pub fn count(&self, scope: &str) -> i64 {
+        self.entries.iter().filter(|entry| entry.key.starts_with(scope)).count() as i64
+    }
+
+    pub fn memory_keys(&self) -> Vec<String> {
+        self.entries.iter().map(|entry| entry.key.clone()).collect()
+    }
+
     pub(crate) fn remember(&mut self, key: String, text: String, importance: i64) -> bool {
         self.add(LlmMemoryEntry { key, text, importance, created_turn: self.turn.saturating_add(1) })
     }
@@ -297,6 +321,10 @@ impl LlmMemoryStore {
 
 pub fn build_chara_brief(game: &RuntimeGame, chara_idx: i64) -> String {
     emuera_script::format_chara_brief(&game.constant, &game.var_data, chara_idx)
+}
+
+pub fn build_chara_profile(game: &RuntimeGame, chara_idx: i64, max_chars: usize) -> String {
+    emuera_script::format_chara_profile(&game.constant, &game.var_data, chara_idx, max_chars)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

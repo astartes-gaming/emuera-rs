@@ -618,6 +618,8 @@ pub(crate) fn script_request_id(request_id: u64) -> String {
 
 /// Token budget of the conversation history sent with a script request.
 const SCRIPT_HISTORY_TOKENS: usize = 3072;
+/// Token budget of the system prompt sent with a script request.
+const SCRIPT_SYSTEM_TOKENS: usize = 2048;
 
 impl AiHub {
     pub(crate) async fn run_script_llm(
@@ -647,7 +649,7 @@ impl AiHub {
             system
         };
         let prompt = trim_to_token_budget(&redact_prompt(prompt, &secrets), 4096);
-        let system = trim_to_token_budget(&redact_prompt(system, &secrets), 1024);
+        let system = trim_to_token_budget(&redact_prompt(system, &secrets), SCRIPT_SYSTEM_TOKENS);
         // LLM_* の thread 引数: その会話の履歴を、新しいものから予算内で送る。
         let history_texts: Vec<(String, String)> = request.history.as_ref().map(|history| {
             history.turns.iter().map(|turn| (turn.role.clone(), redact_prompt(&turn.text, &secrets))).collect()

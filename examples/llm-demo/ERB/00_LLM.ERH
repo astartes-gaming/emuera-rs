@@ -1,21 +1,29 @@
 ﻿;=====================================================================
 ; LLM 連携のオプトイン宣言
-;   #LLM_ENABLE を書いたゲームでだけ LLM_* 命令・関数が使えるようになる。
-;   #LLM_EXPOSE は LLM_CHARA_BRIEF() が LLM に渡してよい変数のホワイトリスト。
-;   （ここに書いていない変数は、キャラ要約に含まれない）
+;   #LLM_ENABLE        : LLM_* 命令と式中関数を有効化する
+;   #LLM_EXPOSE        : LLM_CHARA_PROFILE / LLM_CHARA_BRIEF が LLM へ
+;                        渡してよい変数のホワイトリスト（未記載は非公開）
 ;=====================================================================
 #LLM_ENABLE
-#LLM_EXPOSE CFLAG:好感度, CFLAG:会話回数, CFLAG:来店日数
-#LLM_EXPOSE CSTR:気分, CSTR:関係
 
-; 今日の会話ログ（一日の終わりの日記生成に使う）。セーブデータに保存される。
+; 名前・あだ名・プレイヤーの呼び方（: なし省略形）
+#LLM_EXPOSE NICKNAME, MASTERNAME
+
+; CSV の人物設定・背景・口調・現在状態
+; ※ 口調_疎遠 / 口調_親密 / 口調_疲労 は @状態ガイド が状態に応じて使い分け、
+;   テーマ色 / オフライン返答* / 固有話題* などの内部文字列は非公開のままにする
+#LLM_EXPOSE CSTR:肩書, CSTR:性格, CSTR:背景, CSTR:口調, CSTR:好きなもの, CSTR:苦手なもの, CSTR:気分, CSTR:関係
+
+; パラメーター（* ワイルドカードで非 0 項目を自動展開、CFLAG の主要値は 0 でも明示露出）
+#LLM_EXPOSE BASE:*, CFLAG:好感度, CFLAG:信頼度, CFLAG:緊張度, CFLAG:会話回数, CFLAG:来店日数, ABL:*, TALENT:*, MARK:*, RELATION:*
+
+; 今日の会話ログ（一日の終わりの日記生成に使用・セーブデータに保存）
 #DIMS SAVEDATA 今日の記録
-; 灯の思い出（LLM_MEM_ADD）のキー番号
+; 思い出（LLM_MEM_ADD）用の連番キー
 #DIM SAVEDATA 思い出番号
 
-; 灯のキャラ番号（ADDCHARA の登録順）
-#DIM CONST 灯 = 1
-; 思い出の検索範囲（LLM_MEM_ADD のキーの接頭辞）
-#DIMS CONST 思い出キー = "akari:"
+; 喫茶店全体で共有する長期記憶のキー接頭辞
+#DIMS CONST 店記憶キー = "cafe:"
 ; LLM_JSON の返答スキーマ（CompactJsonSchema DSL）
-#DIMS CONST 会話スキーマ = "reply:str(160); mood:enum(happy,calm,shy,sad,annoyed); affection_delta:int(-2..3); remember:bool; memory:str(60)"
+; 数値は min..max にクランプされ、reply / memory は文字数上限で安全に切り詰められる
+#DIMS CONST 会話スキーマ = "reply:str(180); mood:enum(happy,calm,shy,sad,annoyed,tired); affection_delta:int(-5..5); trust_delta:int(-3..4); tension_delta:int(-10..10); energy_delta:int(-10..5); remember:bool; memory:str(70)"

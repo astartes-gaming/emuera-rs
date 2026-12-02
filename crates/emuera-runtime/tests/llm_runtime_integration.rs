@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering}};
 use emuera_runtime::{
     AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, CompactJsonSchema,
     HeadlessConsole, InputResponse, LlmJsonValue, LlmMemoryEntry, LlmMemoryStore, Process,
-    RunOutcome, RuntimeGame, build_chara_brief, save_load::save_file_path,
+    RunOutcome, RuntimeGame, build_chara_brief, build_chara_profile, save_load::save_file_path,
 };
 use serde_json::json;
 
@@ -365,4 +365,72 @@ fn sidecar_reader_rejects_json_beyond_one_mib() {
     oversized.extend(valid);
     fs::write(sidecar, oversized).unwrap();
     assert!(LlmMemoryStore::load_for_sav(&save).entries().is_empty());
+}
+
+#[test]
+fn chara_profile_formats_csv_settings_wildcards_relations_and_respects_allowlist() {
+    let fixture = Fixture::new("", "");
+    fs::write(fixture.0.join("csv/BASE.CSV"), "\u{feff}0,体力\n1,気力\n").unwrap();
+    fs::write(fixture.0.join("csv/TALENT.CSV"), "\u{feff}0,照れ屋\n1,未所持素質\n2,努力家\n").unwrap();
+    fs::write(fixture.0.join("csv/CFLAG.CSV"), "\u{feff}0,好感度\n1,非公開フラグ\n").unwrap();
+    fs::write(fixture.0.join("csv/CSTR.CSV"), "\u{feff}0,背景\n1,非公開設定\n").unwrap();
+    fs::write(fixture.0.join("csv/CHARA1.CSV"),
+        "\u{feff}番号,1\n名前,日向灯\n呼び名,灯\nあだ名,二代目店主\n主人の呼び方,お客さん\n\
+         基礎,体力,100\n基礎,気力,80\n素質,照れ屋\n素質,努力家,2\nフラグ,好感度,12\nフラグ,非公開フラグ,999\n\
+         CSTR,背景,喫茶店の二代目\nCSTR,非公開設定,秘密メモ\n相性,2,130\n").unwrap();
+    fs::write(fixture.0.join("csv/CHARA2.CSV"),
+        "\u{feff}番号,2\n名前,桐生蓮\n呼び名,蓮\n").unwrap();
+    fs::write(fixture.0.join("erb/test.erh"), "\u{feff}#LLM_ENABLE\n\
+        #LLM_EXPOSE NICKNAME, MASTERNAME, CSTR:背景, BASE:*, CFLAG:好感度, TALENT:*, RELATION:*\n").unwrap();
+    fs::write(fixture.0.join("erb/test.erb"), "\u{feff}@SYSTEM_TITLE\nADDCHARA 1, 2\nBASE:0:気力 = 45\n\
+        PRINTSL LLM_CHARA_PROFILE(0)\nPRINTSL LLM_CHARA_PROFILE(0, 12)\nQUIT\n").unwrap();
+
+    let mut process = fixture.process();
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let profile = build_chara_profile(process.game(), 0, 2400);
+    assert!(profile.contains("名前: 日向灯（呼び名: 灯） / あだ名: 二代目店主 / プレイヤーの呼び方: お客さん"), "{profile}");
+    assert!(profile.contains("【設定・背景】\n- 背景: 喫茶店の二代目"), "{profile}");
+    assert!(profile.contains("【パラメーター】\n体力=100/100, 気力=45/80, 好感度=12"), "{profile}");
+    assert!(profile.contains("【素質】\n照れ屋、努力家(2)"), "{profile}");
+    assert!(!profile.contains("未所持素質"), "{profile}");
+    assert!(profile.contains("【他キャラとの相性】\n蓮=130%"), "{profile}");
+    assert!(!profile.contains("非公開") && !profile.contains("999") && !profile.contains("秘密メモ"), "{profile}");
+
+    let clipped = build_chara_profile(process.game(), 0, 12);
+    assert_eq!(clipped.chars().count(), 12);
+}
+
+#[test]
+fn mem_count_and_history_pop_work_and_persist() {
+    let fixture = Fixture::new(r#"
+LLM_MEM_ADD "akari:1", "珈琲"
+LLM_MEM_ADD "akari:2", "猫", 5
+LLM_MEM_ADD "ren:1", "本"
+PRINTFORML mem_all={LLM_MEM_COUNT()} mem_a={LLM_MEM_COUNT("akari:")} mem_r={LLM_MEM_COUNT("ren:")}
+LLM_HISTORY_ADD "t1", "user", "1"
+LLM_HISTORY_ADD "t1", "assistant", "2"
+LLM_HISTORY_ADD "t1", "user", "3"
+LLM_HISTORY_POP "t1"
+PRINTFORML pop1={RESULT}:cnt={LLM_HISTORY_COUNT("t1")}
+LLM_HISTORY_POP "t1", 10
+PRINTFORML pop2={RESULT}:cnt={LLM_HISTORY_COUNT("t1")}
+LLM_HISTORY_ADD "t2", "user", "a"
+LLM_HISTORY_ADD "t2", "assistant", "b"
+SAVEDATA 0, "pop"
+LOADDATA 0
+@EVENTLOAD
+PRINTFORML loaded_t1={LLM_HISTORY_COUNT("t1")}:loaded_t2={LLM_HISTORY_COUNT("t2")}:mem={LLM_MEM_COUNT("akari:")}
+DELDATA 0
+QUIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let log = process.console().plain_log_text();
+    for expected in [
+        "mem_all=3 mem_a=2 mem_r=1",
+        "pop1=1:cnt=2",
+        "pop2=2:cnt=0",
+        "loaded_t1=0:loaded_t2=2:mem=2",
+    ] {
+        assert!(log.contains(expected), "{expected} missing in {log:?}");
+    }
 }
