@@ -1,6 +1,6 @@
 //! Small order-preserving parallel helpers for loading (no thread pool dependency).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// Stack of worker threads: like the loading thread itself (CLI / GUI session, 256 MB), since a
 /// `{ ... }` block of thousands of joined lines parses into a very deep expression tree.
@@ -30,18 +30,61 @@ pub fn for_each_ordered<T: Sync, R: Send>(
         }
         return;
     }
-    let next = AtomicUsize::new(0);
+    let window = (workers * 4).max(16);
+    struct WindowState {
+        next: usize,
+        consumed: usize,
+        done: bool,
+    }
+    let state = Mutex::new(WindowState {
+        next: 0,
+        consumed: 0,
+        done: false,
+    });
+    let cvar = Condvar::new();
     std::thread::scope(|scope| {
+        struct DoneGuard<'a> {
+            state: &'a Mutex<WindowState>,
+            cvar: &'a Condvar,
+        }
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.done = true;
+                self.cvar.notify_all();
+            }
+        }
+        let _done_guard = DoneGuard {
+            state: &state,
+            cvar: &cvar,
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..workers {
             let tx = tx.clone();
-            let (next, produce) = (&next, &produce);
+            let (state, cvar, produce) = (&state, &cvar, &produce);
             std::thread::Builder::new()
                 .stack_size(WORKER_STACK_SIZE)
                 .spawn_scoped(scope, move || {
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= items.len() || tx.send((i, produce(&items[i]))).is_err() {
+                        let i = {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            while !guard.done
+                                && guard.next < items.len()
+                                && guard.next - guard.consumed >= window
+                            {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if guard.done || guard.next >= items.len() {
+                                break;
+                            }
+                            let i = guard.next;
+                            guard.next += 1;
+                            i
+                        };
+                        if tx.send((i, produce(&items[i]))).is_err() {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.done = true;
+                            cvar.notify_all();
                             break;
                         }
                     }
@@ -53,9 +96,16 @@ pub fn for_each_ordered<T: Sync, R: Send>(
         let mut want = 0;
         for (i, result) in rx {
             pending.insert(i, result);
+            let mut advanced = false;
             while let Some(result) = pending.remove(&want) {
                 consume(want, result);
                 want += 1;
+                advanced = true;
+            }
+            if advanced {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.consumed = want;
+                cvar.notify_all();
             }
         }
     });
@@ -88,5 +138,25 @@ mod tests {
         let mut seen = Vec::new();
         for_each_ordered(&items, |&n| n * 2, |i, r| seen.push((i, r)));
         assert!(seen.iter().enumerate().all(|(i, &(j, r))| i == j && r == 2 * i as u64));
+    }
+
+    #[test]
+    fn slow_first_item_does_not_deadlock_bounded_window() {
+        let items: Vec<usize> = (0..128).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for_each_ordered(
+            &items,
+            |&n| {
+                if n == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                n
+            },
+            |i, r| {
+                assert_eq!(i, out.len());
+                out.push(r);
+            },
+        );
+        assert_eq!(out, items);
     }
 }
