@@ -2693,7 +2693,7 @@ fn exec_loop_head(
                 line_id.index,
                 LoopRuntimeState {
                     head: line_id,
-                    var,
+                    var: std::sync::Arc::new(var),
                     counter,
                     end,
                     step,
@@ -2718,29 +2718,26 @@ fn advance_loop(
     head: usize,
     pos: &ScriptPosition,
 ) -> Result<Option<bool>, EmueraError> {
-    // NEXT/REND は毎周回ここを通るため、LoopRuntimeState (VariableRef を含む) を clone せず
-    // 一時的に取り出して使い、終わったら戻す。
-    let Some(mut st) = env
+    // NEXT/REND は毎周回ここを通る。ループ変数は Arc で共有しているので、状態を取り出さずに
+    // 参照だけ複製して評価し、カウンタをその場で更新する。
+    let Some((var, step, end)) = env
         .state
-        .current_frame_mut()
-        .and_then(|f| f.loop_states.remove(&head))
+        .current_frame()
+        .and_then(|f| f.loop_states.get(&head))
+        .map(|st| (st.var.clone(), st.step, st.end))
     else {
         return Ok(None);
     };
-    let counter = env.with_eval_ctx(Some(pos), |ctx| plus_var_int(&st.var, st.step, ctx));
-    let counter = match counter {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(frame) = env.state.current_frame_mut() {
-                frame.loop_states.insert(head, st);
+    let counter = env.with_eval_ctx(Some(pos), |ctx| plus_var_int(&var, step, ctx))?;
+    let cont = loop_continues(step, end, counter);
+    if let Some(frame) = env.state.current_frame_mut() {
+        if cont {
+            if let Some(st) = frame.loop_states.get_mut(&head) {
+                st.counter = counter;
             }
-            return Err(e);
+        } else {
+            frame.loop_states.remove(&head);
         }
-    };
-    let cont = loop_continues(st.step, st.end, counter);
-    if cont && let Some(frame) = env.state.current_frame_mut() {
-        st.counter = counter;
-        frame.loop_states.insert(head, st);
     }
     Ok(Some(cont))
 }

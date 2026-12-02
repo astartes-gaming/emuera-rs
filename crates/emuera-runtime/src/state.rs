@@ -207,10 +207,42 @@ impl PrivateSlot {
 pub struct LoopRuntimeState {
     /// Line of the loop head (`FOR` / `REPEAT` / `WHILE` / `DO`).
     pub head: LineId,
-    pub var: VariableRef,
+    /// Shared so `NEXT` can evaluate the counter without moving the state out of the frame.
+    pub var: std::sync::Arc<VariableRef>,
     pub counter: i64,
     pub end: i64,
     pub step: i64,
+}
+
+/// Active loops of a frame keyed by the head line index. Only a few loops are open at once, so
+/// a small vector searched linearly beats hashing on every `NEXT` / `REND`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopStates(Vec<(usize, LoopRuntimeState)>);
+
+impl LoopStates {
+    pub fn get(&self, head: &usize) -> Option<&LoopRuntimeState> {
+        self.0.iter().find(|(h, _)| h == head).map(|(_, s)| s)
+    }
+
+    pub fn get_mut(&mut self, head: &usize) -> Option<&mut LoopRuntimeState> {
+        self.0.iter_mut().find(|(h, _)| h == head).map(|(_, s)| s)
+    }
+
+    pub fn insert(&mut self, head: usize, state: LoopRuntimeState) {
+        match self.get_mut(&head) {
+            Some(slot) => *slot = state,
+            None => self.0.push((head, state)),
+        }
+    }
+
+    pub fn remove(&mut self, head: &usize) -> Option<LoopRuntimeState> {
+        let index = self.0.iter().position(|(h, _)| h == head)?;
+        Some(self.0.swap_remove(index).1)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// What script/system wait handler should process the next submitted `InputResponse`.
@@ -321,7 +353,7 @@ pub struct CallFrame {
     pub ref_binds: rustc_hash::FxHashMap<String, Option<ResolvedRefTarget>>,
     pub loops: Vec<LoopRuntimeState>,
     /// Active `FOR`/`REPEAT` loop state keyed by opening line index within the label.
-    pub loop_states: rustc_hash::FxHashMap<usize, LoopRuntimeState>,
+    pub loop_states: LoopStates,
 }
 
 impl CallFrame {
