@@ -171,7 +171,11 @@ const MAX_METHOD_STACK: usize = 100;
 
 /// Lazily built instruction arguments (`ArgumentParser.SetArgumentTo` at first execution). The
 /// loader only pre-builds flow-control / force-set-arg lines unless `ReduceArgumentOnLoad`.
-pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, InstructionArg>;
+/// Lazily built instruction arguments, shared by the whole process: `#FUNCTION` bodies run
+/// through nested `step_env` calls and must hit the same cache (a fresh cache per call re-parsed
+/// every line of the method on every call). `Arc` lets a step drop the cache borrow before
+/// executing, so nested calls can insert.
+pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, std::sync::Arc<InstructionArg>>;
 
 pub struct Process {
     pub cbg: CbgState,
@@ -394,15 +398,15 @@ impl Process {
                 ));
             };
             self.state.pending_input_kind = None;
-            let (mut env, _) = self.exec_env_and_cache();
+            let mut env = self.exec_env();
             let pos = current_position(&env);
             apply_script_input(&mut env, kind, resp).map_err(|e| attach_pos(e, pos.as_ref()))?;
             let program = env.program;
             env.state.shift_next_line(program);
             return Ok(StepResult::Continue);
         }
-        let (mut env, cache) = self.exec_env_and_cache();
-        step_env(&mut env, cache)
+        let mut env = self.exec_env();
+        step_env(&mut env)
     }
 
     /// Answers the pending [`InputRequest`].
@@ -481,10 +485,6 @@ impl Process {
 
     /// Borrows disjoint execution fields into an [`ExecEnv`] for top-level script execution.
     pub(crate) fn exec_env(&mut self) -> ExecEnv<'_> {
-        self.exec_env_and_cache().0
-    }
-
-    fn exec_env_and_cache(&mut self) -> (ExecEnv<'_>, &mut ArgCache) {
         // 性能: 現在時刻は GDRAWSPRITE のアニメーションでしか使わないので、毎ステップ読まずに起点だけ渡す。
         let anime_start = self.anime_start;
         let RuntimeGame {
@@ -523,8 +523,9 @@ impl Process {
             next_request_id: &mut self.next_request_id,
             llm: &mut self.llm_state,
             in_method: false,
+            arg_cache: &mut self.arg_cache,
         };
-        (env, &mut self.arg_cache)
+        env
     }
 
     /// Builds an [`EvalContext`] over disjoint fields of `self` for the current call frame.
@@ -601,10 +602,7 @@ impl Process {
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn get_private_slot(&self, frame_depth: usize, name: &str) -> Option<&PrivateSlot> {
-        self.state
-            .frames()
-            .get(frame_depth)
-            .and_then(|f| f.privates.get(name))
+        frame_private(&self.state, &self.game.program, frame_depth, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -613,15 +611,13 @@ impl Process {
         frame_depth: usize,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state
-            .frames_mut()
-            .get_mut(frame_depth)
-            .and_then(|f| f.privates.get_mut(name))
+        frame_private_mut(&mut self.state, &self.game.program, frame_depth, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn get_static_private_slot(&self, label: LabelId, name: &str) -> Option<&PrivateSlot> {
-        self.state.static_privates.get(label, name)
+        let index = private_index(&self.game.program, label, name)?;
+        self.state.static_privates.get(label, index)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -630,7 +626,8 @@ impl Process {
         label: LabelId,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state.static_privates.get_mut(label, name)
+        let index = private_index(&self.game.program, label, name)?;
+        self.state.static_privates.get_mut(label, index)
     }
 }
 
@@ -658,6 +655,7 @@ pub(crate) struct ExecEnv<'a> {
     pub next_request_id: &'a mut u64,
     pub llm: &'a mut LlmRuntimeState,
     pub in_method: bool,
+    pub arg_cache: &'a mut ArgCache,
 }
 
 impl ExecEnv<'_> {
@@ -725,6 +723,7 @@ impl ExecEnv<'_> {
             next_request_id: &mut *self.next_request_id,
             llm: self.llm,
             llm_queries: llm_queries.as_ref(),
+            arg_cache: &mut *self.arg_cache,
         };
         let mut ctx = EvalContext {
             config: self.config,
@@ -770,10 +769,7 @@ impl ExecEnv<'_> {
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn get_private_slot(&self, frame_depth: usize, name: &str) -> Option<&PrivateSlot> {
-        self.state
-            .frames()
-            .get(frame_depth)
-            .and_then(|f| f.privates.get(name))
+        frame_private(self.state, self.program, frame_depth, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -782,10 +778,7 @@ impl ExecEnv<'_> {
         frame_depth: usize,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state
-            .frames_mut()
-            .get_mut(frame_depth)
-            .and_then(|f| f.privates.get_mut(name))
+        frame_private_mut(self.state, self.program, frame_depth, name)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -794,7 +787,8 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Option<&PrivateSlot> {
-        self.state.static_privates.get(label, name)
+        let index = private_index(self.program, label, name)?;
+        self.state.static_privates.get(label, index)
     }
 
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
@@ -803,7 +797,8 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Option<&mut PrivateSlot> {
-        self.state.static_privates.get_mut(label, name)
+        let index = private_index(self.program, label, name)?;
+        self.state.static_privates.get_mut(label, index)
     }
 
     /// Static private slot, created with its `#DIM` initial values on first use.
@@ -813,22 +808,10 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Result<&mut PrivateSlot, EmueraError> {
-        if !self.state.static_privates.contains(label, name) {
-            let def = self
-                .program
-                .get_label(label)
-                .private_vars
-                .get(name)
-                .ok_or_else(|| {
-                    EmueraError::code(format!("プライベート変数 {name} の定義が見つかりません"))
-                })?;
-            self.state.static_privates.get_or_insert_with(label, name, || slot_from_def(def));
-        }
-        Ok(self
-            .state
-            .static_privates
-            .get_mut(label, name)
-            .expect("inserted above"))
+        let (index, _, def) = self.program.get_label(label).private_vars.get_full(name).ok_or_else(|| {
+            EmueraError::code(format!("プライベート変数 {name} の定義が見つかりません"))
+        })?;
+        Ok(self.state.static_privates.get_or_insert_with(label, index, || slot_from_def(def)))
     }
 }
 
@@ -846,6 +829,7 @@ pub(crate) struct RuntimeMethodInvoker<'a> {
     pub next_request_id: &'a mut u64,
     pub llm: &'a mut LlmRuntimeState,
     llm_queries: Option<&'a RefCell<LlmQueries>>,
+    arg_cache: &'a mut ArgCache,
 }
 
 impl RuntimeMethodInvoker<'_> {
@@ -871,6 +855,7 @@ impl RuntimeMethodInvoker<'_> {
             next_request_id: &mut *self.next_request_id,
             llm: self.llm,
             in_method: true,
+            arg_cache: &mut *self.arg_cache,
         }
     }
 
@@ -1377,7 +1362,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         env: &EvalEnvRef<'_>,
     ) -> Result<Value, EmueraError> {
         let pos = env.position;
-        let (frame, label_id, key, def) = private_ctx(self.state, self.program, env.idents, name)
+        let (frame, label_id, index, key, def) = private_ctx(self.state, self.program, env.idents, name)
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
             let label = self.program.get_label(label_id);
@@ -1390,12 +1375,12 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         let r = if def.is_const {
             def_default_get(def, indices)
         } else if def.scope == UserDefScope::PrivateDynamic {
-            match frame.privates.get(key) {
+            match frame.privates.get(index) {
                 Some(slot) => slot.get(indices),
                 None => def_default_get(def, indices),
             }
         } else {
-            match self.state.static_privates.get(label_id, key) {
+            match self.state.static_privates.get(label_id, index) {
                 Some(slot) => slot.get(indices),
                 None => def_default_get(def, indices),
             }
@@ -1426,11 +1411,11 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         // スロットを直接 1 回で読み書きする (位置情報の複製と 2 度の名前解決を避ける)。
         // STATIC (関数の #DIM の既定) も同様に、既存スロットがあれば直接更新する。
         let fast_slot = match private_ctx(self.state, self.program, env.idents, name) {
-            Ok((_, label_id, key, def)) if !def.is_ref && !def.is_const => {
+            Ok((_, label_id, index, _, def)) if !def.is_ref && !def.is_const => {
                 if def.scope == UserDefScope::PrivateDynamic {
-                    self.state.current_frame_mut().and_then(|frame| frame.privates.get_mut(key))
+                    self.state.current_frame_mut().and_then(|frame| frame.privates.get_mut(index))
                 } else {
-                    self.state.static_privates.get_mut(label_id, key)
+                    self.state.static_privates.get_mut(label_id, index)
                 }
             }
             _ => None,
@@ -1467,7 +1452,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         env: &EvalEnvRef<'_>,
     ) -> Result<Vec<usize>, EmueraError> {
         let pos = env.position;
-        let (frame, label_id, key, def) = private_ctx(self.state, self.program, env.idents, name)
+        let (frame, label_id, index, key, def) = private_ctx(self.state, self.program, env.idents, name)
             .map_err(|e| attach_pos(e, pos))?;
         if def.is_ref {
             let label = self.program.get_label(label_id);
@@ -1478,7 +1463,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
                 .map_err(|e| attach_pos(e, pos));
         }
         if def.scope == UserDefScope::PrivateDynamic
-            && let Some(slot) = frame.privates.get(key)
+            && let Some(slot) = frame.privates.get(index)
         {
             return Ok(slot.lengths.clone());
         }
@@ -1739,10 +1724,7 @@ fn loop_continues(step: i64, end: i64, counter: i64) -> bool {
 // =====================================================================================
 
 /// Executes the line at `state.current_line()` (or handles the end of the current function).
-pub(crate) fn step_env(
-    env: &mut ExecEnv<'_>,
-    cache: &mut ArgCache,
-) -> Result<StepResult, EmueraError> {
+pub(crate) fn step_env(env: &mut ExecEnv<'_>) -> Result<StepResult, EmueraError> {
     let program = env.program;
     if env.state.current_frame().is_none() {
         return Ok(StepResult::Continue);
@@ -1769,39 +1751,44 @@ pub(crate) fn step_env(
         } else {
             message.clone()
         })),
-        LineKind::Instruction(node) => match instruction_arg(env, cache, line_id, node, pos) {
-            Ok(arg) => exec_instruction(env, line_id, node, arg, pos),
+        LineKind::Instruction(node) => match instruction_arg(env, line_id, node, pos) {
+            Ok(ArgRef::Node(arg)) => exec_instruction(env, line_id, node, arg, pos),
+            Ok(ArgRef::Cached(arg)) => exec_instruction(env, line_id, node, &arg, pos),
             Err(e) => Err(e),
         },
     };
     result.map_err(|e| attach_pos(e, Some(pos)))
 }
 
+/// An instruction argument: pre-built on the node, or shared from the process [`ArgCache`].
+enum ArgRef<'n> {
+    Node(&'n InstructionArg),
+    Cached(std::sync::Arc<InstructionArg>),
+}
+
 /// The parsed argument of `node`, building (and caching) it on first execution.
-fn instruction_arg<'c>(
+fn instruction_arg<'n>(
     env: &mut ExecEnv<'_>,
-    cache: &'c mut ArgCache,
     line_id: LineId,
-    node: &'c InstructionNode,
+    node: &'n InstructionNode,
     pos: &ScriptPosition,
-) -> Result<&'c InstructionArg, EmueraError> {
+) -> Result<ArgRef<'n>, EmueraError> {
     const VOID: &InstructionArg = &InstructionArg::Void;
     if let Some(arg) = &node.arg {
-        return Ok(arg);
+        return Ok(ArgRef::Node(arg));
     }
     if node.is_error || (node.code.is_debug() && !env.debug_mode) {
-        return Ok(VOID);
+        return Ok(ArgRef::Node(VOID));
     }
-    match cache.entry(line_id) {
-        std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let debug_mode = env.debug_mode;
-            let built = env.with_eval_ctx(Some(pos), |ctx| {
-                build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
-            })?;
-            Ok(v.insert(built))
-        }
+    if let Some(arg) = env.arg_cache.get(&line_id) {
+        return Ok(ArgRef::Cached(arg.clone()));
     }
+    let debug_mode = env.debug_mode;
+    let built = std::sync::Arc::new(env.with_eval_ctx(Some(pos), |ctx| {
+        build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
+    })?);
+    env.arg_cache.insert(line_id, built.clone());
+    Ok(ArgRef::Cached(built))
 }
 
 /// Falling off the end of a function (`NullLine` / next `FunctionLabelLine`).
@@ -2706,7 +2693,7 @@ fn exec_loop_head(
                 line_id.index,
                 LoopRuntimeState {
                     head: line_id,
-                    var,
+                    var: std::sync::Arc::new(var),
                     counter,
                     end,
                     step,
@@ -2731,29 +2718,26 @@ fn advance_loop(
     head: usize,
     pos: &ScriptPosition,
 ) -> Result<Option<bool>, EmueraError> {
-    // NEXT/REND は毎周回ここを通るため、LoopRuntimeState (VariableRef を含む) を clone せず
-    // 一時的に取り出して使い、終わったら戻す。
-    let Some(mut st) = env
+    // NEXT/REND は毎周回ここを通る。ループ変数は Arc で共有しているので、状態を取り出さずに
+    // 参照だけ複製して評価し、カウンタをその場で更新する。
+    let Some((var, step, end)) = env
         .state
-        .current_frame_mut()
-        .and_then(|f| f.loop_states.remove(&head))
+        .current_frame()
+        .and_then(|f| f.loop_states.get(&head))
+        .map(|st| (st.var.clone(), st.step, st.end))
     else {
         return Ok(None);
     };
-    let counter = env.with_eval_ctx(Some(pos), |ctx| plus_var_int(&st.var, st.step, ctx));
-    let counter = match counter {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(frame) = env.state.current_frame_mut() {
-                frame.loop_states.insert(head, st);
+    let counter = env.with_eval_ctx(Some(pos), |ctx| plus_var_int(&var, step, ctx))?;
+    let cont = loop_continues(step, end, counter);
+    if let Some(frame) = env.state.current_frame_mut() {
+        if cont {
+            if let Some(st) = frame.loop_states.get_mut(&head) {
+                st.counter = counter;
             }
-            return Err(e);
+        } else {
+            frame.loop_states.remove(&head);
         }
-    };
-    let cont = loop_continues(st.step, st.end, counter);
-    if cont && let Some(frame) = env.state.current_frame_mut() {
-        st.counter = counter;
-        frame.loop_states.insert(head, st);
     }
     Ok(Some(cont))
 }
@@ -2961,9 +2945,9 @@ fn slot_from_def(def: &UserDefinedVarDef) -> PrivateSlot {
 /// `FunctionLabelLine.In()`: fresh dynamic privates and per-label runtime state.
 fn reset_frame_for_label(frame: &mut CallFrame, label: &FunctionLabel) {
     frame.privates.clear();
-    for (key, def) in &label.private_vars {
+    for (index, def) in label.private_vars.values().enumerate() {
         if def.scope == UserDefScope::PrivateDynamic && !def.is_ref && !def.is_const {
-            frame.privates.insert(key.clone(), slot_from_def(def));
+            frame.privates.insert(index, slot_from_def(def));
         }
     }
     frame.ref_binds.clear();
@@ -3031,9 +3015,8 @@ fn run_method(
     let mut frame = CallFrame::new_call(label.name.clone(), id, label.key.clone(), return_line);
     frame.is_method = true;
     enter_frame(exec, frame, bound)?;
-    let mut cache = ArgCache::default();
     while exec.state.function_count() > exec.state.current_min {
-        match step_env(exec, &mut cache)? {
+        match step_env(exec)? {
             StepResult::Continue => {}
             _ => {
                 return Err(EmueraError::code(format!(
@@ -4125,19 +4108,48 @@ fn apply_script_input(
 // REF resolution & private variable storage
 // =====================================================================================
 
+/// `(slot index, key, definition)` of private `name` in `label`.
 fn find_private<'p>(
     program: &'p Program,
     idents: &IdentifierDictionary,
     label: LabelId,
     name: &str,
-) -> Option<(&'p str, &'p UserDefinedVarDef)> {
+) -> Option<(usize, &'p str, &'p UserDefinedVarDef)> {
     // 性能: 変数アクセスのたびに呼ばれるため、まず生の名前で引き (キーは正規化済みで冪等なので
     // 一致すれば同じ変数)、外れた時だけ正規化した名前を作る。キーは定義表から借用する。
     let defs = &program.get_label(label).private_vars;
-    if let Some((k, d)) = defs.get_key_value(name) {
-        return Some((k.as_str(), d));
+    // Most functions declare a handful of privates: comparing the few keys (length first) beats
+    // hashing the name.
+    if defs.len() <= 8 {
+        if let Some((i, (k, d))) = defs.iter().enumerate().find(|(_, (k, _))| k.as_str() == name) {
+            return Some((i, k.as_str(), d));
+        }
+    } else if let Some((i, k, d)) = defs.get_full(name) {
+        return Some((i, k.as_str(), d));
     }
-    defs.get_key_value(idents.norm_var(name).as_str()).map(|(k, d)| (k.as_str(), d))
+    defs.get_full(idents.norm_var(name).as_str()).map(|(i, k, d)| (i, k.as_str(), d))
+}
+
+/// Slot index of the private `name` (a normalized key) in `label`.
+fn private_index(program: &Program, label: LabelId, name: &str) -> Option<usize> {
+    program.get_label(label).private_vars.get_index_of(name)
+}
+
+/// Dynamic private `name` of the frame at `depth` (indexed by that frame's current label).
+fn frame_private<'s>(state: &'s ProcessState, program: &Program, depth: usize, name: &str) -> Option<&'s PrivateSlot> {
+    let frame = state.frames().get(depth)?;
+    frame.privates.get(private_index(program, frame.current_label, name)?)
+}
+
+fn frame_private_mut<'s>(
+    state: &'s mut ProcessState,
+    program: &Program,
+    depth: usize,
+    name: &str,
+) -> Option<&'s mut PrivateSlot> {
+    let frame = state.frames_mut().get_mut(depth)?;
+    let index = private_index(program, frame.current_label, name)?;
+    frame.privates.get_mut(index)
 }
 
 /// Target a `REF` private is bound to in `frame` (`REF` statement or `REF` parameter).
@@ -4168,17 +4180,17 @@ fn private_ctx<'s, 'p>(
     program: &'p Program,
     idents: &IdentifierDictionary,
     name: &str,
-) -> Result<(&'s CallFrame, LabelId, &'p str, &'p UserDefinedVarDef), EmueraError> {
+) -> Result<(&'s CallFrame, LabelId, usize, &'p str, &'p UserDefinedVarDef), EmueraError> {
     let frame = state.current_frame().ok_or_else(|| {
         EmueraError::code(format!(
             "実行中の関数が存在しないためプライベート変数{name}を参照できません"
         ))
     })?;
     let label = frame.current_label;
-    let (key, def) = find_private(program, idents, label, name).ok_or_else(|| {
+    let (index, key, def) = find_private(program, idents, label, name).ok_or_else(|| {
         EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
     })?;
-    Ok((frame, label, key, def))
+    Ok((frame, label, index, key, def))
 }
 
 fn set_private_impl(
@@ -4189,9 +4201,9 @@ fn set_private_impl(
     indices: &[i64],
     value: Value,
 ) -> Result<(), EmueraError> {
-    let (label_id, key, def) = {
-        let (_, label_id, key, def) = private_ctx(state, program, env.idents, name)?;
-        (label_id, key, def)
+    let (label_id, index, key, def) = {
+        let (_, label_id, index, key, def) = private_ctx(state, program, env.idents, name)?;
+        (label_id, index, key, def)
     };
     if def.is_const {
         return Err(EmueraError::code(format!(
@@ -4209,18 +4221,11 @@ fn set_private_impl(
     }
     if def.scope == UserDefScope::PrivateDynamic {
         let frame = state.current_frame_mut().expect("checked by private_ctx");
-        if let Some(slot) = frame.privates.get_mut(key) {
-            return slot.set(indices, value);
-        }
-        frame
-            .privates
-            .entry(key.to_owned())
-            .or_insert_with(|| slot_from_def(def))
-            .set(indices, value)
+        frame.privates.get_or_insert_with(index, || slot_from_def(def)).set(indices, value)
     } else {
         state
             .static_privates
-            .get_or_insert_with(label_id, key, || slot_from_def(def))
+            .get_or_insert_with(label_id, index, || slot_from_def(def))
             .set(indices, value)
     }
 }
@@ -4268,7 +4273,7 @@ fn resolve_ref_core(
             chara: const_chara().unwrap_or(usize::MAX),
         },
         VarTarget::UserPrivate(name) => {
-            let (frame, label_id, key, def) = private_ctx(state, program, idents, name)?;
+            let (frame, label_id, _, key, def) = private_ctx(state, program, idents, name)?;
             if def.is_ref {
                 bound_ref(frame, program.get_label(label_id), idents, key)
                     .cloned()
@@ -4527,20 +4532,15 @@ fn ref_get(
             })
         }
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            match state.static_privates.get(*label, name) {
+            let (index, _, def) = program.get_label(*label).private_vars.get_full(name).ok_or_else(|| {
+                EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
+            })?;
+            match state.static_privates.get(*label, index) {
                 Some(slot) => slot.get(indices),
-                None => {
-                    let def = program.get_label(*label).private_vars.get(name).ok_or_else(|| {
-                        EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
-                    })?;
-                    def_default_get(def, indices)
-                }
+                None => def_default_get(def, indices),
             }
         }
-        ResolvedRefTarget::UserPrivate { frame_depth, name } => state
-            .frames()
-            .get(*frame_depth)
-            .and_then(|f| f.privates.get(name))
+        ResolvedRefTarget::UserPrivate { frame_depth, name } => frame_private(state, program, *frame_depth, name)
             .ok_or_else(|| EmueraError::code(format!("参照先の変数{name}は既に解放されています")))?
             .get(indices),
     }
@@ -4768,18 +4768,15 @@ fn ref_set(
             Ok(())
         }
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            let def = program.get_label(*label).private_vars.get(name).ok_or_else(|| {
+            let (index, _, def) = program.get_label(*label).private_vars.get_full(name).ok_or_else(|| {
                 EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
             })?;
             state
                 .static_privates
-                .get_or_insert_with(*label, name, || slot_from_def(def))
+                .get_or_insert_with(*label, index, || slot_from_def(def))
                 .set(indices, value)
         }
-        ResolvedRefTarget::UserPrivate { frame_depth, name } => state
-            .frames_mut()
-            .get_mut(*frame_depth)
-            .and_then(|f| f.privates.get_mut(name))
+        ResolvedRefTarget::UserPrivate { frame_depth, name } => frame_private_mut(state, program, *frame_depth, name)
             .ok_or_else(|| EmueraError::code(format!("参照先の変数{name}は既に解放されています")))?
             .set(indices, value),
     }
@@ -4863,22 +4860,12 @@ fn ref_lengths(
             .map(|d| d.lengths.clone())
             .ok_or_else(|| EmueraError::exe("未登録キャラ変数")),
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            if let Some(slot) = state.static_privates.get(*label, name) {
-                return Ok(slot.lengths.clone());
-            }
-            program
-                .get_label(*label)
-                .private_vars
-                .get(name)
-                .map(|d| d.lengths.clone())
-                .ok_or_else(|| {
-                    EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
-                })
+            let (index, _, def) = program.get_label(*label).private_vars.get_full(name).ok_or_else(|| {
+                EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
+            })?;
+            Ok(state.static_privates.get(*label, index).map_or_else(|| def.lengths.clone(), |slot| slot.lengths.clone()))
         }
-        ResolvedRefTarget::UserPrivate { frame_depth, name } => state
-            .frames()
-            .get(*frame_depth)
-            .and_then(|f| f.privates.get(name))
+        ResolvedRefTarget::UserPrivate { frame_depth, name } => frame_private(state, program, *frame_depth, name)
             .map(|s| s.lengths.clone())
             .ok_or_else(|| EmueraError::code(format!("参照先の変数{name}は既に解放されています"))),
     }

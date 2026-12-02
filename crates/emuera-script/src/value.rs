@@ -585,7 +585,7 @@ pub struct EvalContext<'a> {
     pub console: &'a mut dyn ConsoleQuery,
     pub user_methods: Option<&'a mut dyn UserMethodInvoker>,
     pub current_function_key: Option<String>,
-    pub private_var_defs: Option<&'a rustc_hash::FxHashMap<String, emuera_data::UserDefinedVarDef>>,
+    pub private_var_defs: Option<&'a crate::program::PrivateVarDefs>,
     pub game_dir: Option<&'a Path>,
     pub position: Option<&'a ScriptPosition>,
 }

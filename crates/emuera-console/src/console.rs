@@ -2,6 +2,10 @@
 
 use crate::buffer::PrintStringBuffer;
 use crate::html;
+use crate::line_log::LineLog;
+
+/// Debug console lines kept at least (or MaxLog, whichever is larger).
+const DEBUG_LINES_MIN: usize = 5000;
 use crate::measure::{MonospaceStringMeasure, StringMeasure};
 use crate::parts::{
     BackgroundImageLayer, DisplayButton, DisplayLine, DisplayPart, FrontendEvent, ImagePart, ShapePart, SpriteLookup,
@@ -17,7 +21,7 @@ pub struct VirtualConsole {
     config: ConsoleConfig,
     measure: Box<dyn StringMeasure>,
     buffer: PrintStringBuffer,
-    lines: Vec<DisplayLine>,
+    lines: LineLog,
     html_island: Vec<DisplayLine>,
     bg_images: Vec<BackgroundImageLayer>,
     generation: i64,
@@ -81,7 +85,7 @@ impl VirtualConsole {
             buffer: PrintStringBuffer::new(config.clone()),
             style: StringStyle::from_config(&config),
             config,
-            lines: Vec::new(),
+            lines: LineLog::new(),
             html_island: Vec::new(),
             bg_images: Vec::new(),
             generation: 0,
@@ -942,6 +946,12 @@ impl VirtualConsole {
     pub fn debug_new_line(&mut self) {
         let line = std::mem::take(&mut self.debug_current);
         self.debug_lines.push(line);
+        // Debug-mode DEBUGPRINTL output would otherwise grow for the whole session.
+        let max = (self.config.max_log.max(0) as usize).max(DEBUG_LINES_MIN);
+        if self.debug_lines.len() > max + max / 8 {
+            let cut = self.debug_lines.len() - max;
+            self.debug_lines.drain(..cut);
+        }
         self.events.push(FrontendEvent::DebugPrint("\n".to_string()));
     }
 
@@ -1122,7 +1132,7 @@ impl VirtualConsole {
         while cut < self.lines.len() && !self.lines[cut].is_logical_line {
             cut += 1;
         }
-        self.lines.drain(..cut);
+        self.lines.drop_front(cut);
     }
 
     /// `CreateTypeCString`: pads to `PRINTCLENGTH` bytes, then trims padding that overflows

@@ -515,7 +515,16 @@ fn string_html_and_private_mod_string_methods() {
     assert_eq!(env.eval_str("TOSTR(1234567, \"#,##0\")"), "1,234,567");
     assert_eq!(env.eval_str("TOSTR(-5, \"+0;(-0);zero\")"), "(-5)");
 
-    assert_eq!(env.eval_int("TOINT(\"  -42 \")"), -42);
+    // Emuera ToIntMethod: no trimming; read like an integer literal (0x / 0b / e / p).
+    assert_eq!(env.eval_int("TOINT(\"  -42 \")"), 0);
+    assert_eq!(env.eval_int("TOINT(\"-42\")"), -42);
+    assert_eq!(env.eval_int("TOINT(\"0x780000\")"), 0x780000);
+    assert_eq!(env.eval_int("TOINT(\"0b101\")"), 5);
+    assert_eq!(env.eval_int("TOINT(\"1e3\")"), 1000);
+    assert_eq!(env.eval_int("TOINT(\"12.75\")"), 12);
+    assert_eq!(env.eval_int("TOINT(\"12.7x\")"), 0);
+    assert_eq!(env.eval_int("TOINT(\"12a\")"), 0);
+    assert_eq!(env.eval_int("TOINT(\"１２\")"), 0);
     assert_eq!(env.eval_int("TOINT(\"abc\")"), 0);
     assert_eq!(env.eval_str("TOUPPER(\"aBc\")"), "ABC");
     assert_eq!(env.eval_str("TOLOWER(\"AbC\")"), "abc");

@@ -207,10 +207,42 @@ impl PrivateSlot {
 pub struct LoopRuntimeState {
     /// Line of the loop head (`FOR` / `REPEAT` / `WHILE` / `DO`).
     pub head: LineId,
-    pub var: VariableRef,
+    /// Shared so `NEXT` can evaluate the counter without moving the state out of the frame.
+    pub var: std::sync::Arc<VariableRef>,
     pub counter: i64,
     pub end: i64,
     pub step: i64,
+}
+
+/// Active loops of a frame keyed by the head line index. Only a few loops are open at once, so
+/// a small vector searched linearly beats hashing on every `NEXT` / `REND`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopStates(Vec<(usize, LoopRuntimeState)>);
+
+impl LoopStates {
+    pub fn get(&self, head: &usize) -> Option<&LoopRuntimeState> {
+        self.0.iter().find(|(h, _)| h == head).map(|(_, s)| s)
+    }
+
+    pub fn get_mut(&mut self, head: &usize) -> Option<&mut LoopRuntimeState> {
+        self.0.iter_mut().find(|(h, _)| h == head).map(|(_, s)| s)
+    }
+
+    pub fn insert(&mut self, head: usize, state: LoopRuntimeState) {
+        match self.get_mut(&head) {
+            Some(slot) => *slot = state,
+            None => self.0.push((head, state)),
+        }
+    }
+
+    pub fn remove(&mut self, head: &usize) -> Option<LoopRuntimeState> {
+        let index = self.0.iter().position(|(h, _)| h == head)?;
+        Some(self.0.swap_remove(index).1)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// What script/system wait handler should process the next submitted `InputResponse`.
@@ -313,14 +345,15 @@ pub struct CallFrame {
     pub event: Option<EventCursor>,
     /// Key used for `LOCAL` / `ARG` storage (`VariableData::local_ints`).
     pub local_key: String,
-    pub privates: rustc_hash::FxHashMap<String, PrivateSlot>,
+    /// Dynamic privates of `current_label`, indexed like its `private_vars`.
+    pub privates: PrivateSlots,
     /// One slot per parameter; `Some` for `REF` parameters.
     pub ref_args: Vec<Option<ResolvedRefTarget>>,
     /// Bound `REF` variables inside this frame keyed by normalized variable name.
     pub ref_binds: rustc_hash::FxHashMap<String, Option<ResolvedRefTarget>>,
     pub loops: Vec<LoopRuntimeState>,
     /// Active `FOR`/`REPEAT` loop state keyed by opening line index within the label.
-    pub loop_states: rustc_hash::FxHashMap<usize, LoopRuntimeState>,
+    pub loop_states: LoopStates,
 }
 
 impl CallFrame {
@@ -403,32 +436,61 @@ pub struct SavedProcessState {
     pub current_min: usize,
 }
 
-/// 関数の STATIC プライベート変数 (ラベル → 正規化名 → スロット)。
-/// 以前は `(LabelId, String)` をキーにしていたため、読み書きのたびに名前の String を作っていた。
-/// 2 段のマップにして `&str` のまま引けるようにする。
+/// Private `#DIM` slots of one function label, indexed by the variable's position in the
+/// label's `private_vars` (definition order). Every private access used to hash the variable
+/// name again to find its slot; the definition lookup already yields the index.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StaticPrivates(rustc_hash::FxHashMap<LabelId, rustc_hash::FxHashMap<String, PrivateSlot>>);
+pub struct PrivateSlots(Vec<Option<PrivateSlot>>);
+
+impl PrivateSlots {
+    pub fn get(&self, index: usize) -> Option<&PrivateSlot> {
+        self.0.get(index)?.as_ref()
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut PrivateSlot> {
+        self.0.get_mut(index)?.as_mut()
+    }
+
+    pub fn insert(&mut self, index: usize, slot: PrivateSlot) {
+        if self.0.len() <= index {
+            self.0.resize_with(index + 1, || None);
+        }
+        self.0[index] = Some(slot);
+    }
+
+    /// The slot at `index`, created with `make()` when missing.
+    pub fn get_or_insert_with(&mut self, index: usize, make: impl FnOnce() -> PrivateSlot) -> &mut PrivateSlot {
+        if self.0.len() <= index {
+            self.0.resize_with(index + 1, || None);
+        }
+        self.0[index].get_or_insert_with(make)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// 関数の STATIC プライベート変数 (ラベル → 定義順の添字 → スロット)。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StaticPrivates(rustc_hash::FxHashMap<LabelId, PrivateSlots>);
 
 impl StaticPrivates {
-    pub fn get(&self, label: LabelId, name: &str) -> Option<&PrivateSlot> {
-        self.0.get(&label)?.get(name)
+    pub fn get(&self, label: LabelId, index: usize) -> Option<&PrivateSlot> {
+        self.0.get(&label)?.get(index)
     }
 
-    pub fn get_mut(&mut self, label: LabelId, name: &str) -> Option<&mut PrivateSlot> {
-        self.0.get_mut(&label)?.get_mut(name)
+    pub fn get_mut(&mut self, label: LabelId, index: usize) -> Option<&mut PrivateSlot> {
+        self.0.get_mut(&label)?.get_mut(index)
     }
 
-    pub fn contains(&self, label: LabelId, name: &str) -> bool {
-        self.get(label, name).is_some()
+    pub fn contains(&self, label: LabelId, index: usize) -> bool {
+        self.get(label, index).is_some()
     }
 
-    /// `name` のスロットを返す。無ければ `make()` で作って登録する (既存なら確保しない)。
-    pub fn get_or_insert_with(&mut self, label: LabelId, name: &str, make: impl FnOnce() -> PrivateSlot) -> &mut PrivateSlot {
-        let names = self.0.entry(label).or_default();
-        if !names.contains_key(name) {
-            names.insert(name.to_owned(), make());
-        }
-        names.get_mut(name).expect("inserted above")
+    /// スロットを返す。無ければ `make()` で作って登録する (既存なら確保しない)。
+    pub fn get_or_insert_with(&mut self, label: LabelId, index: usize, make: impl FnOnce() -> PrivateSlot) -> &mut PrivateSlot {
+        self.0.entry(label).or_default().get_or_insert_with(index, make)
     }
 
     pub fn clear(&mut self) {

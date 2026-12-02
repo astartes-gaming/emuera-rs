@@ -222,6 +222,9 @@ pub struct PendingAsyncLlm {
     pub stream: bool,
 }
 
+/// Runtime warnings kept by the session (newest).
+const MAX_SESSION_WARNINGS: usize = 2000;
+
 pub struct AppSession {
     llm_enabled: bool,
     process: Option<Process>,
@@ -481,6 +484,12 @@ impl AppSession {
     fn batch_with_events(&mut self, events: Vec<FrontendEvent>, rejected: bool, error: Option<String>) -> StepBatch {
         let sent = self.warnings_sent.get().min(self.warnings.len());
         let warnings = self.warnings[sent..].to_vec();
+        // A warning repeated every step would otherwise grow for the whole session (and every
+        // snapshot clones the list). The frontend keeps only the newest 500 anyway.
+        if self.warnings.len() > MAX_SESSION_WARNINGS + MAX_SESSION_WARNINGS / 4 {
+            let cut = self.warnings.len() - MAX_SESSION_WARNINGS;
+            self.warnings.drain(..cut);
+        }
         self.warnings_sent.set(self.warnings.len());
         StepBatch {
             epoch: self.session_epoch, pending_async: self.pending_async_view(),
