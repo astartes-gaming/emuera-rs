@@ -78,7 +78,7 @@ pub fn check_args(
             if v.is_calc {
                 return Err(EmueraError::code(format!(
                     "{name}関数に擬似変数{}は使用できません",
-                    v.name
+                    v.name()
                 )));
             }
             if v.dimensions == 0 {
@@ -231,7 +231,7 @@ pub fn eval(
             if (u < 0x001F && u != 0x000A && u != 0x000D) || (0x007F..=0x009F).contains(&u) {
                 ctx.diag.warn(
                     format!("UNICODE関数に制御文字(0x{u:04X})が指定されました"),
-                    ctx.position.cloned(),
+                    ctx.position.map(emuera_core::PositionRef::to_owned),
                     WarningLevel::Warn,
                 );
                 return Ok(Value::Str(String::new()));
@@ -330,7 +330,7 @@ pub fn eval(
                     idents: ctx.idents,
                     diag: ctx.diag,
                     allow_private_vars: None,
-                    position: ctx.position.cloned(),
+                    position: ctx.position.map(emuera_core::PositionRef::to_owned),
                 };
                 parse_str_form_str(&template, &mut pctx)?
             };

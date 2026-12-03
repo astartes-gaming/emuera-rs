@@ -117,7 +117,14 @@ fn row_pairs(args: &[Option<Expr>], start: usize, ctx: &mut EvalContext<'_>) -> 
 pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<Value, EmueraError> {
     use std::collections::hash_map::Entry;
     let name = str_arg(args, 0, ctx)?;
-    let tables = &mut ctx.vars.em_ext.data_tables;
+    if id == M::DtFromXml {
+        let schema = str_arg(args, 1, ctx)?;
+        let data = str_arg(args, 2, ctx)?;
+        let Ok(table) = EmDataTable::from_xml_pair(&name, &schema, &data) else { return Ok(Value::Int(0)); };
+        ctx.vars.as_mut()?.em_ext.data_tables.insert(name, table);
+        return Ok(Value::Int(1));
+    }
+    let tables = &mut ctx.vars.as_mut()?.em_ext.data_tables;
     match id {
         M::DtCreate => return Ok(Value::Int(match tables.entry(name.clone()) {
             Entry::Occupied(_) => 0,
@@ -125,13 +132,6 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
         })),
         M::DtExist => return Ok(Value::Int(i64::from(tables.contains_key(&name)))),
         M::DtRelease => { tables.remove(&name); return Ok(Value::Int(1)); }
-        M::DtFromXml => {
-            let schema = str_arg(args, 1, ctx)?;
-            let data = str_arg(args, 2, ctx)?;
-            let Ok(table) = EmDataTable::from_xml_pair(&name, &schema, &data) else { return Ok(Value::Int(0)); };
-            ctx.vars.em_ext.data_tables.insert(name, table);
-            return Ok(Value::Int(1));
-        }
         _ => {}
     }
     if !tables.contains_key(&name) {
@@ -174,7 +174,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
             if let Some(out) = arg(args, 1) {
                 write_strings(array(Some(out), Some(ValueType::Str), true)?, names, ctx)?;
             } else {
-                ctx.vars.set_results_x(&names);
+                ctx.vars.as_mut()?.set_results_x(&names);
             }
             count as i64
         }
@@ -233,7 +233,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
             if let Some(out) = arg(args, 3) {
                 write_ints(array(Some(out), Some(ValueType::Int), true)?, &ids, ctx)?;
             } else {
-                let result = ctx.vars.int_1d_mut(emuera_data::VariableCode::RESULT);
+                let result = ctx.vars.as_mut()?.int_1d_mut(emuera_data::VariableCode::RESULT);
                 for (slot, &row) in result.iter_mut().skip(1).zip(&ids) { *slot = row; }
             }
             ids.len() as i64
@@ -242,7 +242,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
             let (schema, data) = tables[&name].to_xml_pair();
             if let Some(Expr::Var(out)) = arg(args, 1) {
                 set_var_str(out, schema, ctx)?;
-            } else if let Some(slot) = ctx.vars.str_1d_mut(emuera_data::VariableCode::RESULTS).get_mut(1) {
+            } else if let Some(slot) = ctx.vars.as_mut()?.str_1d_mut(emuera_data::VariableCode::RESULTS).get_mut(1) {
                 *slot = Some(schema);
             }
             return Ok(Value::Str(data));
@@ -253,5 +253,5 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
 }
 
 fn table_mut<'a>(ctx: &'a mut EvalContext<'_>, name: &str) -> Result<&'a mut EmDataTable, EmueraError> {
-    ctx.vars.em_ext.data_tables.get_mut(name).ok_or_else(|| code("Data table was released during argument evaluation"))
+    ctx.vars.as_mut()?.em_ext.data_tables.get_mut(name).ok_or_else(|| code("Data table was released during argument evaluation"))
 }

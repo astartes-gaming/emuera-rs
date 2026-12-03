@@ -2,7 +2,7 @@ use crate::argument::TextAlignment;
 use crate::ast::VariableRef;
 use crate::ident::IdentifierDictionary;
 pub use crate::methods::id::ValueType;
-use emuera_core::{Config, DiagnosticSink, EmueraError, ReplaceConfig, ScriptPosition, Sfmt19937};
+use emuera_core::{Config, DiagnosticSink, EmueraError, PositionRef, ReplaceConfig, Sfmt19937};
 use emuera_data::{ConstantData, VariableData};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -318,7 +318,7 @@ pub trait ConsoleQuery {
     fn emit_set_tooltip_color(&mut self, _fg: i64, _bg: i64) {}
     fn emit_set_tooltip_delay(&mut self, _ms: i32) {}
     fn emit_set_tooltip_duration(&mut self, _ms: i32) {}
-    fn emit_set_position(&mut self, _position: Option<&ScriptPosition>, _function: &str) {}
+    fn emit_set_position(&mut self, _position: Option<PositionRef<'_>>, _function: &str) {}
     fn emit_output_log(
         &self,
         _path: &Path,
@@ -363,7 +363,7 @@ pub struct EvalEnv<'a> {
     pub diag: &'a mut DiagnosticSink,
     pub console: &'a mut dyn ConsoleQuery,
     pub game_dir: Option<&'a Path>,
-    pub position: Option<&'a ScriptPosition>,
+    pub position: Option<PositionRef<'a>>,
 }
 
 /// Read-only evaluation environment passed to `UserMethodInvoker` getters.
@@ -375,7 +375,7 @@ pub struct EvalEnvRef<'a> {
     pub idents: &'a IdentifierDictionary,
     pub console: &'a dyn ConsoleQuery,
     pub game_dir: Option<&'a Path>,
-    pub position: Option<&'a ScriptPosition>,
+    pub position: Option<PositionRef<'a>>,
 }
 
 /// 5x5 color matrix read from an Int array (`value / 256.0` per element, `Creator.Method.cs:ReadColormatrix`).
@@ -538,7 +538,7 @@ pub trait UserMethodInvoker {
     fn chk_data(&mut self, _slot: i64, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "CHKDATA関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.cloned(),
+            position: env.position.map(PositionRef::to_owned),
         })
     }
 
@@ -546,7 +546,7 @@ pub trait UserMethodInvoker {
     fn chk_chara_data(&mut self, _name: &str, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "CHKCHARADATA関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.cloned(),
+            position: env.position.map(PositionRef::to_owned),
         })
     }
 
@@ -559,7 +559,7 @@ pub trait UserMethodInvoker {
         let _ = call;
         Err(EmueraError::NotImpl {
             message: "グラフィックス関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.cloned(),
+            position: env.position.map(PositionRef::to_owned),
         })
     }
 
@@ -571,8 +571,55 @@ pub trait UserMethodInvoker {
     ) -> Result<i64, EmueraError> {
         Err(EmueraError::NotImpl {
             message: "FINDCHARADATA関数はこのコンテキストでは未実装です".to_string(),
-            position: env.position.cloned(),
+            position: env.position.map(PositionRef::to_owned),
         })
+    }
+}
+
+/// Borrowed variable store: read-only during parallel Pass-3 script checking, read-write otherwise.
+pub enum VarsRef<'a> {
+    ReadOnly(&'a VariableData),
+    ReadWrite(&'a mut VariableData),
+}
+
+impl<'a> VarsRef<'a> {
+    /// Returns mutable access to [`VariableData`], or an error in a read-only load context.
+    pub fn as_mut(&mut self) -> Result<&mut VariableData, EmueraError> {
+        match self {
+            Self::ReadOnly(_) => Err(EmueraError::code("読込時の式評価では変数を変更できません")),
+            Self::ReadWrite(v) => Ok(v),
+        }
+    }
+
+    /// Re-borrows this reference with a shorter lifetime.
+    pub fn reborrow(&mut self) -> VarsRef<'_> {
+        match self {
+            Self::ReadOnly(v) => VarsRef::ReadOnly(v),
+            Self::ReadWrite(v) => VarsRef::ReadWrite(v),
+        }
+    }
+}
+
+impl std::ops::Deref for VarsRef<'_> {
+    type Target = VariableData;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::ReadOnly(v) => v,
+            Self::ReadWrite(v) => v,
+        }
+    }
+}
+
+impl<'a> From<&'a VariableData> for VarsRef<'a> {
+    fn from(v: &'a VariableData) -> Self {
+        Self::ReadOnly(v)
+    }
+}
+
+impl<'a> From<&'a mut VariableData> for VarsRef<'a> {
+    fn from(v: &'a mut VariableData) -> Self {
+        Self::ReadWrite(v)
     }
 }
 
@@ -581,7 +628,7 @@ pub struct EvalContext<'a> {
     pub config: &'a Config,
     pub replace: &'a ReplaceConfig,
     pub constant: &'a ConstantData,
-    pub vars: &'a mut VariableData,
+    pub vars: VarsRef<'a>,
     pub rng: &'a mut Sfmt19937,
     pub idents: &'a IdentifierDictionary,
     pub diag: &'a mut DiagnosticSink,
@@ -590,31 +637,34 @@ pub struct EvalContext<'a> {
     pub current_function_key: Option<String>,
     pub private_var_defs: Option<&'a crate::program::PrivateVarDefs>,
     pub game_dir: Option<&'a Path>,
-    pub position: Option<&'a ScriptPosition>,
+    pub position: Option<PositionRef<'a>>,
 }
 
 impl<'a> EvalContext<'a> {
     /// Splits `self` into the user-method invoker and a mutable env over the other fields.
     pub fn split_user<'b>(
         &'b mut self,
-    ) -> (Option<&'b mut dyn UserMethodInvoker>, EvalEnv<'b>) {
+    ) -> Option<(&'b mut dyn UserMethodInvoker, EvalEnv<'b>)> {
+        let VarsRef::ReadWrite(vars) = &mut self.vars else {
+            return None;
+        };
         let invoker = self
             .user_methods
             .as_deref_mut()
-            .map(|i| i as &'b mut dyn UserMethodInvoker);
+            .map(|i| i as &'b mut dyn UserMethodInvoker)?;
         let env = EvalEnv {
             config: self.config,
             replace: self.replace,
             constant: self.constant,
-            vars: &mut *self.vars,
+            vars,
             rng: &mut *self.rng,
             idents: self.idents,
             diag: &mut *self.diag,
             console: &mut *self.console,
             game_dir: self.game_dir,
-            position: self.position.clone(),
+            position: self.position,
         };
-        (invoker, env)
+        Some((invoker, env))
     }
 
     /// Immutable counterpart of [`Self::split_user`].
@@ -629,11 +679,11 @@ impl<'a> EvalContext<'a> {
             config: self.config,
             replace: self.replace,
             constant: self.constant,
-            vars: &*self.vars,
+            vars: &self.vars,
             idents: self.idents,
             console: &*self.console,
             game_dir: self.game_dir,
-            position: self.position.clone(),
+            position: self.position,
         };
         (invoker, env)
     }

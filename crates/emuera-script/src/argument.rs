@@ -44,27 +44,21 @@ pub enum CallArgValue {
     Expr(Expr),
     AutoToStr(Expr),
     DefaultInt(i64),
-    DefaultStr(String),
-    RefVar(VariableRef),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallArgBinding {
-    pub param_var: VariableRef,
-    pub value: CallArgValue,
+    DefaultStr(Box<str>),
+    RefVar(Box<VariableRef>),
 }
 
 /// Bound arguments produced by converting actual call arguments against formal parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConvertedCallArgs {
-    pub bindings: Vec<CallArgBinding>,
+    pub values: Box<[CallArgValue]>,
 }
 
 /// Item inside `PRINTV` / `PRINTVL` / `PRINTVW` (and `*K`/`*D`/`SINGLE`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrintVItem {
     Expr(Expr),
-    RawStr(String),
+    RawStr(Box<str>),
 }
 
 /// Reference source for `REF` vs `REFBYNAME`.
@@ -74,238 +68,353 @@ pub enum RefSource {
     Name(Expr),
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrOptIntArg {
+    pub text: Option<Expr>,
+    pub int: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrintImgArg {
+    pub srcs: Box<[Expr]>,
+    pub dims: Box<[Expr]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetArg {
+    pub lhs: VariableRef,
+    pub op: OperatorCode,
+    pub rhs: Box<[Expr]>,
+    pub raw_str: Option<StrFormExpr>,
+    pub is_array_set: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallArg {
+    pub name: Expr,
+    pub args: Box<[Option<Expr>]>,
+    pub is_form: bool,
+    pub converted: Option<ConvertedCallArgs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrintButtonArg {
+    pub text: Expr,
+    pub val: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimesArg {
+    pub var: VariableRef,
+    pub coeff: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BarArg {
+    pub val: Expr,
+    pub max: Expr,
+    pub width: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwapArg {
+    pub lhs: VariableRef,
+    pub rhs: VariableRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitOpArg {
+    pub var: VariableRef,
+    pub bits: Box<[Expr]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VarSetArg {
+    pub var: VariableRef,
+    pub val: Option<Expr>,
+    pub start: Option<Expr>,
+    pub end: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CVarSetArg {
+    pub var: VariableRef,
+    pub index: Option<Expr>,
+    pub val: Option<Expr>,
+    pub start: Option<Expr>,
+    pub end: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrayShiftArg {
+    pub var: VariableRef,
+    pub shift: Expr,
+    pub fill: Expr,
+    pub start: Option<Expr>,
+    pub count: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrayRemoveArg {
+    pub var: VariableRef,
+    pub start: Expr,
+    pub count: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArraySortArg {
+    pub var: VariableRef,
+    pub order: SortOrder,
+    pub start: Option<Expr>,
+    pub count: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchAllArg {
+    pub var: VariableRef,
+    pub index: Option<i64>,
+    pub value: Expr,
+    pub start: Option<Expr>,
+    pub end: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrayCopyArg {
+    pub src: Expr,
+    pub dst: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitArg {
+    pub src: Expr,
+    pub sep: Expr,
+    pub dst: VariableRef,
+    pub count_var: Option<VariableRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HtmlTagSplitArg {
+    pub src: Expr,
+    pub dst: VariableRef,
+    pub count_var: Option<VariableRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HtmlPrintArg {
+    pub html: Expr,
+    pub no_newline: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortCharaArg {
+    pub sort_key: Option<(VariableRef, bool)>,
+    pub order: SortOrder,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForArg {
+    pub var: VariableRef,
+    pub start: Expr,
+    pub end: Expr,
+    pub step: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputArg {
+    pub default_val: Option<Expr>,
+    pub mouse: Option<Expr>,
+    pub can_skip: Option<Expr>,
+    pub is_str: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TInputArg {
+    pub timeout: Expr,
+    pub default_val: Expr,
+    pub disp_time: Expr,
+    pub timeout_msg: Option<Expr>,
+    pub mouse: Option<Expr>,
+    pub can_skip: Option<Expr>,
+    pub is_str: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TWaitArg {
+    pub time: Expr,
+    pub force: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TooltipColorArg {
+    pub fg: Expr,
+    pub bg: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveDataArg {
+    pub slot: Expr,
+    pub desc: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveCharaArg {
+    pub filename: Expr,
+    pub desc: Expr,
+    pub charas: Box<[Expr]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveVarArg {
+    pub filename: Expr,
+    pub desc: Expr,
+    pub vars: Box<[VariableRef]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefArg {
+    pub dst: VariableRef,
+    pub src: RefSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowerArg {
+    pub dst: VariableRef,
+    pub base: Expr,
+    pub exp: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmRequestArg {
+    pub prompt: Expr,
+    pub schema: Option<Expr>,
+    pub system: Option<Expr>,
+    pub max_tokens: Option<Expr>,
+    pub profile: Option<Expr>,
+    pub thread: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmHistoryAddArg {
+    pub thread: Expr,
+    pub role: Expr,
+    pub text: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmHistoryClearArg {
+    pub thread: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmHistoryPopArg {
+    pub thread: Expr,
+    pub count: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmMemAddArg {
+    pub key: Expr,
+    pub text: Expr,
+    pub importance: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmMemSearchArg {
+    pub query: Expr,
+    pub top_k: Option<Expr>,
+    pub scope: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DtColumnOptionsArg {
+    pub dt: Expr,
+    pub column: Expr,
+    pub options: Box<[(DtColumnOption, Expr)]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BgImageArg {
+    pub sprite: Expr,
+    pub depth: Option<Expr>,
+    pub opacity: Option<Expr>,
+}
+
 /// Validated / parsed arguments for all built-in ERB instructions (`Argument.cs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InstructionArg {
     Void,
     Int(Expr),
     OptInt(Option<Expr>),
-    OptionalVar(Option<VariableRef>),
-    IntVec(Vec<Expr>),
+    OptionalVar(Option<Box<VariableRef>>),
+    IntVec(Box<[Expr]>),
     Str(Expr),
     OptStr(Option<Expr>),
-    StrForm(StrFormExpr),
-    RawStr(String),
+    StrForm(Box<StrFormExpr>),
+    RawStr(Box<str>),
     /// `[str][, int]` (EM+EE `OUTPUTLOG [file][, hideInfo]`, `PLAYSOUND file[, count]`).
-    StrOptInt { text: Option<Expr>, int: Option<Expr> },
+    StrOptInt(Box<StrOptIntArg>),
     /// EM+EE `PRINT_IMG src[, srcb[, srcm]][, width, height, ypos]` (`<img>` タグ相当)。
-    /// `srcs` は 1～3 個の文字列式 (src, srcb, srcm)、`dims` は 0～3 個の整数式 (width, height, ypos)。
-    PrintImg { srcs: Vec<Expr>, dims: Vec<Expr> },
+    PrintImg(Box<PrintImgArg>),
     MethodExpr(Expr),
-    Set {
-        lhs: VariableRef,
-        op: OperatorCode,
-        rhs: Vec<Expr>,
-        raw_str: Option<StrFormExpr>,
-        is_array_set: bool,
-    },
-    Call {
-        name: Expr,
-        args: Vec<Option<Expr>>,
-        is_form: bool,
-        converted: Option<ConvertedCallArgs>,
-    },
+    Set(Box<SetArg>),
+    Call(Box<CallArg>),
     Goto {
-        label: Expr,
+        label: Box<Expr>,
         is_form: bool,
     },
     CallEvent {
-        sub_name: String,
+        sub_name: Box<str>,
     },
-    PrintV(Vec<PrintVItem>),
-    PrintButton {
-        text: Expr,
-        val: Expr,
-    },
-    Times {
-        var: VariableRef,
-        coeff: f64,
-    },
-    Bar {
-        val: Expr,
-        max: Expr,
-        width: Expr,
-    },
-    Swap {
-        lhs: VariableRef,
-        rhs: VariableRef,
-    },
-    BitOp {
-        var: VariableRef,
-        bits: Vec<Expr>,
-    },
-    VarSet {
-        var: VariableRef,
-        val: Option<Expr>,
-        start: Option<Expr>,
-        end: Option<Expr>,
-    },
-    CVarSet {
-        var: VariableRef,
-        index: Option<Expr>,
-        val: Option<Expr>,
-        start: Option<Expr>,
-        end: Option<Expr>,
-    },
-    ArrayShift {
-        var: VariableRef,
-        shift: Expr,
-        fill: Expr,
-        start: Option<Expr>,
-        count: Option<Expr>,
-    },
-    ArrayRemove {
-        var: VariableRef,
-        start: Expr,
-        count: Expr,
-    },
-    ArraySort {
-        var: VariableRef,
-        order: SortOrder,
-        start: Option<Expr>,
-        count: Option<Expr>,
-        /// ARRAYSORTLOCALE の言語名 ("ja-JP" など)。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        locale: Option<Expr>,
-    },
+    PrintV(Box<[PrintVItem]>),
+    PrintButton(Box<PrintButtonArg>),
+    Times(Box<TimesArg>),
+    Bar(Box<BarArg>),
+    Swap(Box<SwapArg>),
+    BitOp(Box<BitOpArg>),
+    VarSet(Box<VarSetArg>),
+    CVarSet(Box<CVarSetArg>),
+    ArrayShift(Box<ArrayShiftArg>),
+    ArrayRemove(Box<ArrayRemoveArg>),
+    ArraySort(Box<ArraySortArg>),
     /// Emuera.NET (VVII) MATCHALL: `var(, 要素番号), 値(, 開始, 終了)`。
-    MatchAll {
-        var: VariableRef,
-        /// 1 次元キャラクタ変数の要素番号 (キャラ番号を走査する)。
-        index: Option<i64>,
-        value: Expr,
-        start: Option<Expr>,
-        end: Option<Expr>,
-    },
-    ArrayCopy {
-        src: Expr,
-        dst: Expr,
-    },
-    Split {
-        src: Expr,
-        sep: Expr,
-        dst: VariableRef,
-        count_var: Option<VariableRef>,
-    },
-    HtmlTagSplit {
-        src: Expr,
-        dst: VariableRef,
-        count_var: Option<VariableRef>,
-    },
-    HtmlPrint {
-        html: Expr,
-        no_newline: Option<Expr>,
-    },
-    SortChara {
-        sort_key: Option<(VariableRef, bool)>,
-        order: SortOrder,
-    },
-    For {
-        var: VariableRef,
-        start: Expr,
-        end: Expr,
-        step: Option<Expr>,
-    },
+    MatchAll(Box<MatchAllArg>),
+    ArrayCopy(Box<ArrayCopyArg>),
+    Split(Box<SplitArg>),
+    HtmlTagSplit(Box<HtmlTagSplitArg>),
+    HtmlPrint(Box<HtmlPrintArg>),
+    SortChara(Box<SortCharaArg>),
+    For(Box<ForArg>),
     SelectCase(Expr),
-    Case(Vec<CaseExpr>),
-    PrintData(Option<VariableRef>),
-    StrData(VariableRef),
-    Return(Vec<Expr>),
-    ReturnForm(Vec<StrFormExpr>),
+    Case(Box<[CaseExpr]>),
+    PrintData(Option<Box<VariableRef>>),
+    StrData(Box<VariableRef>),
+    Return(Box<[Expr]>),
+    ReturnForm(Box<[StrFormExpr]>),
     ReturnF(Option<Expr>),
-    Input {
-        default_val: Option<Expr>,
-        mouse: Option<Expr>,
-        can_skip: Option<Expr>,
-        is_str: bool,
-    },
-    TInput {
-        timeout: Expr,
-        default_val: Expr,
-        disp_time: Expr,
-        timeout_msg: Option<Expr>,
-        mouse: Option<Expr>,
-        can_skip: Option<Expr>,
-        is_str: bool,
-    },
-    TWait {
-        time: Expr,
-        force: Expr,
-    },
+    Input(Box<InputArg>),
+    TInput(Box<TInputArg>),
+    TWait(Box<TWaitArg>),
     Color {
-        args: Vec<Expr>,
+        args: Box<[Expr]>,
     },
-    ColorByName(String),
-    TooltipColor {
-        fg: Expr,
-        bg: Expr,
-    },
-    SaveData {
-        slot: Expr,
-        desc: Expr,
-    },
-    SaveChara {
-        filename: Expr,
-        desc: Expr,
-        charas: Vec<Expr>,
-    },
-    SaveVar {
-        filename: Expr,
-        desc: Expr,
-        vars: Vec<VariableRef>,
-    },
-    Ref {
-        dst: VariableRef,
-        src: RefSource,
-    },
+    ColorByName(Box<str>),
+    TooltipColor(Box<TooltipColorArg>),
+    SaveData(Box<SaveDataArg>),
+    SaveChara(Box<SaveCharaArg>),
+    SaveVar(Box<SaveVarArg>),
+    Ref(Box<RefArg>),
     Alignment(TextAlignment),
-    Power {
-        dst: VariableRef,
-        base: Expr,
-        exp: Expr,
-    },
-    LlmRequest {
-        prompt: Expr,
-        schema: Option<Expr>,
-        system: Option<Expr>,
-        max_tokens: Option<Expr>,
-        profile: Option<Expr>,
-        /// Conversation thread: its history is sent before the prompt and the exchange is
-        /// appended to it on success.
-        thread: Option<Expr>,
-    },
-    LlmHistoryAdd {
-        thread: Expr,
-        role: Expr,
-        text: Expr,
-    },
-    LlmHistoryClear {
-        thread: Option<Expr>,
-    },
-    LlmHistoryPop {
-        thread: Expr,
-        count: Option<Expr>,
-    },
-    LlmMemAdd {
-        key: Expr,
-        text: Expr,
-        importance: Option<Expr>,
-    },
-    LlmMemSearch {
-        query: Expr,
-        top_k: Option<Expr>,
-        scope: Option<Expr>,
-    },
-    DtColumnOptions {
-        dt: Expr,
-        column: Expr,
-        options: Vec<(DtColumnOption, Expr)>,
-    },
-    BgImage {
-        sprite: Expr,
-        depth: Option<Expr>,
-        opacity: Option<Expr>,
-    },
+    Power(Box<PowerArg>),
+    LlmRequest(Box<LlmRequestArg>),
+    LlmHistoryAdd(Box<LlmHistoryAddArg>),
+    LlmHistoryClear(Box<LlmHistoryClearArg>),
+    LlmHistoryPop(Box<LlmHistoryPopArg>),
+    LlmMemAdd(Box<LlmMemAddArg>),
+    LlmMemSearch(Box<LlmMemSearchArg>),
+    DtColumnOptions(Box<DtColumnOptionsArg>),
+    BgImage(Box<BgImageArg>),
 }
 
 /// Validates passing `arg_var` into a `REF` formal parameter (`ReferenceToken.MatchType`).
@@ -318,31 +427,31 @@ pub fn match_ref_type(
     if arg_var.is_calc {
         return Err(EmueraError::code(format!(
             "疑似変数{}は参照型引数に渡せません",
-            arg_var.name
+            arg_var.name()
         )));
     }
     if arg_var.is_const {
         return Err(EmueraError::code(format!(
             "定数{}は参照型引数に渡せません",
-            arg_var.name
+            arg_var.name()
         )));
     }
     if arg_var.value_type != expected_type {
         return Err(EmueraError::code(format!(
             "参照型引数の型が変数{}と一致しません",
-            arg_var.name
+            arg_var.name()
         )));
     }
     if arg_var.is_chara != expected_is_chara {
         return Err(EmueraError::code(format!(
             "参照型引数と変数{}でキャラクタ変数かどうかが一致しません",
-            arg_var.name
+            arg_var.name()
         )));
     }
     if arg_var.dimensions != expected_dims {
         return Err(EmueraError::code(format!(
             "参照型引数({expected_dims}次元)と変数{}({}次元)の次元数が一致しません",
-            arg_var.name, arg_var.dimensions
+            arg_var.name(), arg_var.dimensions
         )));
     }
     // C# ReferenceToken.MatchType は変数トークン同士しか比較せず、添字は無視して配列全体を参照させる
@@ -351,7 +460,7 @@ pub fn match_ref_type(
     if expected_dims > 0 && expected_is_chara && !arg_var.is_no_arg {
         return Err(EmueraError::code(format!(
             "参照型引数に渡す配列変数{}の引数を指定することはできません",
-            arg_var.name
+            arg_var.name()
         )));
     }
     Ok(())
@@ -378,7 +487,7 @@ pub fn convert_call_args(
         )));
     }
 
-    let mut bindings = Vec::with_capacity(params.len());
+    let mut values = Vec::with_capacity(params.len());
     for (idx, param) in params.iter().enumerate() {
         let arg_opt = raw_args.get(idx).and_then(|a| a.as_ref());
         let val = match arg_opt {
@@ -396,7 +505,7 @@ pub fn convert_call_args(
                         param.ref_is_chara,
                         arg_var,
                     )?;
-                    CallArgValue::RefVar((**arg_var).clone())
+                    CallArgValue::RefVar(arg_var.clone())
                 } else if arg_expr.value_type() == param.value_type() {
                     CallArgValue::Expr(arg_expr.clone())
                 } else if config.compati_func_arg_auto_convert
@@ -415,12 +524,12 @@ pub fn convert_call_args(
                 if let Some(def) = &param.default_val {
                     match def {
                         Value::Int(i) => CallArgValue::DefaultInt(*i),
-                        Value::Str(s) => CallArgValue::DefaultStr(s.clone()),
+                        Value::Str(s) => CallArgValue::DefaultStr(s.as_str().into()),
                     }
                 } else if !param.is_ref && config.compati_func_arg_optional {
                     match param.value_type() {
                         ValueType::Int => CallArgValue::DefaultInt(0),
-                        ValueType::Str => CallArgValue::DefaultStr(String::new()),
+                        ValueType::Str => CallArgValue::DefaultStr(Box::from("")),
                     }
                 } else {
                     return Err(EmueraError::code(format!(
@@ -430,13 +539,12 @@ pub fn convert_call_args(
                 }
             }
         };
-        bindings.push(CallArgBinding {
-            param_var: param.var.clone(),
-            value: val,
-        });
+        values.push(val);
     }
 
-    Ok(ConvertedCallArgs { bindings })
+    Ok(ConvertedCallArgs {
+        values: values.into_boxed_slice(),
+    })
 }
 
 /// Validates expression `#FUNCTION` / `#FUNCTIONS` call arguments against a registered signature
@@ -485,14 +593,14 @@ pub fn convert_user_method_args(
                     && param.value_type == ValueType::Str
                     && arg_expr.value_type() == ValueType::Int
                 {
-                    out.push(Expr::StrForm(StrFormExpr {
-                        literals: vec![String::new(), String::new()],
-                        parts: vec![crate::ast::StrFormPart::IntExpr {
+                    out.push(Expr::StrForm(Box::new(StrFormExpr {
+                        literals: Box::new([Box::from(""), Box::from("")]),
+                        parts: Box::new([crate::ast::StrFormPart::IntExpr {
                             expr: Box::new(arg_expr.clone()),
                             width: None,
                             align: Align::Right,
-                        }],
-                    }));
+                        }]),
+                    })));
                 } else {
                     return Err(EmueraError::code(format!(
                         "関数@{func_name}の第{}引数の型が一致しません",
@@ -504,12 +612,12 @@ pub fn convert_user_method_args(
                 if let Some(def) = &param.default_val {
                     out.push(match def {
                         Value::Int(i) => Expr::Int(*i),
-                        Value::Str(s) => Expr::Str(s.clone()),
+                        Value::Str(s) => Expr::Str(s.as_str().into()),
                     });
                 } else if !param.is_ref && config.compati_func_arg_optional {
                     out.push(match param.value_type {
                         ValueType::Int => Expr::Int(0),
-                        ValueType::Str => Expr::Str(String::new()),
+                        ValueType::Str => Expr::Str(Box::from("")),
                     });
                 } else {
                     return Err(EmueraError::code(format!(

@@ -6,7 +6,7 @@ use emuera_core::{
 use emuera_data::{ConstantData, GameBase, VariableCode, VariableData};
 use emuera_script::{
     ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, GraphicsCall, UserCallArg, UserMethodInvoker, HeaderFileLoader, HeaderLoadResult, HeadlessConsoleQuery,
-    IdentifierDictionary, ParseContext, Value, eval_case_match, eval_expr, eval_str_form,
+    IdentifierDictionary, ParseContext, Value, VarsRef, eval_case_match, eval_expr, eval_str_form,
     parse_case_expressions, parse_expression_str, parse_str_form_str, restructure,
 };
 use std::path::PathBuf;
@@ -209,7 +209,7 @@ impl TestEnv {
             config: &self.config,
             replace: &self.replace,
             constant: &self.constant,
-            vars: &mut self.var_data,
+            vars: VarsRef::ReadWrite(&mut self.var_data),
             rng: &mut self.rng,
             idents: &self.idents,
             diag: &mut self.diag,
@@ -249,7 +249,7 @@ impl TestEnv {
             config: &self.config,
             replace: &self.replace,
             constant: &self.constant,
-            vars: &mut self.var_data,
+            vars: VarsRef::ReadWrite(&mut self.var_data),
             rng: &mut self.rng,
             idents: &self.idents,
             diag: &mut self.diag,
@@ -392,7 +392,7 @@ fn case_expressions_and_variable_str_arg_term() {
         config: &env.config,
         replace: &env.replace,
         constant: &env.constant,
-        vars: &mut env.var_data,
+        vars: VarsRef::ReadWrite(&mut env.var_data),
         rng: &mut env.rng,
         idents: &env.idents,
         diag: &mut env.diag,
@@ -826,7 +826,7 @@ impl TestEnv {
             config: &self.config,
             replace: &self.replace,
             constant: &self.constant,
-            vars: &mut self.var_data,
+            vars: VarsRef::ReadWrite(&mut self.var_data),
             rng: &mut self.rng,
             idents: &self.idents,
             diag: &mut self.diag,
@@ -1059,7 +1059,7 @@ fn em_ee_reference_erd_fixture_is_read_only() {
         };
         let ast = parse_expression_str(src, &mut parse_ctx)?;
         let mut eval_ctx = EvalContext {
-            config: &config, replace: &replace, constant: &constant, vars: &mut vars,
+            config: &config, replace: &replace, constant: &constant, vars: VarsRef::ReadWrite(&mut vars),
             rng: &mut rng, idents: &idents, diag: &mut diag, console: &mut console,
             user_methods: None, current_function_key: None, private_var_defs: None,
             game_dir: None, position: None,

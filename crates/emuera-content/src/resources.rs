@@ -1,9 +1,11 @@
-use std::{cell::Cell, collections::{HashMap, hash_map::Entry}, fs, path::{Path, PathBuf}};
+use std::{cell::Cell, collections::{HashMap, hash_map::Entry}, fs, ops::Deref, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 use emuera_core::{Config, DiagnosticSink, EmueraError, ScriptPosition, UseLanguage, WarningLevel, decode_era_bytes};
 use image::RgbaImage;
 
-use crate::{ColorMatrix, GraphicsImage, MAX_IMAGE_SIZE, Rect, image_ops::{get_color, image_rect, png}};
+use crate::{ColorMatrix, GraphicsImage, MAX_IMAGE_SIZE, Rect, image_ops::{get_color, load_image_from_path, png}};
+
+const DEFAULT_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ConstImage {
@@ -16,6 +18,96 @@ impl ConstImage {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ConstImageMeta {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone)]
+struct CachedBitmap {
+    image: Arc<RgbaImage>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct ImageCache {
+    entries: HashMap<String, CachedBitmap>,
+    total_bytes: usize,
+    max_bytes: usize,
+    clock: u64,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes: DEFAULT_IMAGE_CACHE_BYTES,
+            clock: 0,
+        }
+    }
+}
+
+impl ImageCache {
+    fn get(&mut self, key: &str) -> Option<Arc<RgbaImage>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.image))
+    }
+
+    fn insert(&mut self, key: String, image: Arc<RgbaImage>) {
+        self.clock = self.clock.wrapping_add(1);
+        let bytes = image.as_raw().len();
+        if let Some(prev) = self.entries.insert(
+            key.clone(),
+            CachedBitmap { image, bytes, last_used: self.clock },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.clock = 0;
+    }
+}
+
+pub(crate) enum BitmapRef<'a> {
+    Borrowed(&'a RgbaImage),
+    Cached(Arc<RgbaImage>),
+}
+
+impl Deref for BitmapRef<'_> {
+    type Target = RgbaImage;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(image) => image,
+            Self::Cached(image) => image,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpriteSource {
     File(String),
@@ -23,11 +115,13 @@ pub enum SpriteSource {
 }
 
 impl SpriteSource {
-    fn bitmap<'a>(&self, content: &'a ContentStore) -> Option<&'a RgbaImage> {
+    fn bitmap<'a>(&self, content: &'a ContentStore) -> Option<BitmapRef<'a>> {
         match self {
-            Self::File(path) => content.const_images.get(path).map(|image| &image.bitmap),
+            Self::File(path) => content.const_image_bitmap(path).map(BitmapRef::Cached),
             Self::Graphics { id, epoch } => content.graphics.get(id)
-                .filter(|image| image.epoch == *epoch)?.bitmap(),
+                .filter(|image| image.epoch == *epoch)?
+                .bitmap()
+                .map(BitmapRef::Borrowed),
         }
     }
 }
@@ -167,10 +261,10 @@ impl Sprite {
         }
     }
 
-    fn single_source<'a>(&self, content: &'a ContentStore) -> Option<(&'a RgbaImage, Rect, (i32, i32))> {
+    fn single_source<'a>(&self, content: &'a ContentStore) -> Option<(BitmapRef<'a>, Rect, (i32, i32))> {
         match self {
             Self::SpriteF(sprite) => Some((
-                &content.const_images.get(&sprite.parent)?.bitmap,
+                BitmapRef::Cached(content.const_image_bitmap(&sprite.parent)?),
                 sprite.src_rect, sprite.dest_base_pos,
             )),
             Self::SpriteG(sprite) => Some((
@@ -180,7 +274,7 @@ impl Sprite {
         }
     }
 
-    pub(crate) fn draw_plan<'a>(&self, content: &'a ContentStore, dest: Rect, now_ms: u64) -> Option<(&'a RgbaImage, Rect, Rect)> {
+    pub(crate) fn draw_plan<'a>(&self, content: &'a ContentStore, dest: Rect, now_ms: u64) -> Option<(BitmapRef<'a>, Rect, Rect)> {
         self.draw_plan_with_offset(content, dest, now_ms, true)
     }
 
@@ -190,7 +284,7 @@ impl Sprite {
         mut dest: Rect,
         now_ms: u64,
         include_base_pos: bool,
-    ) -> Option<(&'a RgbaImage, Rect, Rect)> {
+    ) -> Option<(BitmapRef<'a>, Rect, Rect)> {
         if let Self::SpriteAnime(sprite) = self {
             let frame = sprite.active_frame(now_ms)?;
             let image = frame.source.as_ref()?.bitmap(content)?;
@@ -224,7 +318,8 @@ fn scale(value: i64, dest: i32, source: i32) -> i32 {
 
 #[derive(Debug, Default)]
 pub struct ContentStore {
-    const_images: HashMap<String, ConstImage>,
+    const_images: HashMap<String, ConstImageMeta>,
+    image_cache: Mutex<ImageCache>,
     sprites: HashMap<String, Sprite>,
     graphics: HashMap<i32, GraphicsImage>,
     graphics_epoch: u64,
@@ -233,7 +328,34 @@ pub struct ContentStore {
     pub fonts: crate::FontStore,
 }
 
+type ProbedImages = HashMap<String, (PathBuf, image::ImageResult<(u32, u32)>)>;
+
 impl ContentStore {
+    fn const_image_bitmap(&self, key: &str) -> Option<Arc<RgbaImage>> {
+        if let Some(hit) = self.image_cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+            return Some(hit);
+        }
+        let path = &self.const_images.get(key)?.path;
+        let image = Arc::new(load_image_from_path(path).ok()?);
+        let mut cache = self.image_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(key) {
+            return Some(existing);
+        }
+        cache.insert(key.to_owned(), Arc::clone(&image));
+        Some(image)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_image_cache_budget(&mut self, max_bytes: usize) {
+        self.image_cache.lock().unwrap_or_else(|e| e.into_inner()).max_bytes = max_bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_cache_stats(&self) -> (usize, usize) {
+        let cache = self.image_cache.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.entries.len(), cache.total_bytes)
+    }
+
     pub fn asset_revision(&self) -> u64 {
         self.asset_revision
     }
@@ -289,7 +411,7 @@ impl ContentStore {
             return Err(EmueraError::code("SPRITEGETCOLOR does not support animated sprites"));
         }
         Ok(sprite.single_source(self).map_or(0, |(bitmap, src, _)| {
-            get_color(bitmap, i64::from(src.x) + i64::from(x), i64::from(src.y) + i64::from(y))
+            get_color(&bitmap, i64::from(src.x) + i64::from(x), i64::from(src.y) + i64::from(y))
         }))
     }
 
@@ -341,7 +463,7 @@ impl ContentStore {
         let drawn = match self.sprite(name) {
             Some(sprite) => match sprite.draw_plan(self, dest, now_ms) {
                 Some((bitmap, dest, source)) => {
-                    target.draw(bitmap, dest, source, cm);
+                    target.draw(&bitmap, dest, source, cm);
                     true
                 }
                 None => false,
@@ -355,7 +477,7 @@ impl ContentStore {
         // The sprite's source may be the target itself (not borrowable while taken out).
         let Some(sprite) = self.sprite(name) else { return };
         let Some((bitmap, dest, source)) = sprite.draw_plan(self, dest, now_ms) else { return };
-        let bitmap = bitmap.clone();
+        let bitmap = (*bitmap).clone();
         if let Some(target) = self.graphics.get_mut(&dest_id) {
             target.draw(&bitmap, dest, source, cm);
         }
@@ -375,7 +497,7 @@ impl ContentStore {
         }
         target.g_create_from_image(RgbaImage::new(w as u32, h as u32));
         if let Some((bitmap, dest, source)) = sprite.draw_plan_with_offset(self, Rect::new(0, 0, w, h), now_ms, false) {
-            target.draw(bitmap, dest, source, None);
+            target.draw(&bitmap, dest, source, None);
         }
         png(&target.canvas)
     }
@@ -387,6 +509,7 @@ impl ContentStore {
 
     pub fn unload_contents(&mut self) {
         self.const_images.clear();
+        self.image_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.sprites.clear();
         self.unload_graphic_list();
     }
@@ -410,24 +533,22 @@ impl ContentStore {
             .iter()
             .map(|path| Ok(decode_era_bytes(&fs::read(path)?, UseLanguage::Japanese)))
             .collect::<Result<Vec<_>, EmueraError>>()?;
-        // Decoding the images dominates startup for variants with hundreds of them, and each is
-        // independent: decode every referenced file up front on worker threads. `load_csv` still
-        // walks the lines in order and only takes the decoded image where it would have loaded it,
-        // so sprites and warnings are unchanged.
-        let mut decoded = self.decode_referenced_images(&paths, &texts);
+        // Probing only image headers avoids eagerly allocating gigabytes of decoded RGBA bitmaps
+        // at startup; full pixel decoding runs on demand and is bounded by `image_cache`.
+        let mut probed = self.probe_referenced_images(&paths, &texts);
         for (path, text) in paths.iter().zip(&texts) {
-            self.load_csv(path, text, &mut decoded, diag);
+            self.load_csv(path, text, &mut probed, diag);
         }
         Ok(())
     }
 
-    /// Decodes (in parallel) every image file the resource CSVs refer to that is not loaded yet,
-    /// keyed like `const_images`.
-    fn decode_referenced_images(
+    /// Probes (in parallel) dimensions of every image file the resource CSVs refer to that is not
+    /// registered yet, keyed like `const_images`.
+    fn probe_referenced_images(
         &self,
         paths: &[PathBuf],
         texts: &[String],
-    ) -> HashMap<String, image::ImageResult<ConstImage>> {
+    ) -> ProbedImages {
         let mut seen = std::collections::HashSet::new();
         let mut wanted: Vec<(String, PathBuf)> = Vec::new();
         for (path, text) in paths.iter().zip(texts) {
@@ -448,15 +569,15 @@ impl ContentStore {
                 }
             }
         }
-        let images = emuera_core::parallel::map_ordered(&wanted, |(_, resolved)| ConstImage::load(resolved));
-        wanted.into_iter().map(|(parent, _)| parent).zip(images).collect()
+        let dims = emuera_core::parallel::map_ordered(&wanted, |(_, resolved)| probe_image_dimensions(resolved));
+        wanted.into_iter().zip(dims).map(|((parent, resolved), res)| (parent, (resolved, res))).collect()
     }
 
     fn load_csv(
         &mut self,
         path: &Path,
         text: &str,
-        decoded: &mut HashMap<String, image::ImageResult<ConstImage>>,
+        probed: &mut ProbedImages,
         diag: &mut DiagnosticSink,
     ) {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
@@ -490,21 +611,25 @@ impl ContentStore {
                 }
                 let (parent, parent_path) = image_key(path, arg2);
                 if let Entry::Vacant(entry) = self.const_images.entry(parent.clone()) {
-                    let loaded = decoded.remove(&parent).unwrap_or_else(|| ConstImage::load(&resolve_image(&parent, parent_path)));
-                    let image = match loaded {
-                        Ok(image) => image,
+                    let (resolved, dims) = probed.remove(&parent).unwrap_or_else(|| {
+                        let resolved = resolve_image(&parent, parent_path);
+                        let dims = probe_image_dimensions(&resolved);
+                        (resolved, dims)
+                    });
+                    let (width, height) = match dims {
+                        Ok(dims) => dims,
                         Err(error) => {
                             warn(format!("Could not load image {arg2}: {error}"));
                             continue;
                         }
                     };
-                    let bounds = image_rect(&image.bitmap);
-                    if bounds.w > MAX_IMAGE_SIZE || bounds.h > MAX_IMAGE_SIZE {
+                    if width > MAX_IMAGE_SIZE as u32 || height > MAX_IMAGE_SIZE as u32 {
                         warn(format!("Image dimensions exceed {MAX_IMAGE_SIZE}: {arg2}"));
                     }
-                    entry.insert(image);
+                    entry.insert(ConstImageMeta { path: resolved, width, height });
                 }
-                let bounds = image_rect(&self.const_images[&parent].bitmap);
+                let meta = &self.const_images[&parent];
+                let bounds = Rect::new(0, 0, meta.width as i32, meta.height as i32);
                 let src_rect = numbers(&tokens, 2).map_or(bounds, |[x, y, w, h]| Rect::new(x, y, w, h));
                 if src_rect.intersection(bounds).is_none() {
                     warn(format!("Invalid sprite rectangle: {name}"));
@@ -557,6 +682,10 @@ fn image_key(csv_path: &Path, name: &str) -> (String, PathBuf) {
 /// The file to open for [`image_key`]'s result: the path as written, else the upper-cased one.
 fn resolve_image(parent: &str, parent_path: PathBuf) -> PathBuf {
     if parent_path.is_file() { parent_path } else { PathBuf::from(parent) }
+}
+
+fn probe_image_dimensions(path: &Path) -> image::ImageResult<(u32, u32)> {
+    image::ImageReader::open(path)?.with_guessed_format()?.into_dimensions()
 }
 
 fn numbers<const N: usize>(tokens: &[&str], first: usize) -> Option<[i32; N]> {

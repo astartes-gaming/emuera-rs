@@ -6,7 +6,7 @@ use crate::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmStatus, CompactJsonSchema};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::process::{ExecEnv, StepResult};
 use crate::state::PendingScriptInput;
-use emuera_core::{EmueraError, OperatorCode, ScriptPosition, Sfmt19937};
+use emuera_core::{EmueraError, OperatorCode, PositionRef, Sfmt19937};
 use emuera_data::{CharacterPrintKind, CsvNameTable, VariableCode};
 use emuera_script::{
     eval_expr, eval_int, eval_str_form, FunctionCode, InstructionArg, PrintVItem, Program, Value,
@@ -14,10 +14,12 @@ use emuera_script::{
 
 /// Position of the line being executed, borrowed from the program (not from `env`), so it can
 /// be held while `env` is used mutably.
-pub(crate) fn position<'p>(env: &ExecEnv<'p>) -> Option<&'p ScriptPosition> {
+pub(crate) fn position<'p>(env: &ExecEnv<'p>) -> Option<PositionRef<'p>> {
     let line = env.state.current_line()?;
     let program: &'p Program = env.program;
-    Some(&program.get_label(line.label).lines.get(line.index)?.position)
+    let fl = program.labels.get(line.label.0)?;
+    let l = fl.lines.get(line.index)?;
+    Some(PositionRef::new(&fl.position.filename, l.line_no))
 }
 
 fn display(value: Value) -> String {
@@ -30,10 +32,10 @@ fn display(value: Value) -> String {
 fn text(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<String, EmueraError> {
     use InstructionArg::*;
     env.with_eval_ctx(position(env), |ctx| match arg {
-        RawStr(s) => Ok(s.clone()),
+        RawStr(s) => Ok(s.to_string()),
         StrForm(form) => eval_str_form(form, ctx),
         Str(expr) | Int(expr) => Ok(display(eval_expr(expr, ctx)?)),
-        PrintImg { srcs, .. } if !srcs.is_empty() => Ok(display(eval_expr(&srcs[0], ctx)?)),
+        PrintImg(pi) if !pi.srcs.is_empty() => Ok(display(eval_expr(&pi.srcs[0], ctx)?)),
         OptStr(Some(expr)) => Ok(display(eval_expr(expr, ctx)?)),
         OptStr(None) | Void => Ok(String::new()),
         PrintV(items) => {
@@ -152,16 +154,16 @@ pub(crate) fn exec_non_flow_instruction(
             }
         }
         SETBGIMAGE | REMOVEBGIMAGE => {
-            let InstructionArg::BgImage { sprite, depth, opacity } = arg else {
+            let InstructionArg::BgImage(bg) = arg else {
                 return Err(EmueraError::exe("Missing background image arguments"));
             };
-            let name = env.with_eval_ctx(pos.clone(), |ctx| emuera_script::eval_str(sprite, ctx))?;
+            let name = env.with_eval_ctx(pos, |ctx| emuera_script::eval_str(&bg.sprite, ctx))?;
             if code == REMOVEBGIMAGE {
                 env.console.emit_remove_bg_image(&name);
             } else {
                 let (depth, opacity) = env.with_eval_ctx(pos, |ctx| {
-                    let depth = depth.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0);
-                    let opacity = opacity.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(255);
+                    let depth = bg.depth.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0);
+                    let opacity = bg.opacity.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(255);
                     Ok::<_, EmueraError>((depth, opacity))
                 })?;
                 if !name.is_empty() && env.contents.sprite_base_size(&name).is_some() {
@@ -191,30 +193,31 @@ pub(crate) fn exec_non_flow_instruction(
         DT_COLUMN_OPTIONS => {
             use emuera_data::em_ext::datatable::DtCell;
             use emuera_script::instruction::DtColumnOption;
-            let InstructionArg::DtColumnOptions { dt, column, options } = arg else {
+            let InstructionArg::DtColumnOptions(dt_opts) = arg else {
                 return Err(EmueraError::exe("Missing DT_COLUMN_OPTIONS arguments"));
             };
             env.with_eval_ctx(pos, |ctx| {
-                let name = emuera_script::eval_str(dt, ctx)?;
-                let column = emuera_script::eval_str(column, ctx)?;
+                let name = emuera_script::eval_str(&dt_opts.dt, ctx)?;
+                let column = emuera_script::eval_str(&dt_opts.column, ctx)?;
                 let has_column = ctx.vars.em_ext.data_tables.get(&name)
                     .is_some_and(|table| table.column_type_int(&column).is_some());
                 if !has_column {
-                    ctx.vars.set_result(0);
+                    ctx.vars.as_mut()?.set_result(0);
                     return Ok(());
                 }
                 if column.eq_ignore_ascii_case("id") {
                     return Err(EmueraError::code("DTCanNotEditIdColumn"));
                 }
-                for (option, expr) in options {
+                for (option, expr) in &dt_opts.options {
                     match option {
                         DtColumnOption::Default => {
                             let value = match eval_expr(expr, ctx)? {
                                 Value::Int(n) => DtCell::Int(n),
                                 Value::Str(s) => DtCell::Str(s),
                             };
-                            let Some(table) = ctx.vars.em_ext.data_tables.get_mut(&name) else {
-                                ctx.vars.set_result(0);
+                            let vars = ctx.vars.as_mut()?;
+                            let Some(table) = vars.em_ext.data_tables.get_mut(&name) else {
+                                vars.set_result(0);
                                 return Ok(());
                             };
                             table.set_column_default(&column, value)
@@ -222,7 +225,7 @@ pub(crate) fn exec_non_flow_instruction(
                         }
                     }
                 }
-                ctx.vars.set_result(1);
+                ctx.vars.as_mut()?.set_result(1);
                 Ok(())
             })?;
         }
@@ -265,8 +268,7 @@ pub(crate) fn exec_non_flow_instruction(
                 InstructionArg::ColorByName(name) => {
                     let expr = emuera_script::Expr::BuiltinCall {
                         id: emuera_script::BuiltinMethodId::ColorFromName,
-                        name: "COLOR_FROMNAME".into(),
-                        args: vec![Some(emuera_script::Expr::Str(name.clone()))],
+                        args: Box::new([Some(emuera_script::Expr::Str(name.clone()))]),
                         return_type: emuera_script::ValueType::Int,
                     };
                     env.with_eval_ctx(pos, |ctx| eval_int(&expr, ctx))?
@@ -308,8 +310,8 @@ pub(crate) fn exec_non_flow_instruction(
             env.console.emit_set_redraw(redraw & 1 != 0);
         }
         TOOLTIP_SETCOLOR => {
-            if let InstructionArg::TooltipColor { fg, bg } = arg {
-                let (fg, bg) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(fg, ctx)?, eval_int(bg, ctx)?)))?;
+            if let InstructionArg::TooltipColor(tc) = arg {
+                let (fg, bg) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(&tc.fg, ctx)?, eval_int(&tc.bg, ctx)?)))?;
                 if !(0..=0xFFFFFF).contains(&fg) {
                     return Err(EmueraError::code("第１引数が色を表す整数の範囲外です"));
                 }
@@ -365,13 +367,13 @@ pub(crate) fn exec_non_flow_instruction(
         }
         OUTPUTLOG => {
             let (file, hide_info) = match arg {
-                InstructionArg::StrOptInt { text: file, int: hide_info } => (file.clone(), hide_info.clone()),
+                InstructionArg::StrOptInt(soi) => (soi.text.as_ref(), soi.int.as_ref()),
                 _ => (None, None),
             };
             let pos = position(env);
             let (name, hide_info) = env.with_eval_ctx(pos, |ctx| -> Result<_, EmueraError> {
-                let name = file.as_ref().map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
-                let hide = hide_info.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0;
+                let name = file.map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
+                let hide = hide_info.map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0;
                 Ok((name, hide))
             })?;
             // EM+EE: the file name (and sub-folders) may be given; parent folders (`..`) are refused.
@@ -448,7 +450,7 @@ pub(crate) fn exec_non_flow_instruction(
         SAVEVAR | LOADVAR => {
             return Err(EmueraError::NotImpl {
                 message: format!("{} is unavailable in Emuera 1824+v24", code.canonical_name()),
-                position: pos.cloned(),
+                position: pos.map(PositionRef::to_owned),
             });
         }
         CALL | CALLFORM | CALLF | CALLFORMF | CALLEVENT | TRYCALL | TRYCALLFORM
@@ -471,13 +473,13 @@ pub(crate) fn exec_non_flow_instruction(
         VARI | VARS => {}
         PLAYSOUND => {
             let (file, count) = match arg {
-                InstructionArg::StrOptInt { text, int } => (text.clone(), int.clone()),
+                InstructionArg::StrOptInt(soi) => (soi.text.as_ref(), soi.int.as_ref()),
                 _ => (None, None),
             };
             let pos = position(env);
             let (file, count) = env.with_eval_ctx(pos, |ctx| -> Result<_, EmueraError> {
-                let file = file.as_ref().map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
-                let count = count.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(1);
+                let file = file.map(|e| emuera_script::eval_str(e, ctx)).transpose()?.unwrap_or_default();
+                let count = count.map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(1);
                 Ok((file, count))
             })?;
             env.console.emit_sound(emuera_core::SoundCommand::PlaySound { file, count });
@@ -512,9 +514,9 @@ pub(crate) fn exec_non_flow_instruction(
 fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Result<(), EmueraError> {
     use FunctionCode::*;
     match (code, arg) {
-        (PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC, InstructionArg::PrintButton { text, val }) => {
+        (PRINTBUTTON | PRINTBUTTONC | PRINTBUTTONLC, InstructionArg::PrintButton(pb)) => {
             let (s, value) = env.with_eval_ctx(position(env), |ctx| {
-                Ok::<_, EmueraError>((emuera_script::eval_str(text, ctx)?, eval_expr(val, ctx)?))
+                Ok::<_, EmueraError>((emuera_script::eval_str(&pb.text, ctx)?, eval_expr(&pb.val, ctx)?))
             })?;
             env.console.emit_set_use_user_style(true);
             env.console.emit_set_use_set_color_style(true);
@@ -530,9 +532,9 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 ),
             }
         }
-        (HTML_PRINT | HTML_PRINT_ISLAND, InstructionArg::HtmlPrint { html, no_newline }) => {
+        (HTML_PRINT | HTML_PRINT_ISLAND, InstructionArg::HtmlPrint(hp)) => {
             let (html, no_newline) = env.with_eval_ctx(position(env), |ctx| {
-                Ok::<_, EmueraError>((emuera_script::eval_str(html, ctx)?, no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
+                Ok::<_, EmueraError>((emuera_script::eval_str(&hp.html, ctx)?, hp.no_newline.as_ref().map(|e| eval_int(e, ctx)).transpose()?.unwrap_or(0) != 0))
             })?;
             let contents = &*env.contents;
             match &mut env.console {
@@ -548,11 +550,11 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 )?,
             }
         }
-        (PRINT_IMG, InstructionArg::PrintImg { srcs, dims }) if srcs.len() > 1 || !dims.is_empty() => {
+        (PRINT_IMG, InstructionArg::PrintImg(pi)) if pi.srcs.len() > 1 || !pi.dims.is_empty() => {
             // EM+EE 拡張形式は HTML_PRINT の <img> タグと等価 (改行しない)。
             let (srcs, dims) = env.with_eval_ctx(position(env), |ctx| {
-                let srcs = srcs.iter().map(|e| emuera_script::eval_str(e, ctx)).collect::<Result<Vec<_>, _>>()?;
-                let dims = dims.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>()?;
+                let srcs = pi.srcs.iter().map(|e| emuera_script::eval_str(e, ctx)).collect::<Result<Vec<_>, _>>()?;
+                let dims = pi.dims.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>()?;
                 Ok::<_, EmueraError>((srcs, dims))
             })?;
             let mut html = String::from("<img");
@@ -601,9 +603,9 @@ fn print_extra(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) 
                 .collect::<Result<Vec<_>, _>>().map_err(|_| EmueraError::code("Shape parameter out of range"))?;
             env.console.emit_print_shape(if code == PRINT_SPACE { "space" } else { "rect" }, &params);
         }
-        (BAR | BARL, InstructionArg::Bar { val, max, width }) => {
+        (BAR | BARL, InstructionArg::Bar(b)) => {
             let (val, max, width) = env.with_eval_ctx(position(env), |ctx| {
-                Ok::<_, EmueraError>((eval_int(val, ctx)?, eval_int(max, ctx)?, eval_int(width, ctx)?))
+                Ok::<_, EmueraError>((eval_int(&b.val, ctx)?, eval_int(&b.max, ctx)?, eval_int(&b.width, ctx)?))
             })?;
             if max <= 0 {
                 return Err(EmueraError::code("BARの最大値が正の値ではありません"));
@@ -703,33 +705,33 @@ fn exec_llm(
             env.vars.set_result(AsyncLlmStatus::Cancelled as i64);
             return Ok(StepResult::Continue);
         }
-        (FunctionCode::LLM_MEM_ADD, InstructionArg::LlmMemAdd { key, text, importance }) => {
+        (FunctionCode::LLM_MEM_ADD, InstructionArg::LlmMemAdd(a)) => {
             let (key, text, importance) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
-                eval_str(key, ctx)?,
-                eval_str(text, ctx)?,
-                importance.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0),
+                eval_str(&a.key, ctx)?,
+                eval_str(&a.text, ctx)?,
+                a.importance.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(0),
             )))?;
             let added = env.llm.memory.remember(key, text, importance);
             env.vars.set_result(i64::from(added));
             return Ok(StepResult::Continue);
         }
-        (FunctionCode::LLM_HISTORY_ADD, InstructionArg::LlmHistoryAdd { thread, role, text }) => {
+        (FunctionCode::LLM_HISTORY_ADD, InstructionArg::LlmHistoryAdd(a)) => {
             let (thread, role, text) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
-                eval_str(thread, ctx)?, eval_str(role, ctx)?, eval_str(text, ctx)?,
+                eval_str(&a.thread, ctx)?, eval_str(&a.role, ctx)?, eval_str(&a.text, ctx)?,
             )))?;
             let added = env.llm.memory.history_add(&thread, &role, &text);
             env.vars.set_result(i64::from(added));
             return Ok(StepResult::Continue);
         }
-        (FunctionCode::LLM_HISTORY_CLEAR, InstructionArg::LlmHistoryClear { thread }) => {
-            let thread = env.with_eval_ctx(pos, |ctx| thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose())?;
+        (FunctionCode::LLM_HISTORY_CLEAR, InstructionArg::LlmHistoryClear(a)) => {
+            let thread = env.with_eval_ctx(pos, |ctx| a.thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose())?;
             env.llm.memory.history_clear(thread.as_deref());
             return Ok(StepResult::Continue);
         }
-        (FunctionCode::LLM_HISTORY_POP, InstructionArg::LlmHistoryPop { thread, count }) => {
+        (FunctionCode::LLM_HISTORY_POP, InstructionArg::LlmHistoryPop(a)) => {
             let (thread, count) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
-                eval_str(thread, ctx)?,
-                count.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(1),
+                eval_str(&a.thread, ctx)?,
+                a.count.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(1),
             )))?;
             let removed = if count <= 0 {
                 0
@@ -739,11 +741,11 @@ fn exec_llm(
             env.vars.set_result(removed as i64);
             return Ok(StepResult::Continue);
         }
-        (FunctionCode::LLM_MEM_SEARCH, InstructionArg::LlmMemSearch { query, top_k, scope }) => {
+        (FunctionCode::LLM_MEM_SEARCH, InstructionArg::LlmMemSearch(a)) => {
             let (query, top_k, scope) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((
-                eval_str(query, ctx)?,
-                top_k.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(5),
-                scope.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                eval_str(&a.query, ctx)?,
+                a.top_k.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?.unwrap_or(5),
+                a.scope.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
             )))?;
             let top_k = top_k.max(0).min(env.vars.str_1d(VariableCode::RESULTS).len() as i64) as usize;
             let entries = env.llm.memory.entries().iter()
@@ -751,15 +753,15 @@ fn exec_llm(
             AsyncLlmKind::MemorySearch { query, top_k, scope, entries }
         }
         (FunctionCode::LLM_CHAT | FunctionCode::LLM_STREAM | FunctionCode::LLM_JSON,
-            InstructionArg::LlmRequest { prompt, schema, system, max_tokens, profile, thread }) => {
+            InstructionArg::LlmRequest(a)) => {
             let (prompt, schema_dsl, system, max_tokens, profile, thread) = env.with_eval_ctx(pos, |ctx| {
                 Ok::<_, EmueraError>((
-                    eval_str(prompt, ctx)?,
-                    schema.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
-                    system.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
-                    max_tokens.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
-                    profile.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
-                    thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    eval_str(&a.prompt, ctx)?,
+                    a.schema.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    a.system.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    a.max_tokens.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
+                    a.profile.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    a.thread.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
                 ))
             })?;
             if !thread.is_empty() {
@@ -795,11 +797,11 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
     use InstructionArg::*;
     let pos = position(env);
     match arg {
-        Set { lhs, op, rhs, raw_str, is_array_set } if !*is_array_set && (raw_str.is_some() || rhs.len() <= 1) => {
+        Set(set) if !set.is_array_set && (set.raw_str.is_some() || set.rhs.len() <= 1) => {
             // 高速経路 (C# SET_Instruction と同じ順序): 右辺を評価してから左辺の添字を評価して代入する。
             // 1 つの評価コンテキストで済ませ、Operand::resolve による変数参照の複製を避ける。
             // 複合代入 `X op= e` は C# と同じく `X op e` を評価して代入する (左辺の読み出し → 右辺)。
-            let (lhs, op) = (lhs, *op);
+            let (lhs, op, rhs, raw_str) = (&set.lhs, set.op, &set.rhs, &set.raw_str);
             env.with_eval_ctx(pos, |ctx| {
                 use emuera_script::var_eval::{get_var_value, set_var_int, set_var_str};
                 let value = if let Some(form) = raw_str {
@@ -820,11 +822,12 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
                 match value {
                     Value::Int(n) if lhs.value_type == emuera_script::ValueType::Int => set_var_int(lhs, n, ctx),
                     Value::Str(s) if lhs.value_type == emuera_script::ValueType::Str => set_var_str(lhs, s, ctx),
-                    _ => Err(EmueraError::code(format!("変数{}の型と代入する値の型が一致しません", lhs.name))),
+                    _ => Err(EmueraError::code(format!("変数{}の型と代入する値の型が一致しません", lhs.name()))),
                 }
             })?;
         }
-        Set { lhs, op, rhs, raw_str, is_array_set } => {
+        Set(set) => {
+            let (lhs, op, rhs, raw_str, is_array_set) = (&set.lhs, set.op, &set.rhs, &set.raw_str, set.is_array_set);
             let dst = Operand::resolve(env, lhs)?;
             let values = env.with_eval_ctx(pos, |ctx| {
                 if let Some(form) = raw_str {
@@ -832,8 +835,8 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
                 }
                 rhs.iter().map(|expr| eval_expr(expr, ctx)).collect::<Result<Vec<_>, _>>()
             })?;
-            if *is_array_set || matches!(op, OperatorCode::Assignment | OperatorCode::AssignmentStr) {
-                if values.len() <= 1 && !*is_array_set {
+            if is_array_set || matches!(op, OperatorCode::Assignment | OperatorCode::AssignmentStr) {
+                if values.len() <= 1 && !is_array_set {
                     let value = values.into_iter().next().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
                     dst.write(env, value)?;
                 } else {
@@ -843,30 +846,30 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
                 let previous = dst.read(env)?;
                 let next = if matches!(op, OperatorCode::Increment | OperatorCode::Decrement) {
                     let n = previous.as_int()?;
-                    Value::Int(if *op == OperatorCode::Increment { n.wrapping_add(1) } else { n.wrapping_sub(1) })
+                    Value::Int(if op == OperatorCode::Increment { n.wrapping_add(1) } else { n.wrapping_sub(1) })
                 } else {
                     let value = values.into_iter().next().ok_or_else(|| EmueraError::code("Missing assignment value"))?;
                     let lhs = literal(previous);
                     let rhs = literal(value);
-                    let expr = emuera_script::make_binary_expr(*op, lhs, rhs)?;
+                    let expr = emuera_script::make_binary_expr(op, lhs, rhs)?;
                     env.with_eval_ctx(position(env), |ctx| eval_expr(&expr, ctx))?
                 };
                 dst.write(env, next)?;
             }
         }
-        Times { var, coeff } => {
-            let dst = Operand::resolve(env, var)?;
+        Times(t) => {
+            let dst = Operand::resolve(env, &t.var)?;
             let n = dst.read(env)?.as_int()?;
             let next = if env.config.times_not_rigorous_calculation {
-                ((n as f64) * coeff) as i64
+                ((n as f64) * t.coeff) as i64
             } else {
-                times_decimal(n, *coeff)
+                times_decimal(n, t.coeff)
             };
             dst.write(env, Value::Int(next))?;
         }
-        Swap { lhs, rhs } => {
-            let a = Operand::resolve(env, lhs)?;
-            let b = Operand::resolve(env, rhs)?;
+        Swap(sw) => {
+            let a = Operand::resolve(env, &sw.lhs)?;
+            let b = Operand::resolve(env, &sw.rhs)?;
             let x = a.read(env)?;
             let y = b.read(env)?;
             a.validate(env, &y)?;
@@ -874,10 +877,10 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
             a.write(env, y)?;
             b.write(env, x)?;
         }
-        BitOp { var, bits } => {
-            let dst = Operand::resolve(env, var)?;
+        BitOp(bo) => {
+            let dst = Operand::resolve(env, &bo.var)?;
             let mut value = dst.read(env)?.as_int()?;
-            let bits = env.with_eval_ctx(pos, |ctx| bits.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>())?;
+            let bits = env.with_eval_ctx(pos, |ctx| bo.bits.iter().map(|e| eval_int(e, ctx)).collect::<Result<Vec<_>, _>>())?;
             for bit in bits {
                 if !(0..64).contains(&bit) {
                     return Err(EmueraError::code("Bit index must be in 0..64"));
@@ -891,9 +894,9 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
             }
             dst.write(env, Value::Int(value))?;
         }
-        Power { dst, base, exp } => {
-            let dst = Operand::resolve(env, dst)?;
-            let (base, exp) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(base, ctx)?, eval_int(exp, ctx)?)))?;
+        Power(p) => {
+            let dst = Operand::resolve(env, &p.dst)?;
+            let (base, exp) = env.with_eval_ctx(pos, |ctx| Ok::<_, EmueraError>((eval_int(&p.base, ctx)?, eval_int(&p.exp, ctx)?)))?;
             let value = (base as f64).powf(exp as f64);
             if !(-9223372036854775808.0..9223372036854775808.0).contains(&value) {
                 return Err(EmueraError::code("POWER result out of range"));
@@ -908,7 +911,7 @@ fn mutate(env: &mut ExecEnv<'_>, code: FunctionCode, arg: &InstructionArg) -> Re
 fn literal(value: Value) -> emuera_script::Expr {
     match value {
         Value::Int(n) => emuera_script::Expr::Int(n),
-        Value::Str(s) => emuera_script::Expr::Str(s),
+        Value::Str(s) => emuera_script::Expr::Str(s.into()),
     }
 }
 
@@ -950,7 +953,7 @@ fn print_text(env: &mut ExecEnv<'_>, arg: &InstructionArg, dynamic_form: bool) -
             idents: ctx.idents,
             diag: ctx.diag,
             allow_private_vars: ctx.private_var_defs,
-            position: ctx.position.cloned(),
+            position: ctx.position.map(PositionRef::to_owned),
         })?;
         eval_str_form(&form, ctx)
     })
@@ -1073,7 +1076,6 @@ mod tests {
             next_request_id: &mut request_id,
             llm: &mut crate::llm::LlmRuntimeState::default(),
             in_method: false,
-            arg_cache: &mut Default::default(),
         };
         let arg = InstructionArg::RawStr("message".into());
         env.state.skip_disp = true;

@@ -59,7 +59,7 @@ pub fn check_args(
             if v.is_calc {
                 return Err(EmueraError::code(format!(
                     "{name}関数に擬似変数{}は使用できません",
-                    v.name
+                    v.name()
                 )));
             }
             if !v.is_chara {
@@ -70,7 +70,7 @@ pub fn check_args(
             if v.dimensions > 0 && v.is_no_arg {
                 return Err(EmueraError::code(format!(
                     "{name}関数の1番目の配列変数{}に引数が指定されていません",
-                    v.name
+                    v.name()
                 )));
             }
             require_arg(name, args, 1, v.value_type)?;
@@ -92,7 +92,7 @@ pub fn check_args(
             if v.is_calc {
                 return Err(EmueraError::code(format!(
                     "{name}関数に擬似変数{}は使用できません",
-                    v.name
+                    v.name()
                 )));
             }
             if v.dimensions == 0 {

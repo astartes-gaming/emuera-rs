@@ -248,3 +248,43 @@ fn render_graphics_png_encodes_only_created_slots() {
     store.graphics_mut(7).g_dispose();
     assert!(store.render_graphics_png(7).is_none());
 }
+
+#[test]
+fn resource_images_decode_lazily_and_evict_lru_under_budget() {
+    let dir = TestDir::new();
+    let root = dir.0.join("resources");
+    fs::create_dir_all(&root).unwrap();
+    // Each 10x10 RGBA8 image takes 400 bytes in cache.
+    RgbaImage::from_fn(10, 10, |_, _| Rgba([10, 20, 30, 255]))
+        .save(root.join("a.png")).unwrap();
+    RgbaImage::from_fn(10, 10, |_, _| Rgba([40, 50, 60, 255]))
+        .save(root.join("b.png")).unwrap();
+    RgbaImage::from_fn(10, 10, |_, _| Rgba([70, 80, 90, 255]))
+        .save(root.join("c.png")).unwrap();
+    fs::write(root.join("sprites.CSV"), "sa,a.png,0,0,10,10\nsb,b.png,0,0,10,10\nsc,c.png,0,0,10,10\n").unwrap();
+
+    let mut store = ContentStore::default();
+    let mut diag = DiagnosticSink::default();
+    store.load_contents(&dir.0, &Config::default(), &mut diag).unwrap();
+    assert!(diag.warnings().is_empty(), "{:?}", diag.warnings());
+    // Startup probing must not populate decoded pixel cache.
+    assert_eq!(store.image_cache_stats(), (0, 0));
+    assert_eq!(store.sprite_size("sa"), Some((10, 10)));
+
+    // Cap cache to 2 bitmaps (800 bytes).
+    store.set_image_cache_budget(800);
+    assert_eq!(store.sprite_get_color("sa", 0, 0).unwrap(), 0xff0a141e);
+    assert_eq!(store.image_cache_stats(), (1, 400));
+    assert_eq!(store.sprite_get_color("sb", 0, 0).unwrap(), 0xff28323c);
+    assert_eq!(store.image_cache_stats(), (2, 800));
+    // Touching "sa" keeps it hot so "sb" is evicted when "sc" loads.
+    assert_eq!(store.sprite_get_color("sa", 0, 0).unwrap(), 0xff0a141e);
+    assert_eq!(store.sprite_get_color("sc", 0, 0).unwrap(), 0xff46505a);
+    assert_eq!(store.image_cache_stats(), (2, 800));
+    // Evicted "sb" seamlessly re-decodes on demand.
+    assert_eq!(store.sprite_get_color("sb", 0, 0).unwrap(), 0xff28323c);
+    assert_eq!(store.image_cache_stats(), (2, 800));
+
+    store.unload_contents();
+    assert_eq!(store.image_cache_stats(), (0, 0));
+}

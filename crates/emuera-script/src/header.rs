@@ -1,6 +1,6 @@
 use crate::dim::parse_dim_line;
 use crate::ident::IdentifierDictionary;
-use crate::value::{EvalContext, HeadlessConsoleQuery};
+use crate::value::{EvalContext, HeadlessConsoleQuery, VarsRef};
 use emuera_core::{
     Config, DiagnosticSink, EmueraError, EraStreamReader, LexAnalyzeFlag, LexEndWith, LexOptions,
     LexicalAnalyzer, RenameMap, ReplaceConfig, ScriptPosition, Sfmt19937, StringStream,
@@ -494,7 +494,7 @@ fn analyze_sharp_dim_lines(
                     config,
                     replace,
                     constant,
-                    vars,
+                    vars: VarsRef::ReadWrite(vars),
                     rng: &mut rng,
                     idents,
                     diag,
@@ -503,7 +503,7 @@ fn analyze_sharp_dim_lines(
                     current_function_key: None,
                     private_var_defs: None,
                     game_dir: None,
-                    position: Some(&item.position),
+                    position: Some(item.position.as_ref()),
                 };
                 parse_dim_line(
                     &mut item.wc,

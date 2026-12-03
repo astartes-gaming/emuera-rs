@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emuera_console::{CbgViewSnapshot, SpriteLookup};
 use emuera_content::{GraphicsImage, Sprite};
-use emuera_core::{Config, EmueraError, ReplaceConfig, ScriptPosition, TextDrawingMode, WarningLevel};
+use emuera_core::{Config, EmueraError, PositionRef, ReplaceConfig, TextDrawingMode, WarningLevel};
 use emuera_runtime::{ButtonValue, ConsoleStyleState, DisplayPart, FrontendEvent, HeadlessConsole, InputRequest, InputResponse, Process, RunOutcome, RuntimeConsole, RuntimeGame};
 use emuera_script::ConsoleQuery;
 
@@ -110,7 +110,7 @@ impl RuntimeConsole for Capture {
         fn set_tooltip_color(fg: i64, bg: i64);
         fn set_tooltip_delay(ms: i32);
         fn set_tooltip_duration(ms: i32);
-        fn set_position(position: Option<&ScriptPosition>, function: &str);
+        fn set_position(position: Option<PositionRef<'_>>, function: &str);
         fn configure(config: &Config, replace: &ReplaceConfig);
     }
 

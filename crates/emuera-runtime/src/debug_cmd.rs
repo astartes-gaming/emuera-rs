@@ -1,6 +1,6 @@
 use std::{fmt::Write, path::Path};
 
-use emuera_core::{Config, ConfigCode, EmueraError};
+use emuera_core::{Config, ConfigCode, EmueraError, PositionRef};
 use emuera_script::{
     FunctionCode, ParseContext, ParsedLine, build_instruction_arg, eval_expr, parse_expression_str,
     parse_line,
@@ -23,7 +23,7 @@ impl Process {
                 idents: ctx.idents,
                 diag: ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.cloned(),
+                position: ctx.position.map(PositionRef::to_owned),
             })?;
             Ok(eval_expr(&expr, ctx)?.to_string())
         });
@@ -117,9 +117,11 @@ impl Process {
             && let Some(label) = self.game.program.labels.get(line.label.0)
             && let Some(instruction) = label.lines.get(line.index)
         {
-            let pos = &instruction.position;
-            let _ = writeln!(result, "ファイル名:{}\n行番号:{} 関数名:{}\n",
-                pos.filename, pos.line_no, label.name);
+            let _ = writeln!(
+                result,
+                "ファイル名:{}\n行番号:{} 関数名:{}\n",
+                label.position.filename, instruction.line_no, label.name
+            );
         } else {
             result.push_str("ファイル名:なし\n行番号:なし 関数名:なし\n\n");
         }

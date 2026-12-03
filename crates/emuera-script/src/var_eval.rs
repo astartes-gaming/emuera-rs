@@ -1,7 +1,7 @@
 use crate::ast::{VarTarget, VariableRef};
 use crate::eval::eval_int;
 use crate::value::{EvalContext, Value};
-use emuera_core::EmueraError;
+use emuera_core::{EmueraError, PositionRef};
 use emuera_data::game_base::EMUERA_INTERNAL_VERSION;
 use emuera_data::{
     CharacterData, CsvNameTable, LocalStore, UserDefCharaArray, UserDefinedVarStorage,
@@ -36,7 +36,7 @@ pub fn eval_var_indices(var: &VariableRef, ctx: &mut EvalContext<'_>) -> Result<
     if var.is_no_arg {
         return Err(EmueraError::code(format!(
             "変数{}に必要な引数が不足しています",
-            var.name
+            var.name()
         )));
     }
     let mut indices = Vec::with_capacity(var.args.len());
@@ -59,7 +59,7 @@ pub fn check_single_index(
         if val < 0 || (val as usize) >= ctx.vars.characters.len() {
             return Err(EmueraError::code(format!(
                 "キャラクタ配列変数{}の第１引数({val})はキャラ登録番号の範囲外です",
-                var.name
+                var.name()
             )));
         }
         return Ok(());
@@ -75,7 +75,7 @@ pub fn check_single_index(
     {
         return Err(EmueraError::code(format!(
             "配列変数{}の第{}引数({val})は配列の範囲外です",
-            var.name,
+            var.name(),
             arg_pos + 1
         )));
     }
@@ -106,7 +106,7 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
                 .vars
                 .user_def_defs
                 .iter()
-                .find(|d| &d.name == name)
+                .find(|d| d.name == name.as_ref())
                 .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}")))?;
             Ok(def.lengths.clone())
         }
@@ -114,7 +114,7 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
             let def = ctx
                 .vars
                 .user_def_chara_defs
-                .get(*slot)
+                .get(*slot as usize)
                 .ok_or_else(|| EmueraError::exe("未登録キャラ変数"))?;
             Ok(def.lengths.clone())
         }
@@ -127,7 +127,7 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
             } else {
                 Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
-                    position: ctx.position.cloned(),
+                    position: ctx.position.map(PositionRef::to_owned),
                 })
             }
         }
@@ -138,7 +138,7 @@ pub fn var_last_length(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<usize
     let lens = var_lengths(var, ctx)?;
     lens.last()
         .copied()
-        .ok_or_else(|| EmueraError::code(format!("配列型でない変数{}の長さを取得しようとしました", var.name)))
+        .ok_or_else(|| EmueraError::code(format!("配列型でない変数{}の長さを取得しようとしました", var.name())))
 }
 
 pub fn builtin_var_lengths(
@@ -233,13 +233,13 @@ pub fn check_array_range(
     if start < 0 || start > last_len {
         return Err(EmueraError::code(format!(
             "{func_name}命令の第{i1}引数({start})は配列{}の範囲外です",
-            var.name
+            var.name()
         )));
     }
     if end < 0 || end > last_len {
         return Err(EmueraError::code(format!(
             "{func_name}命令の第{i2}引数({end})は配列{}の範囲外です",
-            var.name
+            var.name()
         )));
     }
     Ok(())
@@ -271,14 +271,14 @@ pub fn get_var_int_at(
                 || ctx.constant.variable_int_array_length[code.slot_index()],
                 Vec::len,
             );
-            let idx = check_bound(indices[0], len, &var.name, 1)?;
+            let idx = check_bound(indices[0], len, var.name(), 1)?;
             Ok(row.and_then(|v| v.get(idx)).copied().unwrap_or(0))
         }
         VarTarget::UserGlobal(name) => {
             let storage = ctx
                 .vars
                 .user_def_storage
-                .get(name)
+                .get(name.as_ref())
                 .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}")))?;
             match storage {
                 UserDefinedVarStorage::Int1D(v) => {
@@ -304,7 +304,7 @@ pub fn get_var_int_at(
         VarTarget::UserChara { name, slot } => {
             let cidx = check_chara_bound(indices[0], ctx.vars.characters.len(), name)?;
             let ch = &ctx.vars.characters[cidx];
-            match ch.user_def_vars.get(*slot) {
+            match ch.user_def_vars.get(*slot as usize) {
                 Some(UserDefCharaArray::Int1D(v)) => {
                     let i1 = check_bound(indices[1], v.len(), name, 2)?;
                     Ok(v[i1])
@@ -336,7 +336,7 @@ pub fn get_var_int_at(
             }
             Err(EmueraError::NotImpl {
                 message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
-                position: ctx.position.cloned(),
+                position: ctx.position.map(PositionRef::to_owned),
             })
         }
     }
@@ -361,7 +361,7 @@ pub fn get_var_str_at(
                 || ctx.constant.variable_str_array_length[code.slot_index()],
                 Vec::len,
             );
-            let idx = check_bound(indices[0], len, &var.name, 1)?;
+            let idx = check_bound(indices[0], len, var.name(), 1)?;
             Ok(row
                 .and_then(|v| v.get(idx))
                 .and_then(|o| o.as_deref())
@@ -372,7 +372,7 @@ pub fn get_var_str_at(
             let storage = ctx
                 .vars
                 .user_def_storage
-                .get(name)
+                .get(name.as_ref())
                 .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}")))?;
             match storage {
                 UserDefinedVarStorage::Str1D(v) => {
@@ -398,7 +398,7 @@ pub fn get_var_str_at(
         VarTarget::UserChara { name, slot } => {
             let cidx = check_chara_bound(indices[0], ctx.vars.characters.len(), name)?;
             let ch = &ctx.vars.characters[cidx];
-            match ch.user_def_vars.get(*slot) {
+            match ch.user_def_vars.get(*slot as usize) {
                 Some(UserDefCharaArray::Str1D(v)) => {
                     let i1 = check_bound(indices[1], v.len(), name, 2)?;
                     Ok(v[i1].clone().unwrap_or_default())
@@ -430,7 +430,7 @@ pub fn get_var_str_at(
             }
             Err(EmueraError::NotImpl {
                 message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
-                position: ctx.position.cloned(),
+                position: ctx.position.map(PositionRef::to_owned),
             })
         }
     }
@@ -455,7 +455,7 @@ pub fn set_var_int_at(
     if var.is_const || var.is_calc {
         return Err(EmueraError::code(format!(
             "読み取り専用の変数{}に代入しようとしました",
-            var.name
+            var.name()
         )));
     }
     match &var.target {
@@ -463,14 +463,16 @@ pub fn set_var_int_at(
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
             let default_len = ctx.constant.variable_int_array_length[code.slot_index()];
-            set_local(&mut ctx.vars.local_ints, &key, default_len, 0i64, indices[0], &var.name, value)?;
+            let local_ints = &mut ctx.vars.as_mut()?.local_ints;
+            set_local(local_ints, &key, default_len, 0i64, indices[0], var.name(), value)?;
             Ok(())
         }
         VarTarget::UserGlobal(name) => {
             let storage = ctx
                 .vars
+                .as_mut()?
                 .user_def_storage
-                .get_mut(name)
+                .get_mut(name.as_ref())
                 .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}")))?;
             match storage {
                 UserDefinedVarStorage::Int1D(v) => {
@@ -498,8 +500,8 @@ pub fn set_var_int_at(
         }
         VarTarget::UserChara { name, slot } => {
             let cidx = check_chara_bound(indices[0], ctx.vars.characters.len(), name)?;
-            let ch = &mut ctx.vars.characters[cidx];
-            match ch.user_def_vars.get_mut(*slot) {
+            let ch = &mut ctx.vars.as_mut()?.characters[cidx];
+            match ch.user_def_vars.get_mut(*slot as usize) {
                 Some(UserDefCharaArray::Int1D(v)) => {
                     let i1 = check_bound(indices[1], v.len(), name, 2)?;
                     v[i1] = value;
@@ -517,11 +519,11 @@ pub fn set_var_int_at(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
+            let pos = ctx.position.map(PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
                 return Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
-                    position: env.position.cloned(),
+                    position: pos,
                 });
             };
             invoker.set_private_var(name, indices, Value::Int(value), &mut env)
@@ -538,17 +540,17 @@ pub fn plus_var_int(
     if var.is_const || var.is_calc {
         return Err(EmueraError::code(format!(
             "読み取り専用の変数{}に代入しようとしました",
-            var.name
+            var.name()
         )));
     }
     // プライベート変数は invoker が読み書きを 1 回で行うので、先に値を読む必要はない
     // (FOR/NEXT のカウンタ更新で毎周回通るため、無駄な取得を避ける)。
     if let VarTarget::UserPrivate(name) = &var.target {
-        let (invoker, mut env) = ctx.split_user();
-        let Some(invoker) = invoker else {
+        let pos = ctx.position.map(PositionRef::to_owned);
+        let Some((invoker, mut env)) = ctx.split_user() else {
             return Err(EmueraError::NotImpl {
                 message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
-                position: env.position.cloned(),
+                position: pos,
             });
         };
         return invoker.plus_private_var(name, &indices, delta, &mut env);
@@ -560,10 +562,11 @@ pub fn plus_var_int(
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
             let default_len = ctx.constant.variable_int_array_length[code.slot_index()];
-            set_local(&mut ctx.vars.local_ints, &key, default_len, 0i64, indices[0], &var.name, next)?;
+            let local_ints = &mut ctx.vars.as_mut()?.local_ints;
+            set_local(local_ints, &key, default_len, 0i64, indices[0], var.name(), next)?;
         }
         VarTarget::UserGlobal(name) => {
-            let storage = ctx.vars.user_def_storage.get_mut(name).unwrap();
+            let storage = ctx.vars.as_mut()?.user_def_storage.get_mut(name.as_ref()).unwrap();
             match storage {
                 UserDefinedVarStorage::Int1D(v) => v[indices[0] as usize] = next,
                 UserDefinedVarStorage::Int2D(a) => {
@@ -581,8 +584,8 @@ pub fn plus_var_int(
             }
         }
         VarTarget::UserChara { slot, .. } => {
-            let ch = &mut ctx.vars.characters[indices[0] as usize];
-            match ch.user_def_vars.get_mut(*slot).unwrap() {
+            let ch = &mut ctx.vars.as_mut()?.characters[indices[0] as usize];
+            match ch.user_def_vars.get_mut(*slot as usize).unwrap() {
                 UserDefCharaArray::Int1D(v) => v[indices[1] as usize] = next,
                 UserDefCharaArray::Int2D(a) => {
                     *a.get_mut(indices[1] as usize, indices[2] as usize).unwrap() = next;
@@ -591,11 +594,11 @@ pub fn plus_var_int(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
+            let pos = ctx.position.map(PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
                 return Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
-                    position: env.position.cloned(),
+                    position: pos,
                 });
             };
             return invoker.plus_private_var(name, &indices, delta, &mut env);
@@ -627,7 +630,7 @@ pub fn set_var_str_at(
     if var.is_const || var.is_calc {
         return Err(EmueraError::code(format!(
             "読み取り専用の変数{}に代入しようとしました",
-            var.name
+            var.name()
         )));
     }
     match &var.target {
@@ -635,14 +638,16 @@ pub fn set_var_str_at(
         VarTarget::Local { code, sub_key } => {
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
             let default_len = ctx.constant.variable_str_array_length[code.slot_index()];
-            set_local(&mut ctx.vars.local_strs, &key, default_len, None, indices[0], &var.name, Some(value))?;
+            let local_strs = &mut ctx.vars.as_mut()?.local_strs;
+            set_local(local_strs, &key, default_len, None, indices[0], var.name(), Some(value))?;
             Ok(())
         }
         VarTarget::UserGlobal(name) => {
             let storage = ctx
                 .vars
+                .as_mut()?
                 .user_def_storage
-                .get_mut(name)
+                .get_mut(name.as_ref())
                 .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}")))?;
             match storage {
                 UserDefinedVarStorage::Str1D(v) => {
@@ -670,8 +675,8 @@ pub fn set_var_str_at(
         }
         VarTarget::UserChara { name, slot } => {
             let cidx = check_chara_bound(indices[0], ctx.vars.characters.len(), name)?;
-            let ch = &mut ctx.vars.characters[cidx];
-            match ch.user_def_vars.get_mut(*slot) {
+            let ch = &mut ctx.vars.as_mut()?.characters[cidx];
+            match ch.user_def_vars.get_mut(*slot as usize) {
                 Some(UserDefCharaArray::Str1D(v)) => {
                     let i1 = check_bound(indices[1], v.len(), name, 2)?;
                     v[i1] = Some(value);
@@ -689,11 +694,11 @@ pub fn set_var_str_at(
             }
         }
         VarTarget::UserPrivate(name) => {
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
+            let pos = ctx.position.map(PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
                 return Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは変更できません"),
-                    position: env.position.cloned(),
+                    position: pos,
                 });
             };
             invoker.set_private_var(name, indices, Value::Str(value), &mut env)
@@ -972,9 +977,10 @@ fn set_builtin_int(
     ctx: &mut EvalContext<'_>,
 ) -> Result<(), EmueraError> {
     let name = code.canonical_name();
+    let vars = ctx.vars.as_mut()?;
     if code.is_chara() {
-        let cidx = check_chara_bound(indices[0], ctx.vars.characters.len(), name)?;
-        let ch = &mut ctx.vars.characters[cidx];
+        let cidx = check_chara_bound(indices[0], vars.characters.len(), name)?;
+        let ch = &mut vars.characters[cidx];
         if code.is_array_2d() {
             let a = &mut ch.data_integer_array_2d[code.slot_index()];
             let i1 = check_bound(indices[1], a.d0, name, 2)?;
@@ -991,22 +997,22 @@ fn set_builtin_int(
     }
 
     if code.is_array_3d() {
-        let a = &mut ctx.vars.data_integer_array_3d[code.slot_index()];
+        let a = &mut vars.data_integer_array_3d[code.slot_index()];
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
         let i2 = check_bound(indices[2], a.d2, name, 3)?;
         *a.get_mut(i0, i1, i2).unwrap() = value;
     } else if code.is_array_2d() {
-        let a = &mut ctx.vars.data_integer_array_2d[code.slot_index()];
+        let a = &mut vars.data_integer_array_2d[code.slot_index()];
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
         *a.get_mut(i0, i1).unwrap() = value;
     } else if code.is_array_1d() {
-        let a = &mut ctx.vars.data_integer_array[code.slot_index()];
+        let a = &mut vars.data_integer_array[code.slot_index()];
         let i0 = check_bound(indices[0], a.len(), name, 1)?;
         a[i0] = value;
     } else {
-        ctx.vars.data_integer[code.slot_index()] = value;
+        vars.data_integer[code.slot_index()] = value;
     }
     Ok(())
 }
@@ -1018,9 +1024,10 @@ fn set_builtin_str(
     ctx: &mut EvalContext<'_>,
 ) -> Result<(), EmueraError> {
     let name = code.canonical_name();
+    let vars = ctx.vars.as_mut()?;
     if code.is_chara() {
-        let cidx = check_chara_bound(indices[0], ctx.vars.characters.len(), name)?;
-        let ch = &mut ctx.vars.characters[cidx];
+        let cidx = check_chara_bound(indices[0], vars.characters.len(), name)?;
+        let ch = &mut vars.characters[cidx];
         if code.is_array_2d() {
             let a = &mut ch.data_string_array_2d[code.slot_index()];
             let i1 = check_bound(indices[1], a.d0, name, 2)?;
@@ -1037,22 +1044,22 @@ fn set_builtin_str(
     }
 
     if code.is_array_3d() {
-        let a = &mut ctx.vars.data_string_array_3d[code.slot_index()];
+        let a = &mut vars.data_string_array_3d[code.slot_index()];
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
         let i2 = check_bound(indices[2], a.d2, name, 3)?;
         *a.get_mut(i0, i1, i2).unwrap() = Some(value);
     } else if code.is_array_2d() {
-        let a = &mut ctx.vars.data_string_array_2d[code.slot_index()];
+        let a = &mut vars.data_string_array_2d[code.slot_index()];
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
         *a.get_mut(i0, i1).unwrap() = Some(value);
     } else if code.is_array_1d() {
-        let a = &mut ctx.vars.data_string_array[code.slot_index()];
+        let a = &mut vars.data_string_array[code.slot_index()];
         let i0 = check_bound(indices[0], a.len(), name, 1)?;
         a[i0] = Some(value);
     } else {
-        ctx.vars.data_string[code.slot_index()] = Some(value);
+        vars.data_string[code.slot_index()] = Some(value);
     }
     Ok(())
 }
@@ -1421,12 +1428,12 @@ pub fn int_row_slice<'a>(var: &VariableRef, prefix: &[i64], ctx: &'a EvalContext
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key).ok()?;
             ctx.vars.local_ints.get(&key).map(Vec::as_slice)
         }
-        VarTarget::UserGlobal(name) if prefix.is_empty() => match ctx.vars.user_def_storage.get(name)? {
+        VarTarget::UserGlobal(name) if prefix.is_empty() => match ctx.vars.user_def_storage.get(name.as_ref())? {
             UserDefinedVarStorage::Int1D(v) => Some(v),
             _ => None,
         },
         VarTarget::UserChara { slot, .. } if prefix.len() == 1 => {
-            match ctx.vars.characters[chara(0)?].user_def_vars.get(*slot)? {
+            match ctx.vars.characters[chara(0)?].user_def_vars.get(*slot as usize)? {
                 UserDefCharaArray::Int1D(v) => Some(v),
                 _ => None,
             }
@@ -1464,39 +1471,39 @@ pub fn fill_var_row(
         (VarTarget::Builtin(code), Value::Int(n)) if code.is_int() => {
             if code.is_chara() {
                 let Some(c) = chara(ctx) else { return Ok(false) };
-                fill(&mut ctx.vars.characters[c].data_integer_array[code.slot_index()], start, end, *n)
+                fill(&mut ctx.vars.as_mut()?.characters[c].data_integer_array[code.slot_index()], start, end, *n)
             } else {
-                prefix.is_empty() && fill(ctx.vars.int_1d_mut(*code), start, end, *n)
+                prefix.is_empty() && fill(ctx.vars.as_mut()?.int_1d_mut(*code), start, end, *n)
             }
         }
         (VarTarget::Builtin(code), Value::Str(s)) if code.is_str() => {
             if code.is_chara() {
                 let Some(c) = chara(ctx) else { return Ok(false) };
-                fill(&mut ctx.vars.characters[c].data_string_array[code.slot_index()], start, end, Some(s.clone()))
+                fill(&mut ctx.vars.as_mut()?.characters[c].data_string_array[code.slot_index()], start, end, Some(s.clone()))
             } else {
-                prefix.is_empty() && fill(ctx.vars.str_1d_mut(*code), start, end, Some(s.clone()))
+                prefix.is_empty() && fill(ctx.vars.as_mut()?.str_1d_mut(*code), start, end, Some(s.clone()))
             }
         }
         (VarTarget::Local { code, sub_key }, Value::Int(n)) if prefix.is_empty() => {
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
             let len = local_int_len(*code, &key, ctx);
-            let row = ctx.vars.local_ints.get_or_insert_with(&key, || vec![0i64; len]);
+            let row = ctx.vars.as_mut()?.local_ints.get_or_insert_with(&key, || vec![0i64; len]);
             fill(row, start, end, *n)
         }
         (VarTarget::Local { code, sub_key }, Value::Str(s)) if prefix.is_empty() => {
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
             let len = local_str_len(*code, &key, ctx);
-            let row = ctx.vars.local_strs.get_or_insert_with(&key, || vec![None; len]);
+            let row = ctx.vars.as_mut()?.local_strs.get_or_insert_with(&key, || vec![None; len]);
             fill(row, start, end, Some(s.clone()))
         }
-        (VarTarget::UserGlobal(name), _) if prefix.is_empty() => match (ctx.vars.user_def_storage.get_mut(name), value) {
+        (VarTarget::UserGlobal(name), _) if prefix.is_empty() => match (ctx.vars.as_mut()?.user_def_storage.get_mut(name.as_ref()), value) {
             (Some(UserDefinedVarStorage::Int1D(v)), Value::Int(n)) => fill(v, start, end, *n),
             (Some(UserDefinedVarStorage::Str1D(v)), Value::Str(s)) => fill(v, start, end, Some(s.clone())),
             _ => false,
         },
         (VarTarget::UserChara { slot, .. }, _) if prefix.len() == 1 => {
             let Some(c) = chara(ctx) else { return Ok(false) };
-            match (ctx.vars.characters[c].user_def_vars.get_mut(*slot), value) {
+            match (ctx.vars.as_mut()?.characters[c].user_def_vars.get_mut(*slot as usize), value) {
                 (Some(UserDefCharaArray::Int1D(v)), Value::Int(n)) => fill(v, start, end, *n),
                 (Some(UserDefCharaArray::Str1D(v)), Value::Str(s)) => fill(v, start, end, Some(s.clone())),
                 _ => false,
@@ -1648,14 +1655,15 @@ fn permute_var_first_dim(
     let lens = var_lengths(var, ctx)?;
     match (&var.target, lens.as_slice()) {
         (VarTarget::Builtin(code), [_d0]) => {
+            let vars = ctx.vars.as_mut()?;
             if code.is_int() {
-                let arr = ctx.vars.int_1d_mut(*code);
+                let arr = vars.int_1d_mut(*code);
                 let orig = arr.to_vec();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr[dst] = orig[src];
                 }
             } else {
-                let arr = ctx.vars.str_1d_mut(*code);
+                let arr = vars.str_1d_mut(*code);
                 let orig = arr.to_vec();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr[dst] = orig[src].clone();
@@ -1663,15 +1671,16 @@ fn permute_var_first_dim(
             }
         }
         (VarTarget::Builtin(code), [_d0, d1]) => {
+            let vars = ctx.vars.as_mut()?;
             if code.is_int() {
-                let arr = &mut ctx.vars.data_integer_array_2d[code.slot_index()];
+                let arr = &mut vars.data_integer_array_2d[code.slot_index()];
                 let orig = arr.data.clone();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr.data[dst * d1..(dst + 1) * d1]
                         .copy_from_slice(&orig[src * d1..(src + 1) * d1]);
                 }
             } else {
-                let arr = &mut ctx.vars.data_string_array_2d[code.slot_index()];
+                let arr = &mut vars.data_string_array_2d[code.slot_index()];
                 let orig = arr.data.clone();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr.data[dst * d1..(dst + 1) * d1]
@@ -1681,15 +1690,16 @@ fn permute_var_first_dim(
         }
         (VarTarget::Builtin(code), [_d0, d1, d2]) => {
             let stride = d1 * d2;
+            let vars = ctx.vars.as_mut()?;
             if code.is_int() {
-                let arr = &mut ctx.vars.data_integer_array_3d[code.slot_index()];
+                let arr = &mut vars.data_integer_array_3d[code.slot_index()];
                 let orig = arr.data.clone();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr.data[dst * stride..(dst + 1) * stride]
                         .copy_from_slice(&orig[src * stride..(src + 1) * stride]);
                 }
             } else {
-                let arr = &mut ctx.vars.data_string_array_3d[code.slot_index()];
+                let arr = &mut vars.data_string_array_3d[code.slot_index()];
                 let orig = arr.data.clone();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr.data[dst * stride..(dst + 1) * stride]
@@ -1699,14 +1709,15 @@ fn permute_var_first_dim(
         }
         (VarTarget::Local { code, sub_key }, [_d0]) => {
             let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let vars = ctx.vars.as_mut()?;
             if code.is_int() {
-                if let Some(arr) = ctx.vars.local_ints.get_mut(&key) {
+                if let Some(arr) = vars.local_ints.get_mut(&key) {
                     let orig = arr.clone();
                     for (dst, &src) in perm.iter().enumerate() {
                         arr[dst] = orig[src];
                     }
                 }
-            } else if let Some(arr) = ctx.vars.local_strs.get_mut(&key) {
+            } else if let Some(arr) = vars.local_strs.get_mut(&key) {
                 let orig = arr.clone();
                 for (dst, &src) in perm.iter().enumerate() {
                     arr[dst] = orig[src].clone();
@@ -1714,7 +1725,7 @@ fn permute_var_first_dim(
             }
         }
         (VarTarget::UserGlobal(name), _) => {
-            let storage = ctx.vars.user_def_storage.get_mut(name).unwrap();
+            let storage = ctx.vars.as_mut()?.user_def_storage.get_mut(name.as_ref()).unwrap();
             match storage {
                 UserDefinedVarStorage::Int1D(v) => {
                     let orig = v.clone();
@@ -1764,7 +1775,7 @@ fn permute_var_first_dim(
         _ => {
             return Err(EmueraError::exe(format!(
                 "ARRAYMSORT非対応の変数です: {}",
-                var.name
+                var.name()
             )));
         }
     }
@@ -1829,5 +1840,7 @@ pub fn add_default_chara(ctx: &mut EvalContext<'_>) {
         ),
         None => CharacterData::empty(ctx.constant, &ctx.vars.user_def_chara_defs),
     };
-    ctx.vars.characters.push(ch);
+    if let Ok(vars) = ctx.vars.as_mut() {
+        vars.characters.push(ch);
+    }
 }

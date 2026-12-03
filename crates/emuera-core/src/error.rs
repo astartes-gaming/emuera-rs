@@ -25,6 +25,42 @@ impl ScriptPosition {
             line_no: -1,
         }
     }
+
+    pub fn as_ref(&self) -> PositionRef<'_> {
+        PositionRef {
+            filename: &self.filename,
+            line_no: self.line_no,
+        }
+    }
+}
+
+/// Lightweight copyable reference to a source position without cloning the filename `Arc<str>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PositionRef<'a> {
+    pub filename: &'a Arc<str>,
+    pub line_no: i32,
+}
+
+impl<'a> PositionRef<'a> {
+    pub fn new(filename: &'a Arc<str>, line_no: i32) -> Self {
+        Self { filename, line_no }
+    }
+
+    pub fn to_owned(self) -> ScriptPosition {
+        ScriptPosition {
+            filename: self.filename.clone(),
+            line_no: self.line_no,
+        }
+    }
+}
+
+impl<'a> From<&'a ScriptPosition> for PositionRef<'a> {
+    fn from(pos: &'a ScriptPosition) -> Self {
+        Self {
+            filename: &pos.filename,
+            line_no: pos.line_no,
+        }
+    }
 }
 
 impl fmt::Display for ScriptPosition {

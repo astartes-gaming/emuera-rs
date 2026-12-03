@@ -2,10 +2,12 @@ use crate::argument::{FunctionParam, InstructionArg};
 use crate::ident::{IdentifierDictionary, UserMethodParam, UserMethodSignature};
 use crate::instruction::FunctionCode;
 use crate::value::ValueType;
-use emuera_core::{Config, DiagnosticSink, ScriptPosition, WarningLevel};
+use emuera_core::{Config, DiagnosticSink, PositionRef, ScriptPosition, WarningLevel};
 use emuera_data::UserDefinedVarDef;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Stable handle to a loaded `@FUNCTION` inside `Program::labels`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -18,90 +20,325 @@ pub struct LineId {
     pub index: usize,
 }
 
+const NO_INDEX: u32 = u32::MAX;
+
+static VOID_ARG: InstructionArg = InstructionArg::Void;
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<InstructionArg>();
+};
+
+fn is_void_sentinel(ptr: *const InstructionArg) -> bool {
+    std::ptr::eq(ptr, &raw const VOID_ARG)
+}
+
+/// Lazily populated, lock-free cached instruction argument (0 heap allocs for `Void` / uninitialized).
+pub struct LazyArg(AtomicPtr<InstructionArg>);
+
+// SAFETY: `InstructionArg: Send + Sync`, `VOID_ARG` is immutable static data, and heap pointers are
+// exclusively owned and freed on drop or cleared sequentially.
+unsafe impl Send for LazyArg {}
+unsafe impl Sync for LazyArg {}
+
+impl LazyArg {
+    pub const fn empty() -> Self {
+        Self(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    pub fn void() -> Self {
+        Self(AtomicPtr::new(&raw const VOID_ARG as *mut InstructionArg))
+    }
+
+    pub fn from_arg(arg: InstructionArg) -> Self {
+        if matches!(arg, InstructionArg::Void) {
+            Self::void()
+        } else {
+            Self(AtomicPtr::new(Box::into_raw(Box::new(arg))))
+        }
+    }
+
+    pub fn get(&self) -> Option<&InstructionArg> {
+        let ptr = self.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: non-null points either to `&VOID_ARG` or a heap `Box<InstructionArg>` valid for `&self`.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut InstructionArg> {
+        let ptr = *self.0.get_mut();
+        if ptr.is_null() {
+            return None;
+        }
+        if is_void_sentinel(ptr) {
+            let boxed = Box::into_raw(Box::new(InstructionArg::Void));
+            *self.0.get_mut() = boxed;
+            // SAFETY: freshly allocated unique `Box<InstructionArg>`.
+            return Some(unsafe { &mut *boxed });
+        }
+        // SAFETY: `&mut self` ensures exclusive access to the owned heap `Box<InstructionArg>`.
+        Some(unsafe { &mut *ptr })
+    }
+
+    pub fn set(&mut self, arg: InstructionArg) {
+        self.clear();
+        *self.0.get_mut() = if matches!(arg, InstructionArg::Void) {
+            &raw const VOID_ARG as *mut InstructionArg
+        } else {
+            Box::into_raw(Box::new(arg))
+        };
+    }
+
+    pub fn clear(&mut self) {
+        let old = *self.0.get_mut();
+        if !old.is_null() && !is_void_sentinel(old) {
+            // SAFETY: non-null, non-sentinel was created via `Box::into_raw`.
+            unsafe { drop(Box::from_raw(old)) };
+        }
+        *self.0.get_mut() = std::ptr::null_mut();
+    }
+
+    pub fn get_or_try_init<E>(
+        &self,
+        init: impl FnOnce() -> Result<InstructionArg, E>,
+    ) -> Result<&InstructionArg, E> {
+        if let Some(existing) = self.get() {
+            return Ok(existing);
+        }
+        let built = init()?;
+        let new_ptr = if matches!(built, InstructionArg::Void) {
+            &raw const VOID_ARG as *mut InstructionArg
+        } else {
+            Box::into_raw(Box::new(built))
+        };
+        match self.0.compare_exchange(
+            std::ptr::null_mut(),
+            new_ptr,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `new_ptr` was just published and remains valid until `&mut self` drop/clear.
+                Ok(unsafe { &*new_ptr })
+            }
+            Err(existing) => {
+                if !is_void_sentinel(new_ptr) {
+                    // SAFETY: lost CAS race; `new_ptr` was never shared.
+                    unsafe { drop(Box::from_raw(new_ptr)) };
+                }
+                // SAFETY: `existing` was published with `Release` and cannot be modified while `&self` is borrowed.
+                Ok(unsafe { &*existing })
+            }
+        }
+    }
+}
+
+impl Default for LazyArg {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Drop for LazyArg {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Clone for LazyArg {
+    fn clone(&self) -> Self {
+        match self.get() {
+            None => Self::empty(),
+            Some(arg) => Self::from_arg(arg.clone()),
+        }
+    }
+}
+
+impl PartialEq for LazyArg {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl fmt::Debug for LazyArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("LazyArg").field(&self.get()).finish()
+    }
+}
+
+impl Serialize for LazyArg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.get().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LazyArg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<InstructionArg>::deserialize(deserializer)
+            .map(|opt| opt.map_or_else(Self::empty, Self::from_arg))
+    }
+}
+
+/// Rare / cold-path instruction metadata boxed out of [`InstructionNode`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InstructionExtra {
+    pub case_jumps: Box<[u32]>,
+    pub jump_to_event: Option<Box<str>>,
+    pub err_message: Option<Box<str>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstructionNode {
+    pub raw_arg: Box<str>,
+    pub arg: LazyArg,
+    pub extra: Option<Box<InstructionExtra>>,
+    jump_to_line: u32,
+    jump_to_end: u32,
+    jump_to_label: u32,
     pub code: FunctionCode,
-    pub raw_arg: String,
-    pub arg: Option<Box<InstructionArg>>,
-    /// Intra-function jump target index within `FunctionLabel::lines`
-    /// (`SIF` skip, `IF`/`ELSEIF` false branch, loop head/exit, `GOTO` target, `TRYC` -> `CATCH`/`ENDCATCH`).
-    pub jump_to_line: Option<usize>,
-    /// Closing / fallthrough-exit line index (`ENDIF`, `ENDSELECT`, `REND`/`NEXT`/`WEND`/`LOOP`, `ENDCATCH`, `ENDDATA`, `ENDLIST`, `ENDFUNC`, `ENDNOSKIP`).
-    pub jump_to_end: Option<usize>,
-    /// Optional intra-function branch table (`SELECTCASE` -> `CASE`/`CASEELSE`/`ENDSELECT`).
-    pub case_jumps: Vec<usize>,
-    /// Static inter-function jump/call target (`CALL`/`JUMP`/`CALLF`/`TRY*`).
-    pub jump_to_label: Option<LabelId>,
-    /// Event target key for `CALLEVENT` / `CALL EVENT*`.
-    pub jump_to_event: Option<String>,
     pub is_error: bool,
-    pub err_message: Option<String>,
 }
 
 impl InstructionNode {
     pub fn new(code: FunctionCode, raw_arg: impl Into<String>) -> Self {
         Self {
+            raw_arg: raw_arg.into().into_boxed_str(),
+            arg: LazyArg::empty(),
+            extra: None,
+            jump_to_line: NO_INDEX,
+            jump_to_end: NO_INDEX,
+            jump_to_label: NO_INDEX,
             code,
-            raw_arg: raw_arg.into(),
-            arg: None,
-            jump_to_line: None,
-            jump_to_end: None,
-            case_jumps: Vec::new(),
-            jump_to_label: None,
-            jump_to_event: None,
             is_error: false,
-            err_message: None,
         }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
-        let msg = message.into();
+        let msg: Box<str> = message.into().into_boxed_str();
         Self {
+            raw_arg: Box::from(""),
+            arg: LazyArg::empty(),
+            extra: Some(Box::new(InstructionExtra {
+                err_message: Some(msg),
+                ..InstructionExtra::default()
+            })),
+            jump_to_line: NO_INDEX,
+            jump_to_end: NO_INDEX,
+            jump_to_label: NO_INDEX,
             code: FunctionCode::Null,
-            raw_arg: String::new(),
-            arg: None,
-            jump_to_line: None,
-            jump_to_end: None,
-            case_jumps: Vec::new(),
-            jump_to_label: None,
-            jump_to_event: None,
             is_error: true,
-            err_message: Some(msg),
         }
     }
 
     pub fn mark_error(&mut self, msg: impl Into<String>) {
         self.is_error = true;
-        self.err_message = Some(msg.into());
+        self.extra.get_or_insert_with(Default::default).err_message =
+            Some(msg.into().into_boxed_str());
+    }
+
+    pub fn set_arg(&mut self, arg: InstructionArg) {
+        self.arg.set(arg);
+        self.raw_arg = Box::from("");
+    }
+
+    pub fn jump_to_line(&self) -> Option<usize> {
+        (self.jump_to_line != NO_INDEX).then_some(self.jump_to_line as usize)
+    }
+
+    pub fn set_jump_to_line(&mut self, v: Option<usize>) {
+        self.jump_to_line = v.map_or(NO_INDEX, |i| u32::try_from(i).expect("line index overflow"));
+    }
+
+    pub fn jump_to_end(&self) -> Option<usize> {
+        (self.jump_to_end != NO_INDEX).then_some(self.jump_to_end as usize)
+    }
+
+    pub fn set_jump_to_end(&mut self, v: Option<usize>) {
+        self.jump_to_end = v.map_or(NO_INDEX, |i| u32::try_from(i).expect("line index overflow"));
+    }
+
+    pub fn jump_to_label(&self) -> Option<LabelId> {
+        (self.jump_to_label != NO_INDEX).then_some(LabelId(self.jump_to_label as usize))
+    }
+
+    pub fn set_jump_to_label(&mut self, v: Option<LabelId>) {
+        self.jump_to_label =
+            v.map_or(NO_INDEX, |id| u32::try_from(id.0).expect("label index overflow"));
+    }
+
+    pub fn case_jumps(&self) -> &[u32] {
+        self.extra.as_deref().map_or(&[], |e| &e.case_jumps)
+    }
+
+    pub fn push_case_jump(&mut self, idx: usize) {
+        let extra = self.extra.get_or_insert_with(Default::default);
+        let mut jumps = std::mem::take(&mut extra.case_jumps).into_vec();
+        jumps.push(u32::try_from(idx).expect("line index overflow"));
+        extra.case_jumps = jumps.into_boxed_slice();
+    }
+
+    pub fn jump_to_event(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.jump_to_event.as_deref())
+    }
+
+    pub fn set_jump_to_event(&mut self, v: Option<String>) {
+        match v {
+            Some(ev) => {
+                self.extra.get_or_insert_with(Default::default).jump_to_event =
+                    Some(ev.into_boxed_str());
+            }
+            None => {
+                if let Some(extra) = self.extra.as_deref_mut() {
+                    extra.jump_to_event = None;
+                }
+            }
+        }
+    }
+
+    pub fn err_message(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.err_message.as_deref())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GotoLabelData {
+    pub name: Box<str>,
+    pub key: Box<str>,
+    pub is_duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvalidLineData {
+    pub raw: Box<str>,
+    pub message: Box<str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LineKind {
-    GotoLabel {
-        name: String,
-        key: String,
-        is_duplicate: bool,
-    },
-    Instruction(Box<InstructionNode>),
-    Invalid {
-        raw: String,
-        message: String,
-    },
+    Instruction(InstructionNode),
+    GotoLabel(Box<GotoLabelData>),
+    Invalid(Box<InvalidLineData>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogicalLine {
-    pub position: ScriptPosition,
+    pub line_no: i32,
     pub kind: LineKind,
 }
 
 impl LogicalLine {
     pub fn is_error(&self) -> bool {
         match &self.kind {
-            LineKind::GotoLabel { is_duplicate, .. } => *is_duplicate,
+            LineKind::GotoLabel(g) => g.is_duplicate,
             LineKind::Instruction(node) => node.is_error,
-            LineKind::Invalid { .. } => true,
+            LineKind::Invalid(_) => true,
         }
     }
 
@@ -208,7 +445,7 @@ impl FunctionLabel {
             let prev_line = self
                 .lines
                 .get(prev_idx)
-                .map(|l| l.position.line_no)
+                .map(|l| l.line_no)
                 .unwrap_or(0);
             return Err(format!(
                 "ラベル\"${name}\"は既に{prev_line}行目で定義されています"
@@ -216,6 +453,26 @@ impl FunctionLabel {
         }
         self.goto_labels.insert(key, line_idx);
         Ok(())
+    }
+
+    pub fn line_position(&self, line_idx: usize) -> ScriptPosition {
+        let line_no = self
+            .lines
+            .get(line_idx)
+            .map_or(self.position.line_no, |l| l.line_no);
+        ScriptPosition::new(self.position.filename.clone(), line_no)
+    }
+
+    pub fn line_pos_ref(&self, line_idx: usize) -> PositionRef<'_> {
+        let line_no = self
+            .lines
+            .get(line_idx)
+            .map_or(self.position.line_no, |l| l.line_no);
+        PositionRef::new(&self.position.filename, line_no)
+    }
+
+    pub fn pos_for_line(&self, line_no: i32) -> ScriptPosition {
+        ScriptPosition::new(self.position.filename.clone(), line_no)
     }
 
     pub fn to_user_method_signature(&self) -> Option<UserMethodSignature> {
@@ -509,5 +766,41 @@ impl Program {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    use crate::ast::{Expr, VariableRef};
+    use std::mem::size_of;
+
+    #[test]
+    fn ir_and_ast_type_sizes_stay_within_budget() {
+        assert!(
+            size_of::<InstructionNode>() <= 48,
+            "InstructionNode size = {}",
+            size_of::<InstructionNode>()
+        );
+        assert!(
+            size_of::<LogicalLine>() <= 56,
+            "LogicalLine size = {}",
+            size_of::<LogicalLine>()
+        );
+        assert!(
+            size_of::<Expr>() <= 32,
+            "Expr size = {}",
+            size_of::<Expr>()
+        );
+        assert!(
+            size_of::<VariableRef>() <= 56,
+            "VariableRef size = {}",
+            size_of::<VariableRef>()
+        );
+        assert!(
+            size_of::<InstructionArg>() <= 40,
+            "InstructionArg size = {}",
+            size_of::<InstructionArg>()
+        );
     }
 }

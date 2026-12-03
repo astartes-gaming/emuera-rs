@@ -3,8 +3,9 @@ use emuera_data::{ConstantData, GameBase, VariableData};
 use emuera_script::{
     ConsoleQuery, ErbLoadOptions, ErbLoader, ErbSourceFile, EvalContext, Expr, FunctionCode,
     HeaderFileLoader, HeaderLoadResult, HeadlessConsoleQuery, IdentifierDictionary, InstructionArg,
-    ParseContext, ParsedLine, Program, Value, ValueType, build_instruction_arg, eval_expr,
-    parse_expression_str, parse_line,
+    LlmHistoryAddArg, LlmHistoryClearArg, LlmHistoryPopArg, LlmMemAddArg, LlmMemSearchArg,
+    LlmRequestArg, ParseContext, ParsedLine, Program, UserCallExpr, Value, ValueType, VarsRef,
+    build_instruction_arg, eval_expr, parse_expression_str, parse_line,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,7 +94,7 @@ impl Fixture {
             config: &self.config,
             replace: &self.replace,
             constant: &self.constant,
-            vars: &mut self.vars,
+            vars: VarsRef::ReadWrite(&mut self.vars),
             rng: &mut self.rng,
             idents: &self.idents,
             diag: &mut self.diag,
@@ -167,7 +168,7 @@ fn disabled_names_remain_available_to_existing_scripts() {
     let function = program.get_label(program.resolve_non_event("LLM_JSON").unwrap());
     assert_eq!(function.lines.len(), 1);
     let Some(InstructionArg::ReturnF(Some(returned))) =
-        function.lines[0].as_instruction().unwrap().arg.as_deref()
+        function.lines[0].as_instruction().unwrap().arg.get()
     else {
         panic!("expected the user function to return its macro value");
     };
@@ -176,7 +177,7 @@ fn disabled_names_remain_available_to_existing_scripts() {
 
     let assignment = main.lines[0].as_instruction().unwrap();
     assert_eq!(assignment.code, FunctionCode::Set);
-    let Some(InstructionArg::Set { lhs, rhs, .. }) = assignment.arg.as_deref() else {
+    let Some(InstructionArg::Set(set)) = assignment.arg.get() else {
         panic!("expected a normal integer assignment");
     };
     let variable = parse_expression_str("LLM_CHAT", &mut fixture.parse_context()).unwrap();
@@ -184,14 +185,14 @@ fn disabled_names_remain_available_to_existing_scripts() {
         parse_expression_str("LLM_ESCAPE_HTML", &mut fixture.parse_context()).unwrap();
     assert!(matches!(&string_var, Expr::Var(v) if v.value_type == ValueType::Str));
     let user_call = parse_expression_str("LLM_JSON()", &mut fixture.parse_context()).unwrap();
-    assert!(matches!(user_call, Expr::UserCall { name, .. } if name == "LLM_JSON"));
+    assert!(matches!(user_call, Expr::UserCall(u) if u.name.as_ref() == "LLM_JSON"));
 
     let mut console = HeadlessConsoleQuery::default();
     let mut ctx = fixture.eval_context(&mut console);
     assert_eq!(eval_expr(returned, &mut ctx).unwrap(), Value::Int(42));
     assert_eq!(eval_expr(&string_var, &mut ctx).unwrap(), Value::Str(String::new()));
-    let value = eval_expr(&rhs[0], &mut ctx).unwrap().as_int().unwrap();
-    emuera_script::var_eval::set_var_int(lhs, value, &mut ctx).unwrap();
+    let value = eval_expr(&set.rhs[0], &mut ctx).unwrap().as_int().unwrap();
+    emuera_script::var_eval::set_var_int(&set.lhs, value, &mut ctx).unwrap();
     assert_eq!(eval_expr(&variable, &mut ctx).unwrap(), Value::Int(7));
     assert!(
         build_instruction_arg(FunctionCode::LLM_CHAT, r#""hi""#, &mut ctx, false).is_err()
@@ -294,55 +295,67 @@ RETURNF "json"
     assert!(nodes
         .iter()
         .all(|node| !node.is_error && node.code.is_llm_opt_in()));
-    let string = |s: &str| Expr::Str(s.to_owned());
+    let string = |s: &str| Expr::Str(s.into());
     let expected = [
-        InstructionArg::LlmRequest {
+        InstructionArg::LlmRequest(Box::new(LlmRequestArg {
             prompt: string("質問"),
             schema: None,
             system: None,
             max_tokens: None,
             profile: None,
             thread: None,
-        },
-        InstructionArg::LlmRequest {
+        })),
+        InstructionArg::LlmRequest(Box::new(LlmRequestArg {
             prompt: string("配信"),
             schema: None,
             system: Some(string("設定")),
             max_tokens: Some(Expr::Int(50)),
             profile: Some(string("profile")),
             thread: Some(string("npc")),
-        },
-        InstructionArg::LlmRequest {
+        })),
+        InstructionArg::LlmRequest(Box::new(LlmRequestArg {
             prompt: string("質問"),
             schema: Some(string("schema")),
             system: None,
             max_tokens: Some(Expr::Int(64)),
-            profile: Some(Expr::UserCall {
-                name: "GET_PROFILE".to_owned(),
-                args: Vec::new(),
+            profile: Some(Expr::UserCall(Box::new(UserCallExpr {
+                name: "GET_PROFILE".into(),
+                args: Box::new([]),
                 return_type: ValueType::Str,
-            }),
+            }))),
             thread: None,
-        },
+        })),
         InstructionArg::Void,
-        InstructionArg::LlmMemAdd {
+        InstructionArg::LlmMemAdd(Box::new(LlmMemAddArg {
             key: string("key"),
             text: string("記憶"),
             importance: Some(Expr::Int(3)),
-        },
-        InstructionArg::LlmMemSearch {
+        })),
+        InstructionArg::LlmMemSearch(Box::new(LlmMemSearchArg {
             query: string("探す"),
             top_k: Some(Expr::Int(5)),
             scope: Some(string("scope")),
-        },
-        InstructionArg::LlmHistoryAdd { thread: string("npc"), role: string("assistant"), text: string("こんにちは") },
-        InstructionArg::LlmHistoryPop { thread: string("npc"), count: Some(Expr::Int(2)) },
-        InstructionArg::LlmHistoryPop { thread: string("npc"), count: None },
-        InstructionArg::LlmHistoryClear { thread: Some(string("npc")) },
-        InstructionArg::LlmHistoryClear { thread: None },
+        })),
+        InstructionArg::LlmHistoryAdd(Box::new(LlmHistoryAddArg {
+            thread: string("npc"),
+            role: string("assistant"),
+            text: string("こんにちは"),
+        })),
+        InstructionArg::LlmHistoryPop(Box::new(LlmHistoryPopArg {
+            thread: string("npc"),
+            count: Some(Expr::Int(2)),
+        })),
+        InstructionArg::LlmHistoryPop(Box::new(LlmHistoryPopArg {
+            thread: string("npc"),
+            count: None,
+        })),
+        InstructionArg::LlmHistoryClear(Box::new(LlmHistoryClearArg {
+            thread: Some(string("npc")),
+        })),
+        InstructionArg::LlmHistoryClear(Box::new(LlmHistoryClearArg { thread: None })),
     ];
     for (node, expected) in nodes.iter().zip(&expected) {
-        assert_eq!(node.arg.as_deref(), Some(expected));
+        assert_eq!(node.arg.get(), Some(expected));
     }
     fixture.assert_no_warnings();
 

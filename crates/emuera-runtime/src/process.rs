@@ -17,18 +17,21 @@ use crate::state::{
     ResolvedRefTarget, SystemStateCode,
 };
 use crate::{exec_ops, system_proc};
-use emuera_core::{Config, DiagnosticSink, RenameMap, EmueraError, ReplaceConfig, ScriptPosition, Sfmt19937};
+use emuera_core::{
+    Config, DiagnosticSink, EmueraError, PositionRef, RenameMap, ReplaceConfig, ScriptPosition,
+    Sfmt19937,
+};
 use emuera_data::{
     ConstantData, GameBase, UserDefCharaArray, UserDefScope, UserDefinedVarDef, UserDefinedVarStorage,
     VariableCode, VariableData,
 };
 use emuera_script::var_eval::{get_var_int, get_var_value, plus_var_int, set_var_int, set_var_str};
 use emuera_script::{
-    CallArgValue, ConvertedCallArgs, EvalContext, EvalEnv, EvalEnvRef, Expr,
-    ErbLoader, ErbLoadOptions, GraphicsCall, HeaderFileLoader, FunctionCode, FunctionLabel, IdentifierDictionary, InstructionArg, InstructionNode, LabelId,
-    LineId, LineKind, ParseContext, Program, RefSource, ResolvedVariable, UserCallArg,
-    UserMethodInvoker, Value, ValueType, VarTarget, VariableRef, build_instruction_arg,
-    convert_call_args,
+    CallArgValue, ConvertedCallArgs, EvalContext, EvalEnv, EvalEnvRef, Expr, ErbLoader,
+    ErbLoadOptions, FunctionCode, FunctionLabel, GraphicsCall, HeaderFileLoader,
+    IdentifierDictionary, InstructionArg, InstructionNode, LabelId, LineId, LineKind, ParseContext,
+    Program, RefSource, ResolvedVariable, UserCallArg, UserCallExpr, UserMethodInvoker, Value,
+    ValueType, VarTarget, VariableRef, VarsRef, build_instruction_arg, convert_call_args,
     eval_case_match, eval_expr, eval_int, eval_str, eval_str_form, parse_expression_str,
 };
 use std::cell::RefCell;
@@ -169,14 +172,6 @@ pub enum StepResult {
 /// `Process.GetValue`: maximum nesting of `#FUNCTION` calls.
 const MAX_METHOD_STACK: usize = 100;
 
-/// Lazily built instruction arguments (`ArgumentParser.SetArgumentTo` at first execution). The
-/// loader only pre-builds flow-control / force-set-arg lines unless `ReduceArgumentOnLoad`.
-/// Lazily built instruction arguments, shared by the whole process: `#FUNCTION` bodies run
-/// through nested `step_env` calls and must hit the same cache (a fresh cache per call re-parsed
-/// every line of the method on every call). `Arc` lets a step drop the cache borrow before
-/// executing, so nested calls can insert.
-pub(crate) type ArgCache = rustc_hash::FxHashMap<LineId, std::sync::Arc<InstructionArg>>;
-
 pub struct Process {
     pub cbg: CbgState,
     anime_start: std::time::Instant,
@@ -189,7 +184,6 @@ pub struct Process {
     pub(crate) next_request_id: u64,
     pub(crate) total_steps: u64,
     pub(crate) quit: bool,
-    pub(crate) arg_cache: ArgCache,
     pub(crate) llm_state: LlmRuntimeState,
 }
 
@@ -208,7 +202,6 @@ impl Process {
             next_request_id: 0,
             total_steps: 0,
             quit: false,
-            arg_cache: ArgCache::default(),
             llm_state: LlmRuntimeState::default(),
         }
     }
@@ -245,7 +238,6 @@ impl Process {
     /// thread: a large variant has millions of lines and freeing them takes most of a second.
     /// The process must not run any more script afterwards.
     pub fn take_program(&mut self) -> Program {
-        self.arg_cache.clear();
         std::mem::take(&mut self.game.program)
     }
 
@@ -400,7 +392,7 @@ impl Process {
             self.state.pending_input_kind = None;
             let mut env = self.exec_env();
             let pos = current_position(&env);
-            apply_script_input(&mut env, kind, resp).map_err(|e| attach_pos(e, pos.as_ref()))?;
+            apply_script_input(&mut env, kind, resp).map_err(|e| attach_pos(e, pos))?;
             let program = env.program;
             env.state.shift_next_line(program);
             return Ok(StepResult::Continue);
@@ -523,7 +515,6 @@ impl Process {
             next_request_id: &mut self.next_request_id,
             llm: &mut self.llm_state,
             in_method: false,
-            arg_cache: &mut self.arg_cache,
         };
         env
     }
@@ -655,7 +646,6 @@ pub(crate) struct ExecEnv<'a> {
     pub next_request_id: &'a mut u64,
     pub llm: &'a mut LlmRuntimeState,
     pub in_method: bool,
-    pub arg_cache: &'a mut ArgCache,
 }
 
 impl ExecEnv<'_> {
@@ -688,7 +678,7 @@ impl ExecEnv<'_> {
 
     pub(crate) fn with_eval_ctx<R>(
         &mut self,
-        position: Option<&ScriptPosition>,
+        position: Option<PositionRef<'_>>,
         f: impl FnOnce(&mut EvalContext<'_>) -> R,
     ) -> R {
         // Private `#DIM` definitions belong to the label currently executing (for event frames the
@@ -723,13 +713,12 @@ impl ExecEnv<'_> {
             next_request_id: &mut *self.next_request_id,
             llm: self.llm,
             llm_queries: llm_queries.as_ref(),
-            arg_cache: &mut *self.arg_cache,
         };
         let mut ctx = EvalContext {
             config: self.config,
             replace: self.replace,
             constant: self.constant,
-            vars: &mut *self.vars,
+            vars: VarsRef::ReadWrite(self.vars),
             rng: &mut *self.rng,
             idents: self.idents,
             diag: &mut *self.diag,
@@ -752,7 +741,7 @@ impl ExecEnv<'_> {
     #[allow(dead_code)] // consumed by Wave 2 exec_ops/chara_ops
     pub(crate) fn eval_with_runtime<R>(
         &mut self,
-        position: Option<&ScriptPosition>,
+        position: Option<PositionRef<'_>>,
         f: impl FnOnce(&mut EvalContext<'_>) -> Result<R, EmueraError>,
     ) -> Result<R, EmueraError> {
         self.with_eval_ctx(position, f)
@@ -829,7 +818,6 @@ pub(crate) struct RuntimeMethodInvoker<'a> {
     pub next_request_id: &'a mut u64,
     pub llm: &'a mut LlmRuntimeState,
     llm_queries: Option<&'a RefCell<LlmQueries>>,
-    arg_cache: &'a mut ArgCache,
 }
 
 impl RuntimeMethodInvoker<'_> {
@@ -855,7 +843,6 @@ impl RuntimeMethodInvoker<'_> {
             next_request_id: &mut *self.next_request_id,
             llm: self.llm,
             in_method: true,
-            arg_cache: &mut *self.arg_cache,
         }
     }
 
@@ -1298,23 +1285,24 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         args: &[Option<UserCallArg>],
         env: &mut EvalEnv<'_>,
     ) -> Result<Value, EmueraError> {
-        let pos = env.position.cloned();
+        let pos = env.position.map(PositionRef::to_owned);
+        let pos_ref = pos.as_ref().map(ScriptPosition::as_ref);
         if self.state.method_stack >= MAX_METHOD_STACK {
             return Err(err_at(
                 "関数の呼び出しスタックが溢れました(無限に再帰呼び出しされていませんか？)",
-                pos.as_ref(),
+                pos_ref,
             ));
         }
         let program = self.program;
         let key = env.idents.norm_func(name);
         let Some(id) = program.resolve_non_event(&key) else {
-            return Err(err_at(format!("式中関数\"@{name}\"が見つかりません"), pos.as_ref()));
+            return Err(err_at(format!("式中関数\"@{name}\"が見つかりません"), pos_ref));
         };
         let label = program.get_label(id);
         let Some(ret_type) = label.method_return_type else {
             return Err(err_at(
                 format!("関数@{}は#FUNCTION(S)が定義されていないため式中で呼び出せません", label.name),
-                pos.as_ref(),
+                pos_ref,
             ));
         };
         if label.is_error {
@@ -1323,14 +1311,14 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
                     .err_message
                     .clone()
                     .unwrap_or_else(|| format!("関数@{}は読込時にエラーがあります", label.name)),
-                pos.as_ref(),
+                pos_ref,
             ));
         }
 
         let llm_queries = self.llm_queries;
         let mut exec = self.exec_env(env);
         let bound =
-            bind_user_call_args(&mut exec, label, args).map_err(|e| attach_pos(e, pos.as_ref()))?;
+            bind_user_call_args(&mut exec, label, args).map_err(|e| attach_pos(e, pos_ref))?;
 
         let saved_min = exec.state.current_min;
         let saved_line = exec.state.current_line();
@@ -1395,9 +1383,9 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         value: Value,
         env: &mut EvalEnv<'_>,
     ) -> Result<(), EmueraError> {
-        let pos = env.position.cloned();
+        let pos = env.position.map(PositionRef::to_owned);
         set_private_impl(self.state, self.program, env, name, indices, value)
-            .map_err(|e| attach_pos(e, pos.as_ref()))
+            .map_err(|e| attach_pos(e, pos.as_ref().map(ScriptPosition::as_ref)))
     }
 
     fn plus_private_var(
@@ -1517,7 +1505,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
 // =====================================================================================
 
 /// Fills in `pos` when the error does not carry a position yet.
-fn attach_pos(e: EmueraError, pos: Option<&ScriptPosition>) -> EmueraError {
+fn attach_pos(e: EmueraError, pos: Option<PositionRef<'_>>) -> EmueraError {
     let Some(pos) = pos else {
         return e;
     };
@@ -1527,21 +1515,21 @@ fn attach_pos(e: EmueraError, pos: Option<&ScriptPosition>) -> EmueraError {
             position: None,
         } => EmueraError::Code {
             message,
-            position: Some(pos.clone()),
+            position: Some(pos.to_owned()),
         },
         EmueraError::Exe {
             message,
             position: None,
         } => EmueraError::Exe {
             message,
-            position: Some(pos.clone()),
+            position: Some(pos.to_owned()),
         },
         EmueraError::NotImpl {
             message,
             position: None,
         } => EmueraError::NotImpl {
             message,
-            position: Some(pos.clone()),
+            position: Some(pos.to_owned()),
         },
         EmueraError::IdentifierNotFound {
             name,
@@ -1550,26 +1538,22 @@ fn attach_pos(e: EmueraError, pos: Option<&ScriptPosition>) -> EmueraError {
         } => EmueraError::IdentifierNotFound {
             name,
             message,
-            position: Some(pos.clone()),
+            position: Some(pos.to_owned()),
         },
         other => other,
     }
 }
 
-fn err_at(message: impl Into<String>, pos: Option<&ScriptPosition>) -> EmueraError {
+fn err_at(message: impl Into<String>, pos: Option<PositionRef<'_>>) -> EmueraError {
     EmueraError::Code {
         message: message.into(),
-        position: pos.cloned(),
+        position: pos.map(PositionRef::to_owned),
     }
 }
 
-fn current_position(env: &ExecEnv<'_>) -> Option<ScriptPosition> {
+fn current_position<'p>(env: &ExecEnv<'p>) -> Option<PositionRef<'p>> {
     let line = env.state.current_line()?;
-    env.program
-        .get_label(line.label)
-        .lines
-        .get(line.index)
-        .map(|l| l.position.clone())
+    line_pos(env.program, line.label, line.index)
 }
 
 fn data_state_code(state: EraDataState) -> i64 {
@@ -1631,16 +1615,14 @@ fn node_at(program: &Program, label: LabelId, index: usize) -> Option<&Instructi
         .and_then(|l| l.as_instruction())
 }
 
-fn line_pos(program: &Program, label: LabelId, index: usize) -> Option<ScriptPosition> {
-    program
-        .get_label(label)
-        .lines
-        .get(index)
-        .map(|l| l.position.clone())
+fn line_pos(program: &Program, label: LabelId, index: usize) -> Option<PositionRef<'_>> {
+    let fl = program.labels.get(label.0)?;
+    let line = fl.lines.get(index)?;
+    Some(PositionRef::new(&fl.position.filename, line.line_no))
 }
 
-fn pos_of(program: &Program, label: LabelId, index: usize) -> ScriptPosition {
-    line_pos(program, label, index).unwrap_or_else(|| ScriptPosition::new("", 0))
+fn pos_of(program: &Program, label: LabelId, index: usize) -> PositionRef<'_> {
+    program.get_label(label).line_pos_ref(index)
 }
 
 /// Original `state.JumpTo(line idx)` + implicit `ShiftNextLine`: resume after line `idx`.
@@ -1663,22 +1645,22 @@ fn missing_link(code: FunctionCode) -> EmueraError {
     ))
 }
 
-fn ev_int(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<i64, EmueraError> {
+fn ev_int(env: &mut ExecEnv<'_>, pos: PositionRef<'_>, e: &Expr) -> Result<i64, EmueraError> {
     env.with_eval_ctx(Some(pos), |ctx| eval_int(e, ctx))
 }
 
-fn ev_str(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<String, EmueraError> {
+fn ev_str(env: &mut ExecEnv<'_>, pos: PositionRef<'_>, e: &Expr) -> Result<String, EmueraError> {
     env.with_eval_ctx(Some(pos), |ctx| eval_str(e, ctx))
 }
 
-fn ev_val(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<Value, EmueraError> {
+fn ev_val(env: &mut ExecEnv<'_>, pos: PositionRef<'_>, e: &Expr) -> Result<Value, EmueraError> {
     env.with_eval_ctx(Some(pos), |ctx| eval_expr(e, ctx))
 }
 
 /// String form of a call / goto target name (`Expr::Str` constant or `%FORM%`).
-fn ev_name(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<String, EmueraError> {
+fn ev_name(env: &mut ExecEnv<'_>, pos: PositionRef<'_>, e: &Expr) -> Result<String, EmueraError> {
     match e {
-        Expr::Str(s) => Ok(s.clone()),
+        Expr::Str(s) => Ok(s.to_string()),
         Expr::StrForm(sf) => env.with_eval_ctx(Some(pos), |ctx| eval_str_form(sf, ctx)),
         other => ev_str(env, pos, other),
     }
@@ -1686,11 +1668,11 @@ fn ev_name(env: &mut ExecEnv<'_>, pos: &ScriptPosition, e: &Expr) -> Result<Stri
 
 fn arg_text(
     env: &mut ExecEnv<'_>,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
     arg: &InstructionArg,
 ) -> Result<String, EmueraError> {
     match arg {
-        InstructionArg::RawStr(s) => Ok(s.clone()),
+        InstructionArg::RawStr(s) => Ok(s.to_string()),
         InstructionArg::StrForm(sf) => {
             env.with_eval_ctx(Some(pos), |ctx| eval_str_form(sf, ctx))
         }
@@ -1702,9 +1684,8 @@ fn arg_text(
 /// `COUNT:0`, the implicit counter of `REPEAT`.
 fn count_var() -> VariableRef {
     VariableRef {
-        name: "COUNT".to_string(),
         target: VarTarget::Builtin(VariableCode::COUNT),
-        args: vec![Expr::Int(0)],
+        args: Box::new([Expr::Int(0)]),
         is_no_arg: false,
         value_type: ValueType::Int,
         is_const: false,
@@ -1736,59 +1717,49 @@ pub(crate) fn step_env(env: &mut ExecEnv<'_>) -> Result<StepResult, EmueraError>
             return Ok(StepResult::Continue);
         }
     };
-    let line = &program.get_label(line_id.label).lines[line_id.index];
+    let fl = program.get_label(line_id.label);
+    let line = &fl.lines[line_id.index];
     // 性能: 位置と関数名は複製せず参照で渡す (毎ステップの確保を避ける)。
-    let pos = &line.position;
+    let pos = PositionRef::new(&fl.position.filename, line.line_no);
     if let Some(frame) = env.state.current_frame() {
         env.console.emit_set_position(Some(pos), &frame.name);
     }
     let result = match &line.kind {
         // `$LABEL` line: nothing to do (`continue` in `runScriptProc`).
-        LineKind::GotoLabel { .. } => shift(env),
-        LineKind::Invalid { message, .. } => Err(EmueraError::code(if message.is_empty() {
+        LineKind::GotoLabel(_) => shift(env),
+        LineKind::Invalid(inv) => Err(EmueraError::code(if inv.message.is_empty() {
             "読込に失敗した行が実行されました。エラーの詳細は読込時の警告を参照してください。"
                 .to_string()
         } else {
-            message.clone()
+            inv.message.to_string()
         })),
-        LineKind::Instruction(node) => match instruction_arg(env, line_id, node, pos) {
-            Ok(ArgRef::Node(arg)) => exec_instruction(env, line_id, node, arg, pos),
-            Ok(ArgRef::Cached(arg)) => exec_instruction(env, line_id, node, &arg, pos),
+        LineKind::Instruction(node) => match instruction_arg(env, node, pos) {
+            Ok(arg) => exec_instruction(env, line_id, node, arg, pos),
             Err(e) => Err(e),
         },
     };
     result.map_err(|e| attach_pos(e, Some(pos)))
 }
 
-/// An instruction argument: pre-built on the node, or shared from the process [`ArgCache`].
-enum ArgRef<'n> {
-    Node(&'n InstructionArg),
-    Cached(std::sync::Arc<InstructionArg>),
-}
-
-/// The parsed argument of `node`, building (and caching) it on first execution.
+/// The parsed argument of `node`, building (and caching on the node) on first execution.
 fn instruction_arg<'n>(
     env: &mut ExecEnv<'_>,
-    line_id: LineId,
     node: &'n InstructionNode,
-    pos: &ScriptPosition,
-) -> Result<ArgRef<'n>, EmueraError> {
-    const VOID: &InstructionArg = &InstructionArg::Void;
-    if let Some(arg) = &node.arg {
-        return Ok(ArgRef::Node(arg));
+    pos: PositionRef<'_>,
+) -> Result<&'n InstructionArg, EmueraError> {
+    static VOID: InstructionArg = InstructionArg::Void;
+    if let Some(arg) = node.arg.get() {
+        return Ok(arg);
     }
     if node.is_error || (node.code.is_debug() && !env.debug_mode) {
-        return Ok(ArgRef::Node(VOID));
-    }
-    if let Some(arg) = env.arg_cache.get(&line_id) {
-        return Ok(ArgRef::Cached(arg.clone()));
+        return Ok(&VOID);
     }
     let debug_mode = env.debug_mode;
-    let built = std::sync::Arc::new(env.with_eval_ctx(Some(pos), |ctx| {
-        build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
-    })?);
-    env.arg_cache.insert(line_id, built.clone());
-    Ok(ArgRef::Cached(built))
+    node.arg.get_or_try_init(|| {
+        env.with_eval_ctx(Some(pos), |ctx| {
+            build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
+        })
+    })
 }
 
 /// Falling off the end of a function (`NullLine` / next `FunctionLabelLine`).
@@ -1864,14 +1835,18 @@ fn exec_instruction(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     use FunctionCode as C;
     if node.is_error {
-        return Err(EmueraError::code(node.err_message.clone().unwrap_or_else(|| {
-            "読込に失敗した行が実行されました。エラーの詳細は読込時の警告を参照してください。"
-                .to_string()
-        })));
+        return Err(EmueraError::code(
+            node.err_message()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    "読込に失敗した行が実行されました。エラーの詳細は読込時の警告を参照してください。"
+                        .to_string()
+                }),
+        ));
     }
     let code = node.code;
     if code.is_debug() && !env.debug_mode {
@@ -1891,7 +1866,7 @@ fn exec_instruction(
         C::IF => exec_if(env, line_id, node),
         C::ELSEIF | C::ELSE | C::CASE | C::CASEELSE | C::CATCH => {
             // Reached by falling out of the previous branch: leave the block.
-            let end = node.jump_to_end.ok_or_else(|| missing_link(code))?;
+            let end = node.jump_to_end().ok_or_else(|| missing_link(code))?;
             continue_after(env, label, end);
             Ok(StepResult::Continue)
         }
@@ -1914,7 +1889,7 @@ fn exec_instruction(
                 return shift(env);
             }
             let len = env.program.get_label(label).lines.len();
-            match node.jump_to_line {
+            match node.jump_to_line() {
                 Some(target) if target < len => env.state.jump_to(LineId {
                     label,
                     index: target,
@@ -1932,7 +1907,7 @@ fn exec_instruction(
         C::REPEAT | C::FOR => exec_loop_head(env, line_id, node, arg, pos),
         C::REND | C::NEXT => exec_loop_tail(env, line_id, node, pos),
         C::WHILE => {
-            let close = node.jump_to_line.ok_or_else(|| missing_link(code))?;
+            let close = node.jump_to_line().ok_or_else(|| missing_link(code))?;
             let InstructionArg::Int(e) = arg else {
                 return Err(missing_link(code));
             };
@@ -1944,7 +1919,7 @@ fn exec_instruction(
             }
         }
         C::WEND => {
-            let head = node.jump_to_line.ok_or_else(|| missing_link(code))?;
+            let head = node.jump_to_line().ok_or_else(|| missing_link(code))?;
             if loop_head_cond(env, label, head)? {
                 continue_after(env, label, head);
                 Ok(StepResult::Continue)
@@ -1953,7 +1928,7 @@ fn exec_instruction(
             }
         }
         C::LOOP => {
-            let head = node.jump_to_line.ok_or_else(|| missing_link(code))?;
+            let head = node.jump_to_line().ok_or_else(|| missing_link(code))?;
             let InstructionArg::Int(e) = arg else {
                 return Err(missing_link(code));
             };
@@ -2081,9 +2056,9 @@ fn exec_instruction(
                 return shift(env);
             }
             let req = match (code, arg) {
-                (C::TWAIT, InstructionArg::TWait { time, force }) => {
-                    let t = ev_int(env, pos, time)?;
-                    let f = ev_int(env, pos, force)?;
+                (C::TWAIT, InstructionArg::TWait(tw)) => {
+                    let t = ev_int(env, pos, &tw.time)?;
+                    let f = ev_int(env, pos, &tw.force)?;
                     let mut req = env.new_request(if f != 0 {
                         InputType::Void
                     } else {
@@ -2180,7 +2155,7 @@ fn exec_instruction(
         }
         C::THROW => {
             let msg = arg_text(env, pos, arg)?;
-            Err(EmueraError::code_at(msg, pos.clone()))
+            Err(EmueraError::code_at(msg, pos.to_owned()))
         }
         C::SAVEGAME | C::LOADGAME => {
             if !env.state.system_state().can_save() {
@@ -2205,10 +2180,10 @@ fn exec_instruction(
             Ok(StepResult::Continue)
         }
         C::SAVEDATA => {
-            let InstructionArg::SaveData { slot, desc } = arg else {
+            let InstructionArg::SaveData(sd) = arg else {
                 return Err(missing_link(code));
             };
-            let slot = ev_int(env, pos, slot)?;
+            let slot = ev_int(env, pos, &sd.slot)?;
             if slot < 0 {
                 return Err(EmueraError::code(format!(
                     "SAVEDATAの引数に負の値({slot})が指定されました"
@@ -2219,7 +2194,7 @@ fn exec_instruction(
                     "SAVEDATAの引数({slot})が大きすぎます"
                 )));
             }
-            let desc = ev_str(env, pos, desc)?;
+            let desc = ev_str(env, pos, &sd.desc)?;
             if desc.contains('\n') {
                 return Err(EmueraError::code(
                     "SAVEDATAのセーブテキストに改行文字が与えられました（セーブデータが破損するため改行文字は使えません）",
@@ -2315,19 +2290,14 @@ fn exec_instruction(
             shift(env)
         }
         C::SAVECHARA => {
-            let InstructionArg::SaveChara {
-                filename,
-                desc,
-                charas,
-            } = arg
-            else {
+            let InstructionArg::SaveChara(sc) = arg else {
                 return Err(missing_link(code));
             };
-            let file = ev_str(env, pos, filename)?;
-            let desc = ev_str(env, pos, desc)?;
+            let file = ev_str(env, pos, &sc.filename)?;
+            let desc = ev_str(env, pos, &sc.desc)?;
             let chara_num = env.vars.characters.len() as i64;
-            let mut list: Vec<usize> = Vec::with_capacity(charas.len());
-            for (i, e) in charas.iter().enumerate() {
+            let mut list: Vec<usize> = Vec::with_capacity(sc.charas.len());
+            for (i, e) in sc.charas.iter().enumerate() {
                 let v = to_u32_arg(ev_int(env, pos, e)?, "SAVECHARA", i + 3)?;
                 if v >= chara_num {
                     return Err(EmueraError::code(format!(
@@ -2375,7 +2345,7 @@ fn exec_instruction(
             shift(env)
         }
         C::NOSKIP => {
-            if node.jump_to_end.is_none() {
+            if node.jump_to_end().is_none() {
                 return Err(EmueraError::code("対応するENDNOSKIPのないNOSKIPです"));
             }
             env.state.noskip_depth += 1;
@@ -2512,7 +2482,7 @@ fn to_u32_arg(value: i64, func: &str, argnum: usize) -> Result<i64, EmueraError>
 /// Parses one `RETURNFORM` item: a plain integer, or an integer expression.
 fn parse_int_text(
     env: &mut ExecEnv<'_>,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
     text: &str,
 ) -> Result<i64, EmueraError> {
     if let Ok(v) = text.parse::<i64>() {
@@ -2526,7 +2496,7 @@ fn parse_int_text(
                 idents: ctx.idents,
                 diag: &mut *ctx.diag,
                 allow_private_vars: ctx.private_var_defs,
-                position: ctx.position.cloned(),
+                position: ctx.position.map(PositionRef::to_owned),
             };
             parse_expression_str(text, &mut pctx)?
         };
@@ -2567,18 +2537,20 @@ fn exec_if(
                 let pos = pos_of(program, label, idx);
                 if cur.is_error {
                     return Err(EmueraError::code_at(
-                        cur.err_message.clone().unwrap_or_default(),
-                        pos,
+                        cur.err_message().unwrap_or_default(),
+                        pos.to_owned(),
                     ));
                 }
-                let Some(InstructionArg::Int(e)) = cur.arg.as_deref() else {
+                let InstructionArg::Int(e) =
+                    instruction_arg(env, cur, pos).map_err(|err| attach_pos(err, Some(pos)))?
+                else {
                     return Err(missing_link(cur.code));
                 };
-                if ev_int(env, &pos, e).map_err(|err| attach_pos(err, Some(&pos)))? != 0 {
+                if ev_int(env, pos, e).map_err(|err| attach_pos(err, Some(pos)))? != 0 {
                     continue_after(env, label, idx);
                     return Ok(StepResult::Continue);
                 }
-                let next = cur.jump_to_line.ok_or_else(|| missing_link(cur.code))?;
+                let next = cur.jump_to_line().ok_or_else(|| missing_link(cur.code))?;
                 idx = next;
                 cur = node_at(program, label, next).ok_or_else(|| missing_link(FunctionCode::IF))?;
             }
@@ -2596,7 +2568,7 @@ fn exec_select_case(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
     let label = line_id.label;
@@ -2604,7 +2576,8 @@ fn exec_select_case(
         return Err(missing_link(FunctionCode::SELECTCASE));
     };
     let value = ev_val(env, pos, sel)?;
-    for &case_idx in &node.case_jumps {
+    for &case_idx in node.case_jumps() {
+        let case_idx = case_idx as usize;
         let Some(case_node) = node_at(program, label, case_idx) else {
             continue;
         };
@@ -2613,11 +2586,13 @@ fn exec_select_case(
         }
         match case_node.code {
             FunctionCode::CASE => {
-                let Some(InstructionArg::Case(cases)) = case_node.arg.as_deref() else {
+                let case_pos = line_pos(program, label, case_idx).unwrap_or(pos);
+                let InstructionArg::Case(cases) =
+                    instruction_arg(env, case_node, case_pos).map_err(|e| attach_pos(e, Some(case_pos)))?
+                else {
                     continue;
                 };
-                let case_pos = line_pos(program, label, case_idx).unwrap_or_else(|| pos.clone());
-                let matched = env.with_eval_ctx(Some(&case_pos), |ctx| {
+                let matched = env.with_eval_ctx(Some(case_pos), |ctx| {
                     for c in cases {
                         if eval_case_match(&value, c, ctx)? {
                             return Ok(true);
@@ -2625,7 +2600,7 @@ fn exec_select_case(
                     }
                     Ok::<bool, EmueraError>(false)
                 });
-                if matched.map_err(|e| attach_pos(e, Some(&case_pos)))? {
+                if matched.map_err(|e| attach_pos(e, Some(case_pos)))? {
                     continue_after(env, label, case_idx);
                     return Ok(StepResult::Continue);
                 }
@@ -2637,7 +2612,7 @@ fn exec_select_case(
             }
         }
     }
-    match node.jump_to_end {
+    match node.jump_to_end() {
         Some(end) => continue_after(env, label, end),
         None => return Err(missing_link(FunctionCode::SELECTCASE)),
     }
@@ -2651,17 +2626,12 @@ fn exec_loop_head(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     let label = line_id.label;
-    let close = node.jump_to_line.ok_or_else(|| missing_link(node.code))?;
+    let close = node.jump_to_line().ok_or_else(|| missing_link(node.code))?;
     let (var, start_e, end_e, step_e) = match arg {
-        InstructionArg::For {
-            var,
-            start,
-            end,
-            step,
-        } => (var.clone(), Some(start), end, step.as_ref()),
+        InstructionArg::For(f) => (f.var.clone(), Some(&f.start), &f.end, f.step.as_ref()),
         InstructionArg::Int(end) => {
             if node.code == FunctionCode::REPEAT && env.idents.is_forbidden_var(VariableCode::COUNT) {
                 return Err(EmueraError::code(
@@ -2716,7 +2686,7 @@ fn exec_loop_head(
 fn advance_loop(
     env: &mut ExecEnv<'_>,
     head: usize,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<Option<bool>, EmueraError> {
     // NEXT/REND は毎周回ここを通る。ループ変数は Arc で共有しているので、状態を取り出さずに
     // 参照だけ複製して評価し、カウンタをその場で更新する。
@@ -2746,9 +2716,9 @@ fn exec_loop_tail(
     env: &mut ExecEnv<'_>,
     line_id: LineId,
     node: &InstructionNode,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
-    let head = node.jump_to_line.ok_or_else(|| missing_link(node.code))?;
+    let head = node.jump_to_line().ok_or_else(|| missing_link(node.code))?;
     match advance_loop(env, head, pos)? {
         Some(true) => {
             continue_after(env, line_id.label, head);
@@ -2761,24 +2731,24 @@ fn exec_loop_tail(
 fn loop_head_cond(env: &mut ExecEnv<'_>, label: LabelId, head: usize) -> Result<bool, EmueraError> {
     let program = env.program;
     let head_node = node_at(program, label, head).ok_or_else(|| missing_link(FunctionCode::WHILE))?;
-    let Some(InstructionArg::Int(e)) = head_node.arg.as_deref() else {
+    let pos = pos_of(program, label, head);
+    let InstructionArg::Int(e) = instruction_arg(env, head_node, pos)? else {
         return Err(missing_link(head_node.code));
     };
-    let pos = pos_of(program, label, head);
-    Ok(ev_int(env, &pos, e)? != 0)
+    Ok(ev_int(env, pos, e)? != 0)
 }
 
 fn exec_break(
     env: &mut ExecEnv<'_>,
     line_id: LineId,
     node: &InstructionNode,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
     let label = line_id.label;
-    let close = node.jump_to_line.ok_or_else(|| missing_link(node.code))?;
+    let close = node.jump_to_line().ok_or_else(|| missing_link(node.code))?;
     let head = node_at(program, label, close)
-        .and_then(|n| n.jump_to_line)
+        .and_then(|n| n.jump_to_line())
         .ok_or_else(|| missing_link(node.code))?;
     let head_code = node_at(program, label, head).map(|n| n.code);
     if matches!(head_code, Some(FunctionCode::REPEAT | FunctionCode::FOR)) {
@@ -2803,13 +2773,13 @@ fn exec_continue(
     env: &mut ExecEnv<'_>,
     line_id: LineId,
     node: &InstructionNode,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
     let label = line_id.label;
-    let close = node.jump_to_line.ok_or_else(|| missing_link(node.code))?;
+    let close = node.jump_to_line().ok_or_else(|| missing_link(node.code))?;
     let head = node_at(program, label, close)
-        .and_then(|n| n.jump_to_line)
+        .and_then(|n| n.jump_to_line())
         .ok_or_else(|| missing_link(node.code))?;
     let head_code = node_at(program, label, head)
         .map(|n| n.code)
@@ -2823,14 +2793,14 @@ fn exec_continue(
             let loop_node = node_at(program, label, close).ok_or_else(|| missing_link(node.code))?;
             if loop_node.is_error {
                 return Err(EmueraError::code(
-                    loop_node.err_message.clone().unwrap_or_default(),
+                    loop_node.err_message().unwrap_or_default(),
                 ));
             }
-            let Some(InstructionArg::Int(e)) = loop_node.arg.as_deref() else {
+            let lpos = line_pos(program, label, close).unwrap_or(pos);
+            let InstructionArg::Int(e) = instruction_arg(env, loop_node, lpos)? else {
                 return Err(missing_link(FunctionCode::LOOP));
             };
-            let lpos = line_pos(program, label, close).unwrap_or_else(|| pos.clone());
-            ev_int(env, &lpos, e)? != 0
+            ev_int(env, lpos, e)? != 0
         }
         _ => return Err(EmueraError::exe("異常なCONTINUE")),
     };
@@ -2857,16 +2827,16 @@ enum BoundArg {
 /// Evaluates `CALL` arguments (already converted against the formal parameters) in the caller.
 fn bind_converted(
     env: &mut ExecEnv<'_>,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
     conv: &ConvertedCallArgs,
 ) -> Result<Vec<BoundArg>, EmueraError> {
-    let mut out = Vec::with_capacity(conv.bindings.len());
-    for b in &conv.bindings {
-        out.push(match &b.value {
+    let mut out = Vec::with_capacity(conv.values.len());
+    for val in &conv.values {
+        out.push(match val {
             CallArgValue::Expr(e) => BoundArg::Val(ev_val(env, pos, e)?),
             CallArgValue::AutoToStr(e) => BoundArg::Val(Value::Str(ev_int(env, pos, e)?.to_string())),
             CallArgValue::DefaultInt(v) => BoundArg::Val(Value::Int(*v)),
-            CallArgValue::DefaultStr(s) => BoundArg::Val(Value::Str(s.clone())),
+            CallArgValue::DefaultStr(s) => BoundArg::Val(Value::Str(s.to_string())),
             CallArgValue::RefVar(v) => BoundArg::Ref(env.resolve_var_ref_target(v)?),
         });
     }
@@ -2986,7 +2956,7 @@ fn enter_frame(
     if values.is_empty() {
         return Ok(());
     }
-    let pos = &label.position;
+    let pos = label.position.as_ref();
     for (i, v) in values {
         let var = &label.params[i].var;
         env.with_eval_ctx(Some(pos), |ctx| match (var.value_type, v) {
@@ -3127,11 +3097,11 @@ fn is_jump_code(code: FunctionCode) -> bool {
 
 /// `TRYC*` failure target: the `CATCH` line of the block (resume after it), else `ENDCATCH`.
 fn catch_target(program: &Program, label: LabelId, open: usize, node: &InstructionNode) -> Option<usize> {
-    let end = node.jump_to_end?;
+    let end = node.jump_to_end()?;
     for i in open + 1..end {
         if let Some(n) = node_at(program, label, i)
             && n.code == FunctionCode::CATCH
-            && n.jump_to_end == Some(end)
+            && n.jump_to_end() == Some(end)
         {
             return Some(i);
         }
@@ -3168,11 +3138,11 @@ fn resolve_call_target(
     key: &str,
 ) -> Result<Option<CallTarget>, EmueraError> {
     if let Some(n) = node {
-        if let Some(id) = n.jump_to_label {
+        if let Some(id) = n.jump_to_label() {
             return Ok(Some(CallTarget::Label(id)));
         }
-        if let Some(ev) = &n.jump_to_event {
-            return Ok(Some(CallTarget::Event(ev.clone())));
+        if let Some(ev) = n.jump_to_event() {
+            return Ok(Some(CallTarget::Event(ev.to_owned())));
         }
     }
     if let Some(id) = env.program.resolve_non_event(key) {
@@ -3193,7 +3163,7 @@ fn resolve_call_target(
 #[allow(clippy::too_many_arguments)]
 fn enter_call_target(
     env: &mut ExecEnv<'_>,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
     target: CallTarget,
     fname: &str,
     args: &[Option<Expr>],
@@ -3247,17 +3217,14 @@ fn exec_call(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
-    let InstructionArg::Call {
-        name,
-        args,
-        converted,
-        ..
-    } = arg
-    else {
+    let InstructionArg::Call(call_arg) = arg else {
         return Err(missing_link(node.code));
     };
+    let name = &call_arg.name;
+    let args = &call_arg.args;
+    let converted = &call_arg.converted;
     let fname = ev_name(env, pos, name)?;
     let key = env.idents.norm_func(&fname);
     let is_const = matches!(name, Expr::Str(_));
@@ -3294,7 +3261,7 @@ fn exec_try_call_list(
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
     let label = line_id.label;
-    let end = node.jump_to_end.ok_or_else(|| missing_link(node.code))?;
+    let end = node.jump_to_end().ok_or_else(|| missing_link(node.code))?;
     let is_jump = is_jump_code(node.code);
     for i in line_id.index + 1..end {
         let Some(item) = node_at(program, label, i) else {
@@ -3303,26 +3270,23 @@ fn exec_try_call_list(
         if item.code != FunctionCode::FUNC || item.is_error {
             continue;
         }
-        let Some(InstructionArg::Call {
-            name,
-            args,
-            converted,
-            ..
-        }) = item.arg.as_deref()
+        let ipos = pos_of(program, label, i);
+        let InstructionArg::Call(call_arg) =
+            instruction_arg(env, item, ipos).map_err(|e| attach_pos(e, Some(ipos)))?
         else {
             continue;
         };
-        let ipos = pos_of(program, label, i);
-        let fname = ev_name(env, &ipos, name)?;
+        let fname = ev_name(env, ipos, &call_arg.name)?;
         let key = env.idents.norm_func(&fname);
-        let Some(id) = (match item.jump_to_label {
-            Some(id) if converted.is_some() => Some(id),
+        let item_jump = item.jump_to_label();
+        let Some(id) = (match item_jump {
+            Some(id) if call_arg.converted.is_some() => Some(id),
             _ => program.resolve_non_event(&key),
         }) else {
             continue;
         };
-        let conv = if item.jump_to_label == Some(id) {
-            converted.as_ref()
+        let conv = if item_jump == Some(id) {
+            call_arg.converted.as_ref()
         } else {
             None
         };
@@ -3330,15 +3294,15 @@ fn exec_try_call_list(
         let ret = LineId { label, index: end };
         enter_call_target(
             env,
-            &ipos,
+            ipos,
             CallTarget::Label(id),
             &fname,
-            args,
+            &call_arg.args,
             conv,
             ret,
             is_jump,
         )
-        .map_err(|e| attach_pos(e, Some(&ipos)))?;
+        .map_err(|e| attach_pos(e, Some(ipos)))?;
         return Ok(StepResult::Continue);
     }
     continue_after(env, label, end);
@@ -3360,12 +3324,26 @@ fn exec_goto(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     let label = line_id.label;
+    if let Some(target) = node.jump_to_line()
+        && !env
+            .program
+            .get_label(label)
+            .lines
+            .get(target)
+            .is_some_and(|l| l.is_error())
+    {
+        env.state.jump_to(LineId {
+            label,
+            index: target,
+        });
+        return Ok(StepResult::Continue);
+    }
     let name_expr = match arg {
         InstructionArg::Goto { label, .. } => label,
-        InstructionArg::Call { name, .. } => name,
+        InstructionArg::Call(c) => &c.name,
         _ => return Err(missing_link(node.code)),
     };
     let lname = ev_name(env, pos, name_expr)?;
@@ -3402,7 +3380,7 @@ fn exec_try_goto_list(
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
     let label = line_id.label;
-    let end = node.jump_to_end.ok_or_else(|| missing_link(node.code))?;
+    let end = node.jump_to_end().ok_or_else(|| missing_link(node.code))?;
     for i in line_id.index + 1..end {
         let Some(item) = node_at(program, label, i) else {
             continue;
@@ -3410,11 +3388,13 @@ fn exec_try_goto_list(
         if item.code != FunctionCode::FUNC || item.is_error {
             continue;
         }
-        let Some(InstructionArg::Call { name, .. }) = item.arg.as_deref() else {
+        let ipos = pos_of(program, label, i);
+        let InstructionArg::Call(call_arg) =
+            instruction_arg(env, item, ipos).map_err(|e| attach_pos(e, Some(ipos)))?
+        else {
             continue;
         };
-        let ipos = pos_of(program, label, i);
-        let lname = ev_name(env, &ipos, name)?;
+        let lname = ev_name(env, ipos, &call_arg.name)?;
         if let Some(target) = find_goto_label(env, label, &lname) {
             env.state.jump_to(LineId {
                 label,
@@ -3435,12 +3415,12 @@ fn exec_call_event(
 ) -> Result<StepResult, EmueraError> {
     let program = env.program;
     let sub_name = match arg {
-        InstructionArg::CallEvent { sub_name } => sub_name.clone(),
+        InstructionArg::CallEvent { sub_name } => sub_name.to_string(),
         _ => return Err(missing_link(node.code)),
     };
     let key = node
-        .jump_to_event
-        .clone()
+        .jump_to_event()
+        .map(str::to_owned)
         .unwrap_or_else(|| env.idents.norm_func(&sub_name));
     let Some(bucket) = program.event_bucket(&key) else {
         if let Some(id) = program.resolve_non_event(&key) {
@@ -3468,13 +3448,13 @@ fn exec_call_event(
 fn exec_callf(
     env: &mut ExecEnv<'_>,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
     try_call: bool,
 ) -> Result<StepResult, EmueraError> {
-    let InstructionArg::Call { name, args, .. } = arg else {
+    let InstructionArg::Call(call_arg) = arg else {
         return Err(missing_link(FunctionCode::CALLF));
     };
-    let fname = ev_name(env, pos, name)?;
+    let fname = ev_name(env, pos, &call_arg.name)?;
     let key = env.idents.norm_func(&fname);
     let user_ret = env
         .program
@@ -3482,17 +3462,16 @@ fn exec_callf(
         .and_then(|id| env.program.get_label(id).method_return_type)
         .or_else(|| env.idents.get_user_method_type(&fname));
     let expr = if let Some(return_type) = user_ret {
-        Expr::UserCall {
-            name: fname.clone(),
-            args: args.clone(),
+        Expr::UserCall(Box::new(UserCallExpr {
+            name: fname.clone().into_boxed_str(),
+            args: call_arg.args.clone(),
             return_type,
-        }
+        }))
     } else if let Some(id) = env.idents.get_builtin_method(&fname) {
-        emuera_script::methods::check_builtin_args(id, &fname, args, env.idents)?;
+        emuera_script::methods::check_builtin_args(id, &fname, &call_arg.args, env.idents)?;
         Expr::BuiltinCall {
             id,
-            name: fname.clone(),
-            args: args.clone(),
+            args: call_arg.args.clone(),
             return_type: id.return_type(),
         }
     } else if try_call {
@@ -3551,14 +3530,12 @@ fn data_line_texts(
         let node = node_at(program, label, li).ok_or_else(|| missing_link(FunctionCode::DATA))?;
         if node.is_error {
             return Err(EmueraError::code_at(
-                node.err_message.clone().unwrap_or_default(),
-                pos,
+                node.err_message().unwrap_or_default(),
+                pos.to_owned(),
             ));
         }
-        let text = match &node.arg {
-            Some(a) => arg_text(env, &pos, a).map_err(|e| attach_pos(e, Some(&pos)))?,
-            None => String::new(),
-        };
+        let arg = instruction_arg(env, node, pos).map_err(|e| attach_pos(e, Some(pos)))?;
+        let text = arg_text(env, pos, arg).map_err(|e| attach_pos(e, Some(pos)))?;
         out.push(text);
     }
     Ok(out)
@@ -3569,11 +3546,11 @@ fn exec_print_data(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     use FunctionCode as C;
     let label = line_id.label;
-    let end = node.jump_to_end.ok_or_else(|| missing_link(node.code))?;
+    let end = node.jump_to_end().ok_or_else(|| missing_link(node.code))?;
     if env.state.skip_print() {
         continue_after(env, label, end);
         return Ok(StepResult::Continue);
@@ -3626,10 +3603,10 @@ fn exec_str_data(
     line_id: LineId,
     node: &InstructionNode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     let label = line_id.label;
-    let end = node.jump_to_end.ok_or_else(|| missing_link(node.code))?;
+    let end = node.jump_to_end().ok_or_else(|| missing_link(node.code))?;
     let choices = collect_data_choices(env.program, label, line_id.index, end);
     if choices.is_empty() {
         continue_after(env, label, end);
@@ -3652,22 +3629,22 @@ fn exec_str_data(
 fn exec_ref(
     env: &mut ExecEnv<'_>,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
-    let InstructionArg::Ref { dst, src } = arg else {
+    let InstructionArg::Ref(r) = arg else {
         return Err(missing_link(FunctionCode::REF));
     };
-    let VarTarget::UserPrivate(dst_name) = &dst.target else {
+    let VarTarget::UserPrivate(dst_name) = &r.dst.target else {
         return Err(EmueraError::code(format!(
             "REFの第1引数{}は参照型変数(REF)でなければなりません",
-            dst.name
+            r.dst.name()
         )));
     };
-    let target = match src {
+    let target = match &r.src {
         RefSource::Var(v) => Some(env.resolve_var_ref_target(v)?),
         RefSource::Name(e) => {
             let name = ev_str(env, pos, e)?;
-            resolve_ref_by_name(env, name.trim(), dst)
+            resolve_ref_by_name(env, name.trim(), &r.dst)
         }
     };
     let ok = target.is_some();
@@ -3802,7 +3779,7 @@ pub(crate) fn store_mouse_input(vars: &mut VariableData, mouse_button: i64, modi
     }
 }
 
-fn input_flag(env: &mut ExecEnv<'_>, pos: &ScriptPosition, expr: Option<&Expr>) -> Result<bool, EmueraError> {
+fn input_flag(env: &mut ExecEnv<'_>, pos: PositionRef<'_>, expr: Option<&Expr>) -> Result<bool, EmueraError> {
     Ok(expr.map(|expr| ev_int(env, pos, expr)).transpose()?.unwrap_or(0) != 0)
 }
 
@@ -3810,7 +3787,7 @@ fn exec_input(
     env: &mut ExecEnv<'_>,
     code: FunctionCode,
     arg: &InstructionArg,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> Result<StepResult, EmueraError> {
     use FunctionCode as C;
     if input_skip_check(env)? {
@@ -3821,15 +3798,15 @@ fn exec_input(
         return env.request_script_input(req, PendingScriptInput::InputAny);
     }
     let button = matches!(code, C::BINPUT | C::BINPUTS | C::ONEBINPUT | C::ONEBINPUTS);
-    if let InstructionArg::Input { default_val, mouse, can_skip, is_str } = arg {
+    if let InstructionArg::Input(inp) = arg {
         if button && let ExecConsole::Runtime(console) = &mut env.console {
             console.flush_pending_line();
         }
-        let mouse = input_flag(env, pos, mouse.as_ref())?;
-        let skip = input_flag(env, pos, can_skip.as_ref())? && env.console.messkip();
+        let mouse = input_flag(env, pos, inp.mouse.as_ref())?;
+        let skip = input_flag(env, pos, inp.can_skip.as_ref())? && env.console.messkip();
         let one = matches!(code, C::ONEINPUT | C::ONEINPUTS | C::ONEBINPUT | C::ONEBINPUTS);
-        let default = default_val.as_ref().map(|expr| {
-            if *is_str {
+        let default = inp.default_val.as_ref().map(|expr| {
+            if inp.is_str {
                 let value = ev_str(env, pos, expr)?;
                 Ok::<_, EmueraError>(Value::Str(if one { value.chars().take(1).collect() } else { value }))
             } else {
@@ -3838,7 +3815,7 @@ fn exec_input(
             }
         }).transpose()?;
         let no_buttons = button && !skip && match &env.console {
-            ExecConsole::Runtime(console) => !console.has_active_button(!*is_str),
+            ExecConsole::Runtime(console) => !console.has_active_button(!inp.is_str),
             ExecConsole::Query(_) => true,
         };
         if skip || no_buttons {
@@ -3848,7 +3825,7 @@ fn exec_input(
                     "{}: {}", code.canonical_name(),
                     if skip { "スキップするにはデフォルト値が必要です" } else { "選択可能なボタンが存在しません" }
                 ))),
-                None if *is_str => Value::Str(String::new()),
+                None if inp.is_str => Value::Str(String::new()),
                 None => Value::Int(0),
             };
             if skip && mouse {
@@ -3859,7 +3836,7 @@ fn exec_input(
             }
             return shift(env);
         }
-        let (input_type, kind) = match (button, is_str) {
+        let (input_type, kind) = match (button, inp.is_str) {
             (true, true) => (InputType::StrButton, PendingScriptInput::BInputStr { mouse }),
             (true, false) => (InputType::IntButton, PendingScriptInput::BInputInt { mouse }),
             (false, true) => (InputType::StrValue, PendingScriptInput::InputStr { mouse }),
@@ -3884,27 +3861,19 @@ fn exec_input(
     match (code, arg) {
         (
             C::TINPUT | C::TONEINPUT | C::TINPUTS | C::TONEINPUTS,
-            InstructionArg::TInput {
-                timeout,
-                default_val,
-                disp_time,
-                timeout_msg,
-                is_str,
-                mouse,
-                can_skip,
-            },
+            InstructionArg::TInput(t),
         ) => {
             let one = matches!(code, C::TONEINPUT | C::TONEINPUTS);
-            let mouse = input_flag(env, pos, mouse.as_ref())?;
-            let skip = input_flag(env, pos, can_skip.as_ref())? && env.console.messkip();
-            let time = ev_int(env, pos, timeout)?;
-            let disp = ev_int(env, pos, disp_time)?;
-            let msg = match timeout_msg {
+            let mouse = input_flag(env, pos, t.mouse.as_ref())?;
+            let skip = input_flag(env, pos, t.can_skip.as_ref())? && env.console.messkip();
+            let time = ev_int(env, pos, &t.timeout)?;
+            let disp = ev_int(env, pos, &t.disp_time)?;
+            let msg = match &t.timeout_msg {
                 Some(e) => ev_str(env, pos, e)?,
                 None => env.replace.timeup_label.clone(),
             };
-            if *is_str {
-                let mut def = ev_str(env, pos, default_val)?;
+            if t.is_str {
+                let mut def = ev_str(env, pos, &t.default_val)?;
                 if one {
                     def = def.chars().take(1).collect();
                 }
@@ -3929,7 +3898,7 @@ fn exec_input(
                     },
                 )
             } else {
-                let mut def = ev_int(env, pos, default_val)?;
+                let mut def = ev_int(env, pos, &t.default_val)?;
                 if one {
                     def = def.unsigned_abs().min(i64::MAX as u64) as i64;
                     if def >= 10 {
@@ -4253,7 +4222,7 @@ fn resolve_ref_core(
         },
         VarTarget::Local { code, sub_key } => {
             let key = match sub_key {
-                Some(k) if !k.is_empty() => k.clone(),
+                Some(k) if !k.is_empty() => k.to_string(),
                 _ => state
                     .current_frame()
                     .map(|f| f.local_key.clone())
@@ -4266,10 +4235,10 @@ fn resolve_ref_core(
             };
             ResolvedRefTarget::Local { code: *code, key }
         }
-        VarTarget::UserGlobal(name) => ResolvedRefTarget::UserGlobal { name: name.clone() },
+        VarTarget::UserGlobal(name) => ResolvedRefTarget::UserGlobal { name: name.to_string() },
         VarTarget::UserChara { name, slot } => ResolvedRefTarget::UserChara {
-            name: name.clone(),
-            slot: *slot,
+            name: name.to_string(),
+            slot: *slot as usize,
             chara: const_chara().unwrap_or(usize::MAX),
         },
         VarTarget::UserPrivate(name) => {
@@ -4947,8 +4916,8 @@ mod phase7_tests {
             ScriptPosition::new("test.erb", 1), 0, false, false,
         );
         label.lines.push(emuera_script::LogicalLine {
-            position: ScriptPosition::new("test.erb", 2),
-            kind: LineKind::Instruction(Box::new(InstructionNode::new(FunctionCode::WAIT, ""))),
+            line_no: 2,
+            kind: LineKind::Instruction(InstructionNode::new(FunctionCode::WAIT, "")),
         });
         label.private_vars.insert("WATCH_VALUE".into(), UserDefinedVarDef {
             name: "WATCH_VALUE".into(),
@@ -5097,10 +5066,10 @@ mod phase7_tests {
             ).unwrap();
             env.console.emit_new_line();
             exec_ops::exec_non_flow_instruction(
-                &mut env, FunctionCode::HTML_PRINT, &InstructionArg::HtmlPrint {
+                &mut env, FunctionCode::HTML_PRINT, &InstructionArg::HtmlPrint(Box::new(emuera_script::HtmlPrintArg {
                     html: Expr::Str("<img src='test'>".into()),
                     no_newline: None,
-                },
+                })),
             ).unwrap();
         }
         console.emit_cbg_changed(CbgViewSnapshot::default());

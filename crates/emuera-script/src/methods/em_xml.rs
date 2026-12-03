@@ -83,7 +83,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
     {
         let name = key(eval_expr(target, ctx)?);
         let content = arg(args, 1).map(|expr| eval_str(expr, ctx)).transpose()?;
-        let docs = &mut ctx.vars.em_ext.xmls;
+        let docs = &mut ctx.vars.as_mut()?.em_ext.xmls;
         return Ok(match id {
             M::XmlDocument => match docs.entry(name) {
                 std::collections::hash_map::Entry::Occupied(_) => Value::Int(0),
@@ -140,7 +140,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
             if let Some(out) = out {
                 write_strings(array(Some(out), Some(ValueType::Str), true)?, formatted, ctx)?;
             } else {
-                ctx.vars.set_results_x(&formatted);
+                ctx.vars.as_mut()?.set_results_x(&formatted);
             }
         }
         return Ok(Value::Int(count));
@@ -167,7 +167,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
     let doc = if string_target {
         temporary.insert(EmXmlDoc::parse(&value).map_err(code)?)
     } else {
-        let Some(doc) = ctx.vars.em_ext.xmls.get_mut(&value) else { return Ok(Value::Int(-1)); };
+        let Some(doc) = ctx.vars.as_mut()?.em_ext.xmls.get_mut(&value) else { return Ok(Value::Int(-1)); };
         doc
     };
     let (count, all) = match id {

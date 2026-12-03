@@ -348,7 +348,7 @@ pub fn read_color_matrix(
         (true, 3) => {
             return Err(EmueraError::NotImpl {
                 message: format!("{name}関数は3次元キャラ配列のカラーマトリクスに対応していません"),
-                position: ctx.position.cloned(),
+                position: ctx.position.map(emuera_core::PositionRef::to_owned),
             });
         }
         _ => return Err(bad()),
@@ -537,7 +537,7 @@ fn build_graphics_call(
         M::CbgClearButton => G::CbgClearButton,
         M::CbgRemoveRange => G::CbgRemoveRange { zmin: i!(0), zmax: i!(1) },
         M::CbgRemoveBMap => G::CbgRemoveBMap,
-        _ => return Err(not_impl_bridge(id, &ctx.position)),
+        _ => return Err(not_impl_bridge(id, &ctx.position.map(emuera_core::PositionRef::to_owned))),
     })
 }
 
@@ -964,7 +964,7 @@ pub fn eval(
         }
         BuiltinMethodId::LlmCharaBrief => {
             let chara_id = arg_int(args, 0, ctx)?;
-            Ok(Value::Str(format_chara_brief(ctx.constant, ctx.vars, chara_id)))
+            Ok(Value::Str(format_chara_brief(ctx.constant, &ctx.vars, chara_id)))
         }
         BuiltinMethodId::LlmCharaProfile => {
             let chara_id = arg_int(args, 0, ctx)?;
@@ -975,7 +975,7 @@ pub fn eval(
                 }
                 None => 2400,
             };
-            Ok(Value::Str(format_chara_profile(ctx.constant, ctx.vars, chara_id, max_chars)))
+            Ok(Value::Str(format_chara_profile(ctx.constant, &ctx.vars, chara_id, max_chars)))
         }
         BuiltinMethodId::LlmJsonInt | BuiltinMethodId::LlmJsonBool => {
             let field = arg_str(args, 0, ctx)?;
@@ -1011,7 +1011,7 @@ pub fn eval(
         BuiltinMethodId::MouseSkip => {
             ctx.diag.warn(
                 "MOUSESKIP関数は非推奨です。MESSKIP関数を使用してください",
-                ctx.position.cloned(),
+                ctx.position.map(emuera_core::PositionRef::to_owned),
                 WarningLevel::Warn,
             );
             Ok(Value::Int(i64::from(ctx.console.mouse_skip())))
@@ -1046,17 +1046,17 @@ pub fn eval(
 
         BuiltinMethodId::ChkData => {
             let slot = eval_int(args[0].as_ref().unwrap(), ctx)?;
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
-                return Err(not_impl_bridge(id, &env.position));
+            let pos = ctx.position.map(emuera_core::PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
+                return Err(not_impl_bridge(id, &pos));
             };
             Ok(Value::Int(invoker.chk_data(slot, &mut env)?))
         }
         BuiltinMethodId::ChkCharaData => {
             let name = eval_str(args[0].as_ref().unwrap(), ctx)?;
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
-                return Err(not_impl_bridge(id, &env.position));
+            let pos = ctx.position.map(emuera_core::PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
+                return Err(not_impl_bridge(id, &pos));
             };
             Ok(Value::Int(invoker.chk_chara_data(&name, &mut env)?))
         }
@@ -1065,9 +1065,9 @@ pub fn eval(
                 Some(e) => eval_str(e, ctx)?,
                 None => "*".to_string(),
             };
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
-                return Err(not_impl_bridge(id, &env.position));
+            let pos = ctx.position.map(emuera_core::PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
+                return Err(not_impl_bridge(id, &pos));
             };
             Ok(Value::Int(invoker.find_chara_data(&pattern, &mut env)?))
         }
@@ -1101,14 +1101,14 @@ pub fn eval(
             let font = arg_str(args, 1, ctx)?;
             let size = arg_int(args, 2, ctx)?;
             let style = if args.len() > 3 { arg_int(args, 3, ctx)? } else { 0 };
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
-                return Err(not_impl_bridge(id, &env.position));
+            let pos = ctx.position.map(emuera_core::PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
+                return Err(not_impl_bridge(id, &pos));
             };
             let mk = |height| GraphicsCall::GTextSize { text: text.clone(), font: font.clone(), size, style, height };
             let width = invoker.call_graphics(mk(false), &mut env)?;
             let height = invoker.call_graphics(mk(true), &mut env)?;
-            ctx.vars.set_result_x(&[width, height]);
+            ctx.vars.as_mut()?.set_result_x(&[width, height]);
             Ok(Value::Int(width))
         }
         BuiltinMethodId::ExistSound => {
@@ -1119,21 +1119,21 @@ pub fn eval(
         }
         _ => {
             let call = build_graphics_call(id, args, ctx)?;
-            let (invoker, mut env) = ctx.split_user();
-            let Some(invoker) = invoker else {
-                return Err(not_impl_bridge(id, &env.position));
+            let pos = ctx.position.map(emuera_core::PositionRef::to_owned);
+            let Some((invoker, mut env)) = ctx.split_user() else {
+                return Err(not_impl_bridge(id, &pos));
             };
             Ok(Value::Int(invoker.call_graphics(call, &mut env)?))
         }
     }
 }
 
-fn not_impl_bridge(id: BuiltinMethodId, position: &Option<&ScriptPosition>) -> EmueraError {
+fn not_impl_bridge(id: BuiltinMethodId, position: &Option<ScriptPosition>) -> EmueraError {
     EmueraError::NotImpl {
         message: format!(
             "{}関数は現フェーズでは未実装です(Phase 6/7で実装予定)",
             id.canonical_name()
         ),
-        position: position.cloned(),
+        position: position.clone(),
     }
 }

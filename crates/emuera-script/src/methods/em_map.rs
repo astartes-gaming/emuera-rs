@@ -36,21 +36,22 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
         let keys = ctx.vars.em_ext.maps.get(&name).map_or_else(Vec::new, EmMap::keys);
         if args.len() == 3 {
             if output {
-                ctx.vars.set_result(keys.len() as i64);
+                ctx.vars.as_mut()?.set_result(keys.len() as i64);
                 write_strings(array(arg(args, 1), Some(ValueType::Str), true)?, keys, ctx)?;
             }
             return Ok(Value::Str(String::new()));
         }
         if output {
-            ctx.vars.set_result(keys.len() as i64);
-            ctx.vars.set_results_x(&keys);
+            let vars = ctx.vars.as_mut()?;
+            vars.set_result(keys.len() as i64);
+            vars.set_results_x(&keys);
             return Ok(Value::Str(keys.into_iter().next().unwrap_or_default()));
         }
         return Ok(Value::Str(keys.join(",")));
     }
     let key = arg(args, 1).map(|_| str_arg(args, 1, ctx)).transpose()?.unwrap_or_default();
     let value = arg(args, 2).map(|_| str_arg(args, 2, ctx)).transpose()?.unwrap_or_default();
-    let maps = &mut ctx.vars.em_ext.maps;
+    let maps = &mut ctx.vars.as_mut()?.em_ext.maps;
     let result = match id {
         M::MapCreate => match maps.entry(name) {
             Entry::Occupied(_) => 0,
