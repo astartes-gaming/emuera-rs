@@ -13,6 +13,10 @@ tauri = "2"
 tauri-plugin-dialog = "2"
 serde.workspace = true
 serde_json.workspace = true
+reqwest = { workspace = true }
+flate2 = { workspace = true }
+crc32fast = "1"
+sha2 = "0.10"
 emuera-core = { path = "../../../crates/emuera-core" }
 emuera-content = { path = "../../../crates/emuera-content" }
 emuera-console = { path = "../../../crates/emuera-console" }

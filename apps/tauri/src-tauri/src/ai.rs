@@ -1,10 +1,20 @@
-use std::{collections::{HashSet, VecDeque}, future::Future, hash::{BuildHasher, RandomState},
-    sync::Mutex, time::{Duration, Instant}};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs::{self, OpenOptions},
+    future::Future,
+    hash::{BuildHasher, RandomState},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use emuera_llm::{
-    CancelToken, ChatMessage, ChatRequest, LlmClient, LlmConfig, LlmError, LlmPriority,
-    LlmScheduler, RequestRegistry, ResponseFormat, SendDecision, evaluate_send_policy,
-    sanitize_for_prompt, trim_head_to_token_budget, trim_to_token_budget, wrap_untrusted,
+    CancelToken, ChatMessage, ChatRequest, ComfyGenerateRequest, ComfyGeneratedImage, ComfyProgress,
+    ComfyUiClient, ComfyUiConfig, LlmClient, LlmConfig, LlmError, LlmPriority, LlmScheduler,
+    RequestRegistry, ResponseFormat, SendDecision, compose_prompts, evaluate_comfyui_send_policy,
+    evaluate_send_policy, sanitize_for_prompt, trim_head_to_token_budget, trim_to_token_budget,
+    wrap_untrusted,
 };
 use emuera_runtime::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, LlmMemoryEntry};
 use serde::{Deserialize, Serialize};
@@ -84,6 +94,274 @@ pub struct TranslationResult {
     /// nothing was sent and the previous subtitle stays.
     #[serde(default)]
     pub unchanged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenePromptResult {
+    pub prompt: String,
+    pub negative: String,
+    pub summary_ja: String,
+    pub model: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComfyImageResult {
+    pub id: String,
+    pub asset_path: String,
+    pub mime_type: String,
+    pub prompt: String,
+    pub negative: String,
+    pub seed: u64,
+    pub width: u32,
+    pub height: u32,
+    pub elapsed_ms: u64,
+    pub summary_ja: Option<String>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub saved_path: Option<String>,
+}
+
+pub const COMFY_TEMP_DIR_NAME: &str = "temp_images";
+
+fn cargo_workspace_root_from_exe_dir(exe_dir: &Path) -> Option<PathBuf> {
+    let profile = exe_dir.file_name()?.to_str()?;
+    if !matches!(profile, "debug" | "release") {
+        return None;
+    }
+    let parent = exe_dir.parent()?;
+    let target_parent = if parent.file_name().and_then(|s| s.to_str()) == Some("target") {
+        parent.parent()?
+    } else {
+        let gp = parent.parent()?;
+        if gp.file_name().and_then(|s| s.to_str()) == Some("target") {
+            gp.parent()?
+        } else {
+            return None;
+        }
+    };
+    target_parent
+        .join("Cargo.toml")
+        .is_file()
+        .then(|| target_parent.to_owned())
+}
+
+pub fn resolve_comfy_temp_dir(
+    exe_path: Option<&Path>,
+    fallback_app_data: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let exe_dir = exe_path.and_then(Path::parent);
+    let base = exe_dir.and_then(|dir| {
+        cargo_workspace_root_from_exe_dir(dir).or_else(|| Some(dir.to_owned()))
+    });
+    let primary = base.map(|b| b.join(COMFY_TEMP_DIR_NAME));
+    let fallback = fallback_app_data.map(|d| d.join(COMFY_TEMP_DIR_NAME));
+    (primary, fallback)
+}
+
+fn sanitize_path_segment(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars().take(max_chars) {
+        if (ch as u32) < 0x20 || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() || matches!(trimmed, "." | "..") {
+        return String::new();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if is_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn variant_folder_name(game_dir: Option<&Path>, game_title: &str) -> String {
+    if let Some(name) = game_dir
+        .and_then(Path::file_name)
+        .map(|s| s.to_string_lossy())
+    {
+        let clean = sanitize_path_segment(&name, 64);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    let trimmed_title = game_title.trim();
+    if !trimmed_title.is_empty() && !trimmed_title.eq_ignore_ascii_case("emuera") {
+        let clean = sanitize_path_segment(trimmed_title, 64);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    "_default".to_owned()
+}
+
+fn format_utc_timestamp_ms(now: SystemTime) -> String {
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}_{millis:03}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn persist_comfy_temp_image(
+    primary_root: Option<&Path>,
+    fallback_root: Option<&Path>,
+    variant: &str,
+    tag: &str,
+    seed: u64,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    if primary_root.is_none() && fallback_root.is_none() {
+        return None;
+    }
+    let ext = match mime_type.trim() {
+        "image/webp" => "webp",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let safe_variant = match sanitize_path_segment(variant, 64) {
+        s if s.is_empty() => "_default".to_owned(),
+        s => s,
+    };
+    let safe_tag = match sanitize_path_segment(tag, 32) {
+        s if s.is_empty() => "img".to_owned(),
+        s => s,
+    };
+    let base = format!("{}_{safe_tag}_seed{seed}", format_utc_timestamp_ms(SystemTime::now()));
+
+    let mut roots: Vec<&Path> = Vec::with_capacity(2);
+    if let Some(p) = primary_root {
+        roots.push(p);
+    }
+    if let Some(f) = fallback_root
+        && Some(f) != primary_root
+    {
+        roots.push(f);
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for root in roots {
+        let dir = root.join(&safe_variant);
+        if let Err(err) = fs::create_dir_all(&dir) {
+            last_err = Some(err);
+            continue;
+        }
+        for suffix in 0..1000u32 {
+            let name = if suffix == 0 {
+                format!("{base}.{ext}")
+            } else {
+                format!("{base}_{suffix}.{ext}")
+            };
+            let path = dir.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => match file.write_all(bytes) {
+                    Ok(()) => return Some(path),
+                    Err(err) => {
+                        let _ = fs::remove_file(&path);
+                        last_err = Some(err);
+                        break;
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        eprintln!("emuera-tauri: ComfyUI 一時画像の保存に失敗しました: {err}");
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComfyProgressEvent {
+    pub request_id: String,
+    pub stage: String,
+    pub message: String,
+    pub epoch: u64,
+}
+
+const MAX_COMFY_STORED_IMAGES: usize = 16;
+const MAX_COMFY_STORED_BYTES: usize = 64 * 1024 * 1024;
+
+struct StoredComfyImage {
+    view: ComfyImageResult,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct ComfyImageStore {
+    entries: VecDeque<StoredComfyImage>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+impl ComfyImageStore {
+    fn insert(&mut self, bytes: Vec<u8>, mut view: ComfyImageResult, epoch: u64) -> ComfyImageResult {
+        self.seq = self.seq.saturating_add(1);
+        let id = format!("cimg_{}_{}", epoch, self.seq);
+        view.asset_path = format!("/comfy/{id}");
+        view.id = id;
+        let len = bytes.len();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_COMFY_STORED_IMAGES
+                || self.total_bytes.saturating_add(len) > MAX_COMFY_STORED_BYTES)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back(StoredComfyImage { view: view.clone(), bytes });
+        view
+    }
+
+    fn get(&self, id: &str) -> Option<(Vec<u8>, String)> {
+        self.entries
+            .iter()
+            .find(|item| item.view.id == id)
+            .map(|item| (item.bytes.clone(), item.view.mime_type.clone()))
+    }
+
+    fn list(&self) -> Vec<ComfyImageResult> {
+        self.entries.iter().rev().map(|item| item.view.clone()).collect()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 /// Human-readable name for a `translate_lang` code (unknown values are passed through).
@@ -185,6 +463,8 @@ pub struct AiHub {
     /// MASTER の名前 (`mask_sensitive` で伏せる)。AI 機能のコマンドごとに更新する。
     player_names: Mutex<Vec<String>>,
     pub(crate) subtitles: Mutex<SubtitleMemory>,
+    comfy_images: Mutex<ComfyImageStore>,
+    comfy_temp_dirs: Mutex<(Option<PathBuf>, Option<PathBuf>)>,
 }
 
 /// Placeholder sent instead of the player's name when `mask_sensitive` is on.
@@ -304,18 +584,23 @@ fn new_confirmation_token() -> std::io::Result<String> {
 }
 
 impl AiHub {
-    pub(crate) fn authorize(
-        &self, config: &LlmConfig, request: (&str, &str, u64), approval: RemoteApproval<'_>,
-        preview: &str, payload_binding: &str,
+    fn authorize_decision(
+        &self,
+        decision: SendDecision,
+        request: (&str, &str, u64),
+        approval: RemoteApproval<'_>,
+        payload_binding: &str,
+        model: &str,
+        api_key: &str,
     ) -> Result<(), RemoteSendDenied> {
-        let (endpoint, preview) = match evaluate_send_policy(config, false, preview) {
+        let (endpoint, preview) = match decision {
             SendDecision::Allowed => return Ok(()),
             SendDecision::BlockedRemote { .. } => return Err(RemoteSendDenied::Blocked),
             SendDecision::NeedsConfirmation { endpoint, preview } => (endpoint, preview),
         };
         let endpoint = tauri::Url::parse(&endpoint).map_or(endpoint, |url| url.to_string());
         let binding = self.confirmation_hasher.hash_one((
-            request, &endpoint, &preview, payload_binding, &config.model, &config.api_key,
+            request, &endpoint, &preview, payload_binding, model, api_key,
         ));
         let now = Instant::now();
         let mut pending = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
@@ -339,8 +624,85 @@ impl AiHub {
         }
         pending.push_back(PendingConfirmation { token: token.clone(), expires: now + CONFIRMATION_TTL, binding });
         Err(RemoteSendDenied::Confirmation(RemoteConfirmationPrompt {
-            endpoint: redact_prompt(&endpoint, &[config.api_key.as_str()]), preview, confirm_token: Some(token),
+            endpoint: redact_prompt(&endpoint, &[api_key]), preview, confirm_token: Some(token),
         }))
+    }
+
+    pub(crate) fn authorize(
+        &self, config: &LlmConfig, request: (&str, &str, u64), approval: RemoteApproval<'_>,
+        preview: &str, payload_binding: &str,
+    ) -> Result<(), RemoteSendDenied> {
+        self.authorize_decision(
+            evaluate_send_policy(config, false, preview),
+            request,
+            approval,
+            payload_binding,
+            &config.model,
+            &config.api_key,
+        )
+    }
+
+    pub(crate) fn authorize_comfyui(
+        &self, config: &ComfyUiConfig, request: (&str, &str, u64), approval: RemoteApproval<'_>,
+        preview: &str, payload_binding: &str,
+    ) -> Result<(), RemoteSendDenied> {
+        let model_key = format!(
+            "{:?}|{}|{}|{}|{}|{}",
+            config.loader_mode,
+            config.checkpoint,
+            config.unet_name,
+            config.clip_name,
+            config.clip_name2,
+            config.vae_name,
+        );
+        self.authorize_decision(
+            evaluate_comfyui_send_policy(config, false, preview),
+            request,
+            approval,
+            payload_binding,
+            &model_key,
+            &config.api_key,
+        )
+    }
+
+    pub fn get_comfy_image(&self, id: &str) -> Option<(Vec<u8>, String)> {
+        self.comfy_images.lock().unwrap_or_else(|e| e.into_inner()).get(id)
+    }
+
+    pub fn list_comfy_images(&self) -> Vec<ComfyImageResult> {
+        self.comfy_images.lock().unwrap_or_else(|e| e.into_inner()).list()
+    }
+
+    pub fn clear_comfy_images(&self) {
+        self.comfy_images.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn set_comfy_temp_dirs(&self, primary: Option<PathBuf>, fallback: Option<PathBuf>) {
+        *self.comfy_temp_dirs.lock().unwrap_or_else(|e| e.into_inner()) = (primary, fallback);
+    }
+
+    fn save_temp_comfy_image(
+        &self,
+        variant: &str,
+        tag: &str,
+        seed: u64,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Option<PathBuf> {
+        let (primary, fallback) = self
+            .comfy_temp_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        persist_comfy_temp_image(
+            primary.as_deref(),
+            fallback.as_deref(),
+            variant,
+            tag,
+            seed,
+            mime_type,
+            bytes,
+        )
     }
 
     pub fn cancel(&self, id: &str) -> bool { self.registry.cancel(id) }
@@ -390,7 +752,8 @@ impl AiHub {
     {
         let mut outcome = AiCallOutcome::empty(spec.epoch);
         let profile_name = match spec.feature {
-            "explain_diagnostic" | "suggest_debug_watches" | "filter_choices" | "draft_key_macro" => "structured_json",
+            "explain_diagnostic" | "suggest_debug_watches" | "filter_choices"
+            | "draft_key_macro" | "generate_scene_prompt" => "structured_json",
             // 原因分析は長い推論が要るため詳細デバッグ用。未設定なら structured_json を使う。
             "analyze_debug_trace" if spec.config.profile_override("deep_debug").is_some() => "deep_debug",
             "analyze_debug_trace" => "structured_json",
@@ -598,6 +961,164 @@ impl AiHub {
         }
         result
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_comfyui_raw(
+        &self,
+        config: &ComfyUiConfig,
+        feature: &'static str,
+        id: &str,
+        epoch: u64,
+        approval: RemoteApproval<'_>,
+        req: &ComfyGenerateRequest,
+        cancel: &CancelToken,
+        on_progress: impl FnMut(ComfyProgress),
+    ) -> AiCallOutcome<ComfyGeneratedImage> {
+        let mut outcome = AiCallOutcome::empty(epoch);
+        if !config.enabled {
+            return outcome.fail("ComfyUI 連携が無効です。設定画面から有効にしてください。");
+        }
+        let client = match ComfyUiClient::new(config.clone()) {
+            Ok(client) => client.with_remote_confirmation(),
+            Err(error) => return outcome.fail(error.to_string()),
+        };
+        let secrets = [config.api_key.as_str()];
+        let masked = |text: &str| trim_head_to_token_budget(&redact_prompt(text, &secrets), 256);
+        let (effective_prompt, effective_negative) = compose_prompts(config, req);
+        let preview = format!(
+            "ComfyUI 画像生成\nPrompt: {}\nNegative: {}",
+            trim_to_token_budget(&redact_prompt(&effective_prompt, &secrets), 240),
+            trim_to_token_budget(&redact_prompt(&effective_negative, &secrets), 120),
+        );
+        let binding = json!([
+            effective_prompt,
+            effective_negative,
+            req.width,
+            req.height,
+            req.steps,
+            req.cfg,
+            req.seed,
+            config.checkpoint,
+            config.workflow_json
+        ])
+        .to_string();
+        if let Err(mut decision) =
+            self.authorize_comfyui(config, (feature, id, epoch), approval, &preview, &binding)
+        {
+            if let RemoteSendDenied::Confirmation(prompt) = &mut decision {
+                prompt.endpoint = redact_prompt(&prompt.endpoint, &secrets);
+            }
+            return decision.into_outcome(epoch);
+        }
+
+        let started = Instant::now();
+        let timeout = Duration::from_secs(config.timeout_secs);
+        let res = match tokio::time::timeout(timeout, client.generate(req, Some(cancel), on_progress)).await {
+            Ok(res) => res,
+            Err(_) => Err(LlmError::Http("ComfyUI の画像生成がタイムアウトしました".into())),
+        };
+        let mut trace = LlmTraceEntry {
+            request_id: masked(id),
+            feature: feature.to_owned(),
+            profile: Some("comfyui".to_owned()),
+            model: masked(&config.checkpoint),
+            is_remote: !config.is_loopback(),
+            prompt_summary: masked(&preview),
+            raw_snippet: String::new(),
+            validated_snippet: String::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            fallback_reason: None,
+            epoch,
+            error: None,
+        };
+        match res {
+            Ok(img) => {
+                trace.validated_snippet = format!(
+                    "{} ({} bytes, seed={})",
+                    img.filename,
+                    img.bytes.len(),
+                    img.seed
+                );
+                outcome.ok = true;
+                outcome.data = Some(img);
+            }
+            Err(LlmError::Cancelled) => {
+                outcome.cancelled = true;
+                trace.error = Some(LlmError::Cancelled.to_string());
+            }
+            Err(LlmError::PolicyBlocked(_)) => {
+                outcome.blocked_remote = true;
+            }
+            Err(error) => {
+                let msg = masked(&error.to_string());
+                trace.error = Some(msg.clone());
+                outcome.error = Some(msg);
+            }
+        }
+        let mut traces = self.traces.lock().unwrap_or_else(|e| e.into_inner());
+        traces.push_front(trace);
+        traces.truncate(50);
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn generate_comfyui_panel(
+        &self,
+        config: &ComfyUiConfig,
+        id: &str,
+        epoch: u64,
+        variant: &str,
+        approval: RemoteApproval<'_>,
+        req: ComfyGenerateRequest,
+        summary_ja: Option<String>,
+        on_progress: impl FnMut(ComfyProgress),
+    ) -> AiCallOutcome<ComfyImageResult> {
+        let Some((cancel, _registered)) = self.register(id) else {
+            return AiCallOutcome::empty(epoch).fail(DUPLICATE_REQUEST);
+        };
+        let raw_outcome = self
+            .run_comfyui_raw(
+                config,
+                "comfyui_generate",
+                id,
+                epoch,
+                approval,
+                &req,
+                &cancel,
+                on_progress,
+            )
+            .await;
+        let (effective_prompt, effective_negative) = compose_prompts(config, &req);
+        raw_outcome.map(|img| {
+            let (width, height) = emuera_content::probe_image_dimensions_from_memory(&img.bytes)
+                .unwrap_or((req.width.unwrap_or(config.width), req.height.unwrap_or(config.height)));
+            let created_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let saved_path = self
+                .save_temp_comfy_image(variant, "panel", img.seed, &img.mime_type, &img.bytes)
+                .map(|p| p.to_string_lossy().into_owned());
+            let view = ComfyImageResult {
+                id: String::new(),
+                asset_path: String::new(),
+                mime_type: img.mime_type,
+                prompt: effective_prompt,
+                negative: effective_negative,
+                seed: img.seed,
+                width,
+                height,
+                elapsed_ms: img.elapsed_ms,
+                summary_ja,
+                created_at,
+                saved_path,
+            };
+            self.comfy_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(img.bytes, view, epoch)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -622,11 +1143,77 @@ const SCRIPT_HISTORY_TOKENS: usize = 3072;
 const SCRIPT_SYSTEM_TOKENS: usize = 2048;
 
 impl AiHub {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_script_llm(
-        &self, base_config: &LlmConfig, request: AsyncLlmRequest, epoch: u64, approval: RemoteApproval<'_>,
-        cancel: &CancelToken, mut emit_chunk: impl FnMut(String),
+        &self, base_config: &LlmConfig, request: AsyncLlmRequest, epoch: u64, variant: &str,
+        approval: RemoteApproval<'_>, cancel: &CancelToken, mut emit_chunk: impl FnMut(String),
     ) -> ScriptLlmOutcome {
         let id = request.request_id;
+        let completed = ScriptLlmOutcome::Completed;
+        if let AsyncLlmKind::ImageGen { prompt, negative, width, height, seed, sprite_name, .. } = &request.kind {
+            if !base_config.comfyui.enabled {
+                return completed(AsyncLlmResponse::offline(id, "ComfyUI is disabled"));
+            }
+            let req = ComfyGenerateRequest {
+                prompt: prompt.clone(),
+                negative: (!negative.is_empty()).then(|| negative.clone()),
+                width: *width,
+                height: *height,
+                seed: *seed,
+                ..Default::default()
+            };
+            let outcome = self
+                .run_comfyui_raw(
+                    &base_config.comfyui,
+                    "script_image",
+                    &script_request_id(id),
+                    epoch,
+                    approval,
+                    &req,
+                    cancel,
+                    |_| {},
+                )
+                .await;
+            if let Some(confirm) = outcome.needs_confirmation {
+                return ScriptLlmOutcome::Confirmation(confirm);
+            }
+            if outcome.blocked_remote {
+                return completed(AsyncLlmResponse::err(
+                    id,
+                    AsyncLlmStatus::RemoteBlocked,
+                    "Remote ComfyUI blocked by policy",
+                ));
+            }
+            if outcome.cancelled {
+                return completed(AsyncLlmResponse::err(
+                    id,
+                    AsyncLlmStatus::Cancelled,
+                    "cancelled",
+                ));
+            }
+            return completed(match outcome.data {
+                Some(img) => {
+                    let tag = if sprite_name.trim().is_empty() {
+                        "script".to_owned()
+                    } else {
+                        format!("script_{}", sprite_name.trim())
+                    };
+                    let _ = self.save_temp_comfy_image(variant, &tag, img.seed, &img.mime_type, &img.bytes);
+                    let mut resp = AsyncLlmResponse::ok(id, img.filename);
+                    resp.image_bytes = Some(img.bytes);
+                    resp
+                }
+                None => {
+                    let msg = outcome.error.unwrap_or_else(|| "ComfyUI image generation failed".into());
+                    let status = if msg.contains("タイムアウト") || msg.to_ascii_lowercase().contains("timed out") {
+                        AsyncLlmStatus::Timeout
+                    } else {
+                        AsyncLlmStatus::OfflineOrError
+                    };
+                    AsyncLlmResponse::err(id, status, msg)
+                }
+            });
+        }
         let kind = request.kind;
         let (profile, system, prompt, max_tokens) = match &kind {
             AsyncLlmKind::Chat { prompt, system, max_tokens, profile }
@@ -634,9 +1221,9 @@ impl AiHub {
             | AsyncLlmKind::Json { prompt, system, max_tokens, profile, .. } =>
                 (profile.as_str(), system.as_str(), prompt.as_str(), *max_tokens),
             AsyncLlmKind::MemorySearch { query, .. } => ("embedding", "", query.as_str(), None),
+            AsyncLlmKind::ImageGen { .. } => unreachable!(),
         };
         let config = base_config.resolve_profile(Some(profile));
-        let completed = ScriptLlmOutcome::Completed;
         if !config.enabled {
             return completed(AsyncLlmResponse::offline(id, "LLM is disabled"));
         }
@@ -675,6 +1262,7 @@ impl AiHub {
             AsyncLlmKind::Stream { .. } => "script_stream",
             AsyncLlmKind::Json { .. } => "script_json",
             AsyncLlmKind::MemorySearch { .. } => "script_memory_search",
+            AsyncLlmKind::ImageGen { .. } => unreachable!(),
         };
         let summary = |text: &str| trim_to_token_budget(text, 240);
         let mut preview = format!(
@@ -765,6 +1353,7 @@ impl AiHub {
                         _ => Ok(memory_keyword_response(id, query, entries, *top_k)),
                     }
                 }
+                AsyncLlmKind::ImageGen { .. } => unreachable!(),
             }
         };
         let timeout = std::time::Duration::from_secs(config.timeout_secs);
@@ -933,5 +1522,79 @@ mod tests {
         };
         let outcome = hub.stream_text(&request, "explain", |_| panic!("duplicate emitted an event")).await;
         assert_eq!(outcome.error.as_deref(), Some(DUPLICATE_REQUEST));
+    }
+
+    struct TempCleanup(PathBuf);
+
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_local_test_dir(tag: &str) -> TempCleanup {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "emuera-ai-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        TempCleanup(root)
+    }
+
+    #[test]
+    fn resolve_comfy_temp_dir_distinguishes_cargo_target_from_portable_install() {
+        let ws = make_local_test_dir("ws");
+        fs::write(ws.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let app_data = ws.0.join("appdata");
+
+        // target/release/emuera-tauri.exe -> workspace root/temp_images
+        let rel_exe = ws.0.join("target").join("release").join("emuera-tauri.exe");
+        let (primary, fallback) = resolve_comfy_temp_dir(Some(&rel_exe), Some(&app_data));
+        assert_eq!(primary, Some(ws.0.join(COMFY_TEMP_DIR_NAME)));
+        assert_eq!(fallback, Some(app_data.join(COMFY_TEMP_DIR_NAME)));
+
+        // target/x86_64-pc-windows-msvc/debug/emuera-tauri.exe -> workspace root/temp_images
+        let triple_exe = ws.0.join("target").join("x86_64-pc-windows-msvc").join("debug").join("emuera-tauri.exe");
+        let (primary_triple, _) = resolve_comfy_temp_dir(Some(&triple_exe), Some(&app_data));
+        assert_eq!(primary_triple, Some(ws.0.join(COMFY_TEMP_DIR_NAME)));
+
+        // Portable folder without target/Cargo.toml -> exe folder/temp_images
+        let portable_exe = ws.0.join("portable").join("emuera-tauri.exe");
+        let (portable_primary, _) = resolve_comfy_temp_dir(Some(&portable_exe), Some(&app_data));
+        assert_eq!(portable_primary, Some(ws.0.join("portable").join(COMFY_TEMP_DIR_NAME)));
+    }
+
+    #[test]
+    fn variant_folder_name_sanitizes_and_falls_back() {
+        assert_eq!(variant_folder_name(Some(Path::new(r"C:\games\喫茶ひだまり")), "Emuera"), "喫茶ひだまり");
+        assert_eq!(variant_folder_name(Some(Path::new(r"C:\games\a:b*c?d")), "Title"), "a_b_c_d");
+        assert_eq!(variant_folder_name(Some(Path::new(r"C:\games\CON")), "Title"), "_CON");
+        assert_eq!(variant_folder_name(None, "My Variant"), "My Variant");
+        assert_eq!(variant_folder_name(None, "Emuera"), "_default");
+        assert_eq!(variant_folder_name(None, "..."), "_default");
+    }
+
+    #[test]
+    fn persist_comfy_temp_image_saves_under_variant_and_avoids_overwrite() {
+        let root = make_local_test_dir("persist");
+        let primary = root.0.join(COMFY_TEMP_DIR_NAME);
+        let fallback = root.0.join("fallback_temp");
+        let p1 = persist_comfy_temp_image(Some(&primary), Some(&fallback), "llm-demo", "panel", 42, "image/png", b"png-a").unwrap();
+        let p2 = persist_comfy_temp_image(Some(&primary), Some(&fallback), "llm-demo", "panel", 42, "image/webp", b"webp-b").unwrap();
+        assert_eq!(p1.parent(), Some(primary.join("llm-demo").as_path()));
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read(&p1).unwrap(), b"png-a");
+        assert_eq!(fs::read(&p2).unwrap(), b"webp-b");
+        assert_eq!(p2.extension().and_then(|s| s.to_str()), Some("webp"));
+        assert!(!fallback.exists());
+
+        // Invalid root falls back cleanly to fallback_root
+        let missing_as_file = root.0.join("blocker");
+        fs::write(&missing_as_file, b"file").unwrap();
+        let p3 = persist_comfy_temp_image(Some(&missing_as_file), Some(&fallback), "con", "script_HERO", 9, "image/jpeg", b"jpg-c").unwrap();
+        assert_eq!(p3.parent(), Some(fallback.join("_con").as_path()));
+        assert_eq!(fs::read(&p3).unwrap(), b"jpg-c");
     }
 }

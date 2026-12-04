@@ -8,7 +8,7 @@ import {
 } from "./renderer.mjs";
 import { InputHistory, createMacroController, resolveMacroKey } from "./macros.mjs";
 import { createSoundPlayer } from "./sound.mjs";
-import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog, showLlmDialog, showRemoteConfirmDialog } from "./dialogs.mjs";
+import { showConfigDialog, showDebugDialog, showClipboardDialog, showMacroDialog, showLlmDialog, showRemoteConfirmDialog, showUpdateDialog } from "./dialogs.mjs";
 import {
   MAX_DIAGNOSTICS, LEVEL_LABEL, diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition,
   waitChip, resolveAppShortcut, stepZoom, clampZoom, findMatches, relativeTime, isLoopbackUrl, isUnsafeForAiAuto, nextRequestId, callWithRemoteConfirm,
@@ -629,6 +629,8 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   asyncStream.hidden = true;
   viewport.append(asyncStream);
   const launcher = $("launcher");
+  let appVersion = "";
+  const updaterProgressListeners = new Set();
   const diagPanel = $("diag-panel");
   const diagBadge = $("diag-badge");
   const llmChip = $("llm-chip");
@@ -755,6 +757,9 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   let lastSubtitleAttempt = null;
   let aiSnapshot = null;
   let bookmarkRead = 0;
+  let comfyImages = [];
+  let selectedComfyId = null;
+  let comfyRead = 0;
 
   function aiStatus(message) {
     $("ai-status").textContent = message;
@@ -831,6 +836,72 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     request.done = done;
   }
 
+  function onComfyProgress(payload) {
+    if (!payload) return;
+    const request = aiRequests.get("image");
+    if (!request || request.id !== payload.request_id || request.abort.signal.aborted) return;
+    if (payload.message) $("ai-image-status").textContent = payload.message;
+  }
+
+  function renderComfyGallery() {
+    const selected = comfyImages.find((item) => item.id === selectedComfyId) ?? comfyImages[0] ?? null;
+    selectedComfyId = selected?.id ?? null;
+    $("ai-image-save").disabled = !selected;
+    $("ai-image-clear").disabled = comfyImages.length === 0;
+    const preview = $("ai-image-preview");
+    preview.classList.toggle("hidden", !selected);
+    if (selected) {
+      const imgEl = $("ai-image-img");
+      imgEl.src = `${ctrl.state.assetBaseUrl}${selected.asset_path}`;
+      imgEl.alt = selected.summary_ja || selected.prompt || "ComfyUI 生成画像";
+      const lines = [];
+      if (selected.summary_ja) lines.push(selected.summary_ja);
+      lines.push(`${selected.width}×${selected.height} / seed=${selected.seed} / ${selected.elapsed_ms} ms`);
+      if (selected.saved_path) lines.push(`保存先: ${selected.saved_path}`);
+      if (selected.prompt) lines.push(selected.prompt);
+      $("ai-image-caption").textContent = lines.join("\n");
+    } else {
+      $("ai-image-img").src = "";
+      $("ai-image-caption").textContent = "";
+    }
+    $("ai-image-gallery").replaceChildren(...comfyImages.map((item) => {
+      const thumbImg = doc.createElement("img");
+      thumbImg.src = `${ctrl.state.assetBaseUrl}${item.asset_path}`;
+      thumbImg.alt = item.summary_ja || item.prompt || item.id;
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "ai-image-thumb";
+      btn.setAttribute("aria-pressed", String(item.id === selectedComfyId));
+      btn.title = item.summary_ja || item.prompt || item.id;
+      btn.append(thumbImg);
+      btn.addEventListener("click", () => {
+        selectedComfyId = item.id;
+        renderComfyGallery();
+      });
+      return btn;
+    }));
+  }
+
+  function upsertComfyImage(img) {
+    if (!img?.id) return;
+    comfyImages = [img, ...comfyImages.filter((item) => item.id !== img.id)];
+    selectedComfyId = img.id;
+    renderComfyGallery();
+  }
+
+  async function refreshComfyImages() {
+    const read = ++comfyRead;
+    try {
+      const list = await invoke("list_comfyui_images", {});
+      if (read !== comfyRead || !Array.isArray(list)) return;
+      comfyImages = list;
+      if (!comfyImages.some((item) => item.id === selectedComfyId)) {
+        selectedComfyId = comfyImages[0]?.id ?? null;
+      }
+      renderComfyGallery();
+    } catch { /* Ignore image history lookup failures outside panel use. */ }
+  }
+
   function openAiTab(tab = activeTab) {
     activeTab = tab;
     drawer.classList.remove("hidden");
@@ -840,6 +911,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       $("ai-" + key).hidden = tab !== key;
     }
     if (tab === "story") refreshBookmarks();
+    if (tab === "image") refreshComfyImages();
   }
 
   function renderBookmarks(bookmarks) {
@@ -922,6 +994,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       chipText = "";
       $("ai-explain").disabled = $("ai-translate").disabled = true;
       $("ai-story-update").disabled = !state.snapshot?.loaded;
+      $("ai-image-auto").disabled = $("ai-image-draft").disabled = !state.snapshot?.loaded;
       $("ai-term-source").textContent = "ゲーム画面で文字を選択してください。";
       $("ai-term-result").textContent = $("ai-subtitle-result").textContent = "";
       selectionChip.classList.add("hidden");
@@ -1009,6 +1082,76 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   $("ai-subtitle-toggle").addEventListener("click", () => guarded(toggleSubtitle));
   $("ai-story-update").addEventListener("click", () => runAi("story", "update_story_bookmark", null, {}, {
     onData: (data) => { ++bookmarkRead; renderBookmarks(data); },
+  }));
+  $("ai-image-draft").addEventListener("click", () => {
+    const hint = $("ai-image-hint").value.trim() || null;
+    return runAi("image", "generate_scene_prompt", "generate_scene_prompt", { instruction: hint }, {
+      output: $("ai-image-status"),
+      onData: (data) => {
+        $("ai-image-prompt").value = data.prompt ?? "";
+        if (data.negative) $("ai-image-negative").value = data.negative;
+        $("ai-image-status").textContent = data.summary_ja ? `場面: ${data.summary_ja}` : "プロンプトを作成しました";
+      },
+    });
+  });
+  $("ai-image-generate").addEventListener("click", () => {
+    const prompt = $("ai-image-prompt").value.trim();
+    if (!prompt) {
+      $("ai-image-status").textContent = "プロンプトを入力するか「画面から自動生成」を押してください";
+      return;
+    }
+    const negative = $("ai-image-negative").value.trim() || null;
+    return runAi("image", "generate_comfyui_image", "generate_comfyui_image", {
+      prompt,
+      negative,
+      auto_prompt: false,
+    }, {
+      output: $("ai-image-status"),
+      onData: (img) => {
+        upsertComfyImage(img);
+        $("ai-image-status").textContent = `生成完了 (${img.width}×${img.height}, ${img.elapsed_ms} ms)`;
+      },
+    });
+  });
+  $("ai-image-auto").addEventListener("click", async () => {
+    const hint = $("ai-image-hint").value.trim() || null;
+    let drafted = null;
+    await runAi("image", "generate_scene_prompt", "generate_scene_prompt", { instruction: hint }, {
+      output: $("ai-image-status"),
+      onData: (data) => {
+        drafted = data;
+        $("ai-image-prompt").value = data.prompt ?? "";
+        if (data.negative) $("ai-image-negative").value = data.negative;
+        $("ai-image-status").textContent = data.summary_ja ? `場面: ${data.summary_ja}` : "プロンプトを作成しました";
+      },
+    });
+    if (!drafted?.prompt) return;
+    await runAi("image", "generate_comfyui_image", "generate_comfyui_image", {
+      prompt: drafted.prompt,
+      negative: $("ai-image-negative").value.trim() || drafted.negative || null,
+      auto_prompt: false,
+    }, {
+      output: $("ai-image-status"),
+      onData: (img) => {
+        const item = (!img.summary_ja && drafted.summary_ja) ? { ...img, summary_ja: drafted.summary_ja } : img;
+        upsertComfyImage(item);
+        $("ai-image-status").textContent = `生成完了 (${item.width}×${item.height}, ${item.elapsed_ms} ms)`;
+      },
+    });
+  });
+  $("ai-image-save").addEventListener("click", () => {
+    if (!selectedComfyId) return;
+    return guarded(async () => {
+      const savedPath = await invoke("save_comfyui_image", { image_id: selectedComfyId });
+      if (savedPath) toast(`画像を保存しました: ${savedPath}`, 4000);
+    });
+  });
+  $("ai-image-clear").addEventListener("click", () => guarded(async () => {
+    await invoke("clear_comfyui_images", {});
+    comfyImages = [];
+    selectedComfyId = null;
+    renderComfyGallery();
+    $("ai-image-status").textContent = "履歴をクリアしました";
   }));
 
   function diagnosticAiControls(d) {
@@ -1530,6 +1673,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   $("load-btn").addEventListener("click", () => { const v = $("path-input").value.trim(); if (v) openGame(v); });
   $("path-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) $("load-btn").click(); });
   $("launcher-close").addEventListener("click", () => { launcherOverlay = false; render("state"); focusInput(); });
+  $("launcher-update-btn")?.addEventListener("click", () => actions.update());
   launcher.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && launcherOverlay) { e.stopPropagation(); launcherOverlay = false; render("state"); focusInput(); }
   });
@@ -1549,7 +1693,24 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
     reboot: () => confirmUi("ゲームを再起動しますか？") && guarded(() => ctrl.rebootGame()),
     savelog: () => guarded(async () => { const r = await ctrl.outputLog(); toast(`ログを保存しました: ${r?.saved_path ?? ""}`); }),
     cliplog: () => guarded(() => showClipboardDialog({ doc, invoke, onError: (e) => toast(String(e)) })),
-    config: () => guarded(() => showConfigDialog({ doc, invoke, onSaved: (snap) => ctrl.applySnapshot(snap), onError: (e) => toast(String(e)) })),
+    config: () => guarded(() => showConfigDialog({
+      doc,
+      invoke,
+      onSaved: (snap) => ctrl.applySnapshot(snap),
+      onError: (e) => toast(String(e)),
+      onOpenUpdate: () => actions.update(),
+    })),
+    update: () => showUpdateDialog({
+      doc,
+      invoke,
+      currentVersion: appVersion,
+      gameLoaded: !!ctrl.state.snapshot?.loaded,
+      subscribeProgress: (fn) => {
+        updaterProgressListeners.add(fn);
+        return () => updaterProgressListeners.delete(fn);
+      },
+      onError: (e) => toast(String(e), 10000),
+    }),
     macro: () => showMacroDialog({ doc, macros, invokeAi, onError: (e) => toast(String(e)) }),
     llm: () => guarded(() => showLlmDialog({ doc, invoke, onSaved: (config) => {
       ++subtitleToggleVersion;
@@ -1582,6 +1743,8 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   if (listen) {
     listen("llm-async-chunk", (e) => ctrl.onAsyncChunk(e.payload)).catch(() => {});
     listen("llm-stream", (e) => onAiStream(e.payload)).catch(() => {});
+    listen("comfyui-progress", (e) => onComfyProgress(e.payload)).catch(() => {});
+    listen("updater-progress", (e) => { for (const fn of updaterProgressListeners) fn(e.payload); }).catch(() => {});
     listen("menu-action", (e) => runAction(e.payload)).catch(() => {});
     const overlay = $("drop-overlay");
     listen("tauri://drag-enter", () => overlay.classList.remove("hidden")).catch(() => {});
@@ -1592,7 +1755,14 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
       if (path) guarded(() => openDropped(path));
     }).catch(() => {});
   }
-  invoke("get_ui_env", {}).then((env) => { if (env?.mica) root.dataset.mica = "1"; }).catch(() => {});
+  invoke("get_ui_env", {}).then((env) => {
+    if (env?.mica) root.dataset.mica = "1";
+    if (env?.app_version) {
+      appVersion = env.app_version;
+      const verEl = $("launcher-version");
+      if (verEl) verEl.textContent = `v${appVersion}`;
+    }
+  }).catch(() => {});
 
   // App shortcuts run in the capture phase so they win over the input box and the game.
   win.addEventListener("keydown", (e) => {
@@ -1717,6 +1887,7 @@ export function bootDom({ window: win = globalThis.window, invoke = detectInvoke
   });
 
   syncChoiceFilter();
+  $("ai-image-auto").disabled = $("ai-image-draft").disabled = !ctrl.state.snapshot?.loaded;
   ctrl.init().then(() => macros.refresh().catch(() => {})).then(() => focusInput());
   return { ctrl, macros, actions, runAction };
 }

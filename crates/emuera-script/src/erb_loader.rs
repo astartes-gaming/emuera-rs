@@ -3022,5 +3022,15 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
                 collect_expr_user_calls(expr, out);
             }
         }
+        InstructionArg::LlmImage(a) => {
+            collect_expr_user_calls(&a.prompt, out);
+            collect_expr_user_calls(&a.gid, out);
+            for expr in [&a.sprite_name, &a.negative, &a.width, &a.height, &a.seed]
+                .into_iter()
+                .flatten()
+            {
+                collect_expr_user_calls(expr, out);
+            }
+        }
     }
 }

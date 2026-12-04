@@ -1,11 +1,18 @@
 //! OpenAI-compatible HTTP LLM client and configuration store.
 
 mod client;
+mod comfyui;
 mod config;
 
 pub use client::{
     ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatUsage, ConnectionTestResult, LlmClient,
     LlmError, ModelInfo,
+};
+pub use comfyui::{
+    ComfyConnectionTestResult, ComfyGenerateRequest, ComfyGeneratedImage, ComfyLatentType,
+    ComfyLoaderMode, ComfyModelCatalog, ComfyPresetSuggestion, ComfyProgress, ComfyUiClient,
+    ComfyUiConfig, MAX_COMFY_IMAGE_BYTES, build_workflow_prompt, compose_prompts,
+    evaluate_comfyui_send_policy, needs_external_components, resolve_seed, suggest_comfy_preset,
 };
 pub use config::{LLM_CONFIG_FILE_NAME, LlmConfig, ReasoningEffort, load_config, save_config};
 

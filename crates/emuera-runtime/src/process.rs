@@ -257,6 +257,10 @@ impl Process {
         self.llm_state.ready = ready;
     }
 
+    pub fn set_comfyui_ready(&mut self, ready: bool) {
+        self.llm_state.comfyui_ready = ready;
+    }
+
     pub fn pending_async(&self) -> Option<&AsyncLlmRequest> {
         self.llm_state.pending.as_ref()
     }
@@ -308,6 +312,60 @@ impl Process {
                     -status
                 };
                 vars.set_result(count);
+            }
+            AsyncLlmKind::ImageGen { gid, sprite_name, .. } => {
+                if ok {
+                    let decoded = response
+                        .image_bytes
+                        .as_deref()
+                        .ok_or_else(|| "ComfyUI の応答に画像データがありません".to_owned())
+                        .and_then(|bytes| {
+                            emuera_content::load_image_from_memory(bytes)
+                                .map_err(|e| format!("生成画像のデコードに失敗しました: {e}"))
+                        });
+                    match decoded {
+                        Ok(rgba) => {
+                            let w_ok = i32::try_from(rgba.width())
+                                .ok()
+                                .filter(|&w| (1..=emuera_content::MAX_IMAGE_SIZE).contains(&w));
+                            let h_ok = i32::try_from(rgba.height())
+                                .ok()
+                                .filter(|&h| (1..=emuera_content::MAX_IMAGE_SIZE).contains(&h));
+                            if let (Some(w), Some(h)) = (w_ok, h_ok) {
+                                let contents = &mut self.game.contents;
+                                contents.graphics_mut(gid).g_create_from_image(rgba);
+                                if !sprite_name.is_empty() {
+                                    let sprite = emuera_content::SpriteG::new(
+                                        contents.graphics(gid).expect("created graphics"),
+                                        emuera_content::Rect::new(0, 0, w, h),
+                                    );
+                                    contents.insert_sprite(
+                                        &sprite_name,
+                                        emuera_content::Sprite::SpriteG(sprite),
+                                    );
+                                }
+                                vars.set_result(0);
+                                vars.set_results(if !sprite_name.is_empty() {
+                                    sprite_name
+                                } else {
+                                    response.text
+                                });
+                            } else {
+                                state.last_error = "生成画像のサイズが許容範囲外です".into();
+                                vars.set_result(AsyncLlmStatus::OfflineOrError as i64);
+                                vars.set_results("");
+                            }
+                        }
+                        Err(err) => {
+                            state.last_error = err;
+                            vars.set_result(AsyncLlmStatus::OfflineOrError as i64);
+                            vars.set_results("");
+                        }
+                    }
+                } else {
+                    vars.set_result(status);
+                    vars.set_results("");
+                }
             }
             kind => {
                 if matches!(kind, AsyncLlmKind::Json { .. }) {

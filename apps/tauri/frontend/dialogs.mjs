@@ -376,7 +376,7 @@ function tabs(doc, defs) {
 
 // ------------------------------------------------------------------ ConfigDialog
 
-export async function showConfigDialog({ doc, invoke, onSaved, onError }) {
+export async function showConfigDialog({ doc, invoke, onSaved, onError, onOpenUpdate }) {
   const model = createConfigModel(invoke);
   await model.load();
   const m = openModal(doc, "コンフィグ", { wide: true });
@@ -490,8 +490,18 @@ export async function showConfigDialog({ doc, invoke, onSaved, onError }) {
     },
   });
   resetAll.disabled = !model.hasDefaults;
+  const footLeft = [resetAll];
+  if (onOpenUpdate) {
+    footLeft.push(el(doc, "button", {
+      type: "button",
+      id: "cfg-open-update",
+      class: "ghost",
+      text: "アップデートを確認…",
+      onclick: () => onOpenUpdate(),
+    }));
+  }
   m.foot.append(
-    resetAll,
+    ...footLeft,
     el(doc, "span", { class: "spacer" }),
     el(doc, "button", { type: "button", id: "cfg-cancel", text: "キャンセル", onclick: m.close }),
     el(doc, "button", { type: "button", id: "cfg-save", text: "保存 (適用のみ)", onclick: () => act(false) }),
@@ -709,7 +719,6 @@ export function showMacroDialog({ doc, macros, invokeAi, onError }) {
 
 export const LLM_PRESETS = [
   { id: "lmstudio", label: "LM Studio", base_url: "http://localhost:1234/v1", api_key: "", reasoning_effort: "none" },
-  { id: "strata", label: "Strata", base_url: "http://127.0.0.1:8080/v1", api_key: "", reasoning_effort: "low" },
   { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1", api_key: null, reasoning_effort: null },
 ];
 
@@ -776,6 +785,135 @@ function setLlmField(target, key, raw) {
   }
 }
 
+export const DEFAULT_COMFYUI_CONFIG = {
+  enabled: false,
+  base_url: "http://127.0.0.1:8188",
+  api_key: "",
+  timeout_secs: 180,
+  workflow_json: "",
+  loader_mode: "checkpoint",
+  checkpoint: "",
+  unet_name: "",
+  unet_weight_dtype: "default",
+  clip_name: "",
+  clip_name2: "",
+  clip_type: "",
+  vae_name: "",
+  latent_type: "standard",
+  sampler_name: "euler",
+  scheduler: "normal",
+  default_negative: "lowres, bad anatomy, bad hands, text, error, watermark, blurry",
+  style_prefix: "",
+  width: 768,
+  height: 1024,
+  steps: 20,
+  cfg: 7.0,
+  free_vram_after: false,
+  remote_policy: "local_only",
+};
+
+const DEFAULT_SINGLE_CLIP_TYPES = [
+  "stable_diffusion", "stable_cascade", "sd3", "stable_audio", "mochi",
+  "ltxv", "pixart", "cosmos", "lumina2", "wan", "hidream", "chroma",
+  "ace", "omnigen2", "qwen_image", "hunyuan_image",
+];
+
+const DEFAULT_DUAL_CLIP_TYPES = [
+  "sdxl", "sd3", "flux", "hunyuan_video", "hidream", "hunyuan_image", "hunyuan_video_15",
+];
+
+const EMPTY_COMFY_CATALOG = {
+  checkpoints: [], unets: [], unet_weight_dtypes: [], clips: [],
+  clip_types: [], dual_clip_types: [], vaes: [], samplers: [], schedulers: [],
+};
+
+function applyComfyField(target, key, raw) {
+  switch (key) {
+    case "enabled":
+    case "free_vram_after":
+      target[key] = !!raw;
+      return true;
+    case "remote_policy":
+      if (!["local_only", "confirm_remote", "allow_remote"].includes(raw)) return false;
+      target.remote_policy = raw;
+      return true;
+    case "loader_mode":
+      if (!["checkpoint", "unet"].includes(raw)) return false;
+      target.loader_mode = raw;
+      return true;
+    case "unet_weight_dtype":
+      if (!["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"].includes(raw)) return false;
+      target.unet_weight_dtype = raw;
+      return true;
+    case "latent_type":
+      if (!["standard", "sd3"].includes(raw)) return false;
+      target.latent_type = raw;
+      return true;
+    case "base_url": {
+      const v = String(raw ?? "").trim();
+      if (!isLlmEndpoint(v)) return false;
+      target.base_url = v;
+      return true;
+    }
+    case "api_key":
+    case "checkpoint":
+    case "unet_name":
+    case "clip_name":
+    case "clip_name2":
+    case "clip_type":
+    case "vae_name":
+    case "sampler_name":
+    case "scheduler":
+    case "style_prefix":
+    case "default_negative":
+      target[key] = String(raw ?? "");
+      return true;
+    case "width":
+    case "height": {
+      const n = Number(String(raw).trim());
+      if (!Number.isInteger(n) || n < 64 || n > 4096) return false;
+      target[key] = n;
+      return true;
+    }
+    case "steps": {
+      const n = Number(String(raw).trim());
+      if (!Number.isInteger(n) || n < 1 || n > 150) return false;
+      target.steps = n;
+      return true;
+    }
+    case "cfg": {
+      const n = Number(String(raw).trim());
+      if (!Number.isFinite(n) || n < 0 || n > 30) return false;
+      target.cfg = n;
+      return true;
+    }
+    case "timeout_secs": {
+      const n = Number(String(raw).trim());
+      if (!Number.isInteger(n) || n < 5 || n > 600) return false;
+      target.timeout_secs = n;
+      return true;
+    }
+    case "workflow_json": {
+      const s = String(raw ?? "");
+      if (s.trim() === "") {
+        target.workflow_json = "";
+        return true;
+      }
+      try {
+        const substituted = s.replace(/\{\{(?:seed|width|height|steps|cfg)\}\}/g, "1");
+        const parsed = JSON.parse(substituted);
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") return false;
+        target.workflow_json = s;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    default:
+      return false;
+  }
+}
+
 export function showRemoteConfirmDialog({ doc, endpoint, preview, signal }) {
   if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -835,20 +973,34 @@ export function createLlmModel(invoke, confirmRemote) {
   let draft = null;
   const model = {
     models: [],
+    comfyCheckpoints: [],
+    comfyCatalog: null,
     lastTest: null,
+    lastComfyTest: null,
     busy: false,
     get config() { return draft; },
     get dirty() { return JSON.stringify(original) !== JSON.stringify(draft); },
+    comfyDraft() {
+      return { ...DEFAULT_COMFYUI_CONFIG, ...(draft?.comfyui ?? {}) };
+    },
     async load() {
       const cfg = await invoke("get_llm_config", {});
       original = JSON.parse(JSON.stringify(cfg));
       draft = JSON.parse(JSON.stringify(cfg));
       model.lastTest = null;
+      model.lastComfyTest = null;
       return model;
     },
     set(key, raw) {
       if (!draft) return false;
       return setLlmField(draft, key, raw);
+    },
+    setComfyField(key, raw) {
+      if (!draft) return false;
+      const next = { ...DEFAULT_COMFYUI_CONFIG, ...(draft.comfyui ?? {}) };
+      if (!applyComfyField(next, key, raw)) return false;
+      draft.comfyui = next;
+      return true;
     },
     setProfileField(profileKey, field, raw) {
       if (!draft || !LLM_PROFILE_KEYS.includes(profileKey) || !PROFILE_FIELDS.includes(field)) return false;
@@ -890,6 +1042,7 @@ export function createLlmModel(invoke, confirmRemote) {
       if (!original) return;
       draft = JSON.parse(JSON.stringify(original));
       model.lastTest = null;
+      model.lastComfyTest = null;
     },
     async fetchModels(allowRemote = false) {
       if (!draft) throw new Error("LLM設定が読み込まれていません");
@@ -915,6 +1068,75 @@ export function createLlmModel(invoke, confirmRemote) {
         if (res === null) return null;
         model.lastTest = unwrapLlmOutcome(res);
         return model.lastTest;
+      } finally {
+        model.busy = false;
+      }
+    },
+    async fetchComfyCheckpoints(allowRemote = false) {
+      if (!draft) throw new Error("LLM設定が読み込まれていません");
+      model.busy = true;
+      try {
+        const res = await connectionRequest("list_comfyui_checkpoints", { config: model.comfyDraft() }, allowRemote);
+        if (res === null) return null;
+        const data = unwrapLlmOutcome(res);
+        model.comfyCheckpoints = Array.isArray(data) ? data : [];
+        return model.comfyCheckpoints;
+      } finally {
+        model.busy = false;
+      }
+    },
+    async fetchComfyModels(allowRemote = false) {
+      if (!draft) throw new Error("LLM設定が読み込まれていません");
+      model.busy = true;
+      try {
+        const res = await connectionRequest("list_comfyui_models", { config: model.comfyDraft() }, allowRemote);
+        if (res === null) return null;
+        const data = unwrapLlmOutcome(res);
+        model.comfyCatalog = data && typeof data === "object" ? data : { ...EMPTY_COMFY_CATALOG };
+        model.comfyCheckpoints = Array.isArray(model.comfyCatalog.checkpoints)
+          ? model.comfyCatalog.checkpoints
+          : [];
+        return model.comfyCatalog;
+      } finally {
+        model.busy = false;
+      }
+    },
+    async suggestComfyPreset(loaderMode, modelName) {
+      if (!draft) throw new Error("LLM設定が読み込まれていません");
+      return invoke("suggest_comfyui_preset", {
+        loader_mode: loaderMode ?? "checkpoint",
+        model_name: String(modelName ?? ""),
+        catalog: model.comfyCatalog ?? EMPTY_COMFY_CATALOG,
+      });
+    },
+    applyComfySuggestion(suggestion) {
+      if (!draft || !suggestion?.matched) return false;
+      let changed = true;
+      for (const [key, val] of [
+        ["loader_mode", suggestion.loader_mode],
+        ["unet_weight_dtype", suggestion.unet_weight_dtype ?? "default"],
+        ["clip_name", suggestion.clip_name ?? ""],
+        ["clip_name2", suggestion.clip_name2 ?? ""],
+        ["clip_type", suggestion.clip_type ?? ""],
+        ["vae_name", suggestion.vae_name ?? ""],
+        ["latent_type", suggestion.latent_type ?? "standard"],
+        ["sampler_name", suggestion.sampler_name ?? "euler"],
+        ["scheduler", suggestion.scheduler ?? "normal"],
+      ]) {
+        if (val != null) changed = model.setComfyField(key, val) && changed;
+      }
+      if (suggestion.steps != null) changed = model.setComfyField("steps", suggestion.steps) && changed;
+      if (suggestion.cfg != null) changed = model.setComfyField("cfg", suggestion.cfg) && changed;
+      return changed;
+    },
+    async testComfyConnection(allowRemote = false) {
+      if (!draft) throw new Error("LLM設定が読み込まれていません");
+      model.busy = true;
+      try {
+        const res = await connectionRequest("test_comfyui_connection", { config: model.comfyDraft() }, allowRemote);
+        if (res === null) return null;
+        model.lastComfyTest = unwrapLlmOutcome(res);
+        return model.lastComfyTest;
       } finally {
         model.busy = false;
       }
@@ -986,7 +1208,7 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     ...LLM_PROFILE_KEYS.map((key) => el(doc, "option", { value: key, text: LLM_PROFILE_LABELS[key] })),
   );
   const embeddingNote = el(doc, "p", { class: "llm-caution",
-    text: "単一 GPU で Strata（VRAM 約 15.6 GB）と Embedding モデルを同時に使うと、VRAM が不足する場合があります。" });
+    text: "単一 GPU で大規模なローカル LLM と Embedding モデルを同時に使うと、VRAM が不足する場合があります。" });
   const profileControls = [
     ["model", "モデル", "text"], ["reasoning_effort", "推論レベル", "select"],
     ["max_tokens", "最大トークン数", "number"], ["temperature", "Temperature", "number"],
@@ -1026,6 +1248,193 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     caution.hidden = local || cfg().remote_policy !== "allow_remote";
   };
   const tracked = [enabledIn, baseUrlIn, apiKeyIn, modelIn, effortSel, tempIn, maxTokIn, timeoutIn, sysPromptIn];
+
+  const comfyEnabledIn = el(doc, "input", { type: "checkbox", id: "comfy-enabled" });
+  const comfyBaseUrlIn = el(doc, "input", { type: "text", id: "comfy-base-url", placeholder: "http://127.0.0.1:8188" });
+  const comfyBadge = el(doc, "span", { class: "llm-endpoint-badge" });
+  const comfyPolicySel = el(doc, "select", { id: "comfy-remote-policy", "aria-label": "ComfyUI 外部送信ポリシー" },
+    el(doc, "option", { value: "local_only", text: "推奨・ローカル限定" }),
+    el(doc, "option", { value: "confirm_remote", text: "送信前に確認" }),
+    el(doc, "option", { value: "allow_remote", text: "常に許可" }),
+  );
+  const comfyApiKeyIn = el(doc, "input", { type: "password", id: "comfy-api-key", autocomplete: "off", placeholder: "ローカル環境では空欄可" });
+  const comfyToggleKeyBtn = el(doc, "button", { type: "button", text: "表示" });
+  comfyToggleKeyBtn.addEventListener("click", () => {
+    const show = comfyApiKeyIn.type === "password";
+    comfyApiKeyIn.type = show ? "text" : "password";
+    comfyToggleKeyBtn.textContent = show ? "隠す" : "表示";
+  });
+  const comfyQuickModelSel = el(doc, "select", { id: "comfy-quick-model" },
+    el(doc, "option", { value: "", text: "（モデル一覧を取得後に Checkpoint / UNET を選択）" }),
+  );
+  const comfyAutoDetectIn = el(doc, "input", { type: "checkbox", id: "comfy-auto-detect" });
+  comfyAutoDetectIn.checked = true;
+  const comfyAutoFillBtn = el(doc, "button", { type: "button", id: "comfy-auto-fill", text: "現在のモデルから自動補完" });
+  const comfyAutoStatusBox = el(doc, "div", { id: "comfy-auto-status", class: "llm-auto-status hidden" });
+  const comfyLoaderModeSel = el(doc, "select", { id: "comfy-loader-mode" },
+    el(doc, "option", { value: "checkpoint", text: "チェックポイント (CheckpointLoaderSimple)" }),
+    el(doc, "option", { value: "unet", text: "拡散モデル個別読込 (UNETLoader)" }),
+  );
+  const comfyCkptList = el(doc, "datalist", { id: "comfy-checkpoint-list" });
+  const comfyCkptIn = el(doc, "input", { type: "text", id: "comfy-checkpoint", list: "comfy-checkpoint-list", placeholder: "空欄時は ComfyUI の先頭モデルを自動選択" });
+  const comfyFetchBtn = el(doc, "button", { type: "button", id: "comfy-fetch-checkpoints", text: "モデル一覧を取得" });
+  const comfyUnetList = el(doc, "datalist", { id: "comfy-unet-list" });
+  const comfyUnetIn = el(doc, "input", { type: "text", id: "comfy-unet-name", list: "comfy-unet-list", placeholder: "空欄時は diffusion_models 先頭を自動選択" });
+  const comfyUnetDtypeSel = el(doc, "select", { id: "comfy-unet-dtype" },
+    el(doc, "option", { value: "default", text: "default" }),
+    el(doc, "option", { value: "fp8_e4m3fn", text: "fp8_e4m3fn" }),
+    el(doc, "option", { value: "fp8_e4m3fn_fast", text: "fp8_e4m3fn_fast" }),
+    el(doc, "option", { value: "fp8_e5m2", text: "fp8_e5m2" }),
+  );
+  const comfyClipList = el(doc, "datalist", { id: "comfy-clip-list" });
+  const comfyClipIn = el(doc, "input", { type: "text", id: "comfy-clip-name", list: "comfy-clip-list", placeholder: "任意: checkpoint 未同梱時 (例: JANIMA_v10_txt.safetensors)" });
+  const comfyClip2In = el(doc, "input", { type: "text", id: "comfy-clip-name2", list: "comfy-clip-list", placeholder: "任意: 2つ目指定時 DualCLIPLoader を使用 (例: t5xxl_fp8_e4m3fn.safetensors)" });
+  const comfyClipTypeList = el(doc, "datalist", { id: "comfy-clip-type-list" });
+  const comfyClipTypeIn = el(doc, "input", { type: "text", id: "comfy-clip-type", list: "comfy-clip-type-list", placeholder: "空欄時: 単体=stable_diffusion / Dual=flux (Anima=stable_diffusion)" });
+  const comfyVaeList = el(doc, "datalist", { id: "comfy-vae-list" });
+  const comfyVaeIn = el(doc, "input", { type: "text", id: "comfy-vae-name", list: "comfy-vae-list", placeholder: "任意: checkpoint 未同梱時 (例: qwen_image_vae.safetensors / ae.safetensors)" });
+  const comfyLatentSel = el(doc, "select", { id: "comfy-latent-type" },
+    el(doc, "option", { value: "standard", text: "標準 4ch (EmptyLatentImage / SD1.5・SDXL・Illustrious・Anima)" }),
+    el(doc, "option", { value: "sd3", text: "16ch (EmptySD3LatentImage / Flux・SD3・Z-Image・Qwen)" }),
+  );
+  const comfySamplerList = el(doc, "datalist", { id: "comfy-sampler-list" });
+  const comfySamplerIn = el(doc, "input", { type: "text", id: "comfy-sampler-name", list: "comfy-sampler-list", placeholder: "euler / er_sde / dpmpp_2m 等" });
+  const comfySchedulerList = el(doc, "datalist", { id: "comfy-scheduler-list" });
+  const comfySchedulerIn = el(doc, "input", { type: "text", id: "comfy-scheduler", list: "comfy-scheduler-list", placeholder: "normal / simple / sgm_uniform 等" });
+  const comfyWidthIn = el(doc, "input", { type: "number", id: "comfy-width", min: "64", max: "4096" });
+  const comfyHeightIn = el(doc, "input", { type: "number", id: "comfy-height", min: "64", max: "4096" });
+  const comfyStepsIn = el(doc, "input", { type: "number", id: "comfy-steps", min: "1", max: "150" });
+  const comfyCfgIn = el(doc, "input", { type: "number", id: "comfy-cfg", step: "0.5", min: "0", max: "30" });
+  const comfyTimeoutIn = el(doc, "input", { type: "number", id: "comfy-timeout", min: "5", max: "600" });
+  const comfyStyleIn = el(doc, "input", { type: "text", id: "comfy-style-prefix", placeholder: "例: masterpiece, best quality" });
+  const comfyNegIn = el(doc, "textarea", { id: "comfy-default-negative", class: "llm-textarea", rows: "2", placeholder: "既定のネガティブプロンプト" });
+  const comfyFreeVramIn = el(doc, "input", { type: "checkbox", id: "comfy-free-vram" });
+  const comfyWorkflowIn = el(doc, "textarea", {
+    id: "comfy-workflow-json",
+    class: "llm-textarea",
+    rows: "4",
+    placeholder: "空欄時は標準 txt2img を使用。カスタム時は {{prompt}} / {{negative}} / {{seed}} / {{width}} / {{height}} / {{steps}} / {{cfg}} / {{checkpoint}} が使えます",
+  });
+  const comfyTestBtn = el(doc, "button", { type: "button", id: "comfy-test-btn", text: "ComfyUI 接続テスト" });
+  const comfyResultBox = el(doc, "div", { id: "comfy-test-result", class: "llm-test-result hidden" });
+  const comfyTracked = [
+    comfyEnabledIn, comfyBaseUrlIn, comfyPolicySel, comfyApiKeyIn, comfyLoaderModeSel,
+    comfyCkptIn, comfyUnetIn, comfyUnetDtypeSel, comfyClipIn, comfyClip2In, comfyClipTypeIn,
+    comfyVaeIn, comfyLatentSel, comfySamplerIn, comfySchedulerIn,
+    comfyWidthIn, comfyHeightIn, comfyStepsIn, comfyCfgIn, comfyTimeoutIn,
+    comfyStyleIn, comfyNegIn, comfyFreeVramIn, comfyWorkflowIn,
+  ];
+  const comfyCkptRow = el(doc, "div", { class: "cfg-row" },
+    el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-checkpoint", class: "cfg-label", text: "チェックポイント名" })),
+    el(doc, "div", { class: "cfg-control" }, comfyCkptIn, comfyCkptList));
+  const comfyUnetRow = el(doc, "div", { class: "cfg-row" },
+    el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-unet-name", class: "cfg-label", text: "拡散モデル (UNETLoader)" })),
+    el(doc, "div", { class: "cfg-control" }, comfyUnetIn, comfyUnetList));
+  const comfyUnetDtypeRow = el(doc, "div", { class: "cfg-row" },
+    el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-unet-dtype", class: "cfg-label", text: "UNET 量子化 (weight_dtype)" })),
+    el(doc, "div", { class: "cfg-control" }, comfyUnetDtypeSel));
+  const fillDatalist = (dl, items) => {
+    dl.replaceChildren(...(items ?? []).map((name) => el(doc, "option", { value: name })));
+  };
+  let quickModelKeys = new Set();
+  const syncComfyQuickModel = () => {
+    const cc = model.comfyDraft();
+    const mode = cc.loader_mode === "unet" ? "unet" : "checkpoint";
+    const name = mode === "unet" ? (cc.unet_name ?? "").trim() : (cc.checkpoint ?? "").trim();
+    const key = name ? `${mode}::${name}` : "";
+    comfyQuickModelSel.value = quickModelKeys.has(key) ? key : "";
+  };
+  const syncComfyClipTypes = () => {
+    const dual = comfyClip2In.value.trim() !== "";
+    const cat = model.comfyCatalog;
+    const list = dual
+      ? (cat?.dual_clip_types?.length ? cat.dual_clip_types : DEFAULT_DUAL_CLIP_TYPES)
+      : (cat?.clip_types?.length ? cat.clip_types : DEFAULT_SINGLE_CLIP_TYPES);
+    fillDatalist(comfyClipTypeList, list);
+  };
+  const applyComfyCatalog = (cat) => {
+    if (!cat) return;
+    fillDatalist(comfyCkptList, cat.checkpoints);
+    fillDatalist(comfyUnetList, cat.unets);
+    fillDatalist(comfyClipList, cat.clips);
+    fillDatalist(comfyVaeList, cat.vaes);
+    fillDatalist(comfySamplerList, cat.samplers);
+    fillDatalist(comfySchedulerList, cat.schedulers);
+
+    quickModelKeys = new Set();
+    const opts = [el(doc, "option", { value: "", text: "（選択すると CLIP / VAE・方式を自動設定）" })];
+    if (cat.checkpoints?.length) {
+      const grp = el(doc, "optgroup", { label: "Checkpoints (CheckpointLoaderSimple)" },
+        ...cat.checkpoints.map((name) => {
+          const val = `checkpoint::${name}`;
+          quickModelKeys.add(val);
+          return el(doc, "option", { value: val, text: name });
+        }));
+      opts.push(grp);
+    }
+    if (cat.unets?.length) {
+      const grp = el(doc, "optgroup", { label: "Diffusion Models (UNETLoader)" },
+        ...cat.unets.map((name) => {
+          const val = `unet::${name}`;
+          quickModelKeys.add(val);
+          return el(doc, "option", { value: val, text: name });
+        }));
+      opts.push(grp);
+    }
+    comfyQuickModelSel.replaceChildren(...opts);
+    syncComfyQuickModel();
+    syncComfyClipTypes();
+  };
+  const syncComfyMode = () => {
+    const unetMode = comfyLoaderModeSel.value === "unet";
+    comfyCkptRow.hidden = unetMode;
+    comfyUnetRow.hidden = !unetMode;
+    comfyUnetDtypeRow.hidden = !unetMode;
+    comfyClipIn.placeholder = unetMode
+      ? "必須: text_encoders 内 (例: clip_l.safetensors / qwen_3_06b_base.safetensors)"
+      : "任意: checkpoint 未同梱時 (例: JANIMA_v10_txt.safetensors)";
+    comfyVaeIn.placeholder = unetMode
+      ? "必須: 外部 VAE (例: ae.safetensors / qwen_image_vae.safetensors)"
+      : "任意: checkpoint 未同梱時 (例: qwen_image_vae.safetensors / ae.safetensors)";
+    syncComfyClipTypes();
+  };
+  const syncComfyEndpoint = () => {
+    const cc = model.comfyDraft();
+    const local = isLoopbackUrl(cc.base_url);
+    comfyBadge.textContent = local ? "LOCAL" : "REMOTE";
+    comfyBadge.dataset.remote = String(!local);
+  };
+  const syncComfy = () => {
+    const cc = model.comfyDraft();
+    comfyEnabledIn.checked = !!cc.enabled;
+    comfyBaseUrlIn.value = cc.base_url ?? "";
+    comfyPolicySel.value = cc.remote_policy ?? "local_only";
+    comfyApiKeyIn.value = cc.api_key ?? "";
+    comfyLoaderModeSel.value = cc.loader_mode ?? "checkpoint";
+    comfyCkptIn.value = cc.checkpoint ?? "";
+    comfyUnetIn.value = cc.unet_name ?? "";
+    comfyUnetDtypeSel.value = cc.unet_weight_dtype ?? "default";
+    comfyClipIn.value = cc.clip_name ?? "";
+    comfyClip2In.value = cc.clip_name2 ?? "";
+    comfyClipTypeIn.value = cc.clip_type ?? "";
+    comfyVaeIn.value = cc.vae_name ?? "";
+    comfyLatentSel.value = cc.latent_type ?? "standard";
+    comfySamplerIn.value = cc.sampler_name ?? "euler";
+    comfySchedulerIn.value = cc.scheduler ?? "normal";
+    comfyWidthIn.value = cc.width ?? 768;
+    comfyHeightIn.value = cc.height ?? 1024;
+    comfyStepsIn.value = cc.steps ?? 20;
+    comfyCfgIn.value = cc.cfg ?? 7.0;
+    comfyTimeoutIn.value = cc.timeout_secs ?? 180;
+    comfyStyleIn.value = cc.style_prefix ?? "";
+    comfyNegIn.value = cc.default_negative ?? "";
+    comfyFreeVramIn.checked = !!cc.free_vram_after;
+    comfyWorkflowIn.value = cc.workflow_json ?? "";
+    syncComfyEndpoint();
+    syncComfyMode();
+    syncComfyQuickModel();
+    comfyTracked.forEach((ctrl) => ctrl.classList.remove("invalid"));
+  };
   const syncFromDraft = () => {
     const c = cfg();
     enabledIn.checked = !!c.enabled;
@@ -1043,9 +1452,130 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     translateLang.value = c.translate_lang ?? "ja";
     syncEndpoint();
     syncProfile();
+    syncComfy();
     tracked.forEach((ctrl) => ctrl.classList.remove("invalid"));
   };
   syncFromDraft();
+
+  const bindComfy = (input, key, read = () => input.value) => {
+    const evt = input.type === "checkbox" || input.tagName === "SELECT" ? "change" : "input";
+    input.addEventListener(evt, () => {
+      input.classList.toggle("invalid", !model.setComfyField(key, read()));
+    });
+  };
+  bindComfy(comfyEnabledIn, "enabled", () => comfyEnabledIn.checked);
+  bindComfy(comfyBaseUrlIn, "base_url");
+  comfyBaseUrlIn.addEventListener("input", syncComfyEndpoint);
+  bindComfy(comfyPolicySel, "remote_policy");
+  bindComfy(comfyApiKeyIn, "api_key");
+  bindComfy(comfyLoaderModeSel, "loader_mode");
+  comfyLoaderModeSel.addEventListener("change", syncComfyMode);
+  bindComfy(comfyCkptIn, "checkpoint");
+  bindComfy(comfyUnetIn, "unet_name");
+  bindComfy(comfyUnetDtypeSel, "unet_weight_dtype");
+  bindComfy(comfyClipIn, "clip_name");
+  bindComfy(comfyClip2In, "clip_name2");
+  comfyClip2In.addEventListener("input", syncComfyClipTypes);
+  bindComfy(comfyClipTypeIn, "clip_type");
+  bindComfy(comfyVaeIn, "vae_name");
+  bindComfy(comfyLatentSel, "latent_type");
+  bindComfy(comfySamplerIn, "sampler_name");
+  bindComfy(comfySchedulerIn, "scheduler");
+  bindComfy(comfyWidthIn, "width");
+  bindComfy(comfyHeightIn, "height");
+  bindComfy(comfyStepsIn, "steps");
+  bindComfy(comfyCfgIn, "cfg");
+  bindComfy(comfyTimeoutIn, "timeout_secs");
+  bindComfy(comfyStyleIn, "style_prefix");
+  bindComfy(comfyNegIn, "default_negative");
+  bindComfy(comfyFreeVramIn, "free_vram_after", () => comfyFreeVramIn.checked);
+  bindComfy(comfyWorkflowIn, "workflow_json");
+
+  const comfyShowResult = (ok, title, lines = []) => {
+    comfyResultBox.className = `llm-test-result ${ok ? "ok" : "err"}`;
+    comfyResultBox.replaceChildren(el(doc, "div", { class: "llm-meta", text: title }));
+    for (const line of lines) {
+      if (line) comfyResultBox.appendChild(el(doc, "div", { class: "llm-reply", text: line }));
+    }
+  };
+  let autoDetectSeq = 0;
+  const showComfyAutoStatus = (hasWarn, title, warnings = []) => {
+    if (!title && !warnings.length) {
+      comfyAutoStatusBox.className = "llm-auto-status hidden";
+      comfyAutoStatusBox.replaceChildren();
+      return;
+    }
+    comfyAutoStatusBox.className = `llm-auto-status ${hasWarn ? "warn" : "ok"}`;
+    const nodes = [];
+    if (title) nodes.push(el(doc, "div", { class: "llm-meta", text: title }));
+    for (const w of warnings) {
+      if (w) nodes.push(el(doc, "div", { class: "llm-reply", text: w }));
+    }
+    comfyAutoStatusBox.replaceChildren(...nodes);
+  };
+  const runComfyAutoDetect = async (loaderMode, modelName, { showWhenUnmatched = false } = {}) => {
+    const seq = ++autoDetectSeq;
+    const trimmed = String(modelName ?? "").trim();
+    if (!trimmed) {
+      if (showWhenUnmatched) showComfyAutoStatus(true, "モデル名が未入力です");
+      else showComfyAutoStatus(false, "", []);
+      return null;
+    }
+    try {
+      const res = await model.suggestComfyPreset(loaderMode, trimmed);
+      if (seq !== autoDetectSeq || !res) return null;
+      const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+      if (res.matched) {
+        model.applyComfySuggestion(res);
+        syncComfy();
+        const clipText = res.clip_name2
+          ? `${res.clip_name || "?"} + ${res.clip_name2}`
+          : (res.clip_name || "同梱/なし");
+        const vaeText = res.vae_name || "同梱/なし";
+        const stepsText = res.steps != null ? `${res.steps} steps` : "-";
+        const cfgText = res.cfg != null ? `CFG ${res.cfg}` : "-";
+        const summary = `自動設定 [${res.family_label}]: CLIP=${clipText} / VAE=${vaeText} / ${res.sampler_name}・${res.scheduler} / ${stepsText} / ${cfgText}`;
+        showComfyAutoStatus(warnings.length > 0, summary, warnings);
+      } else if (showWhenUnmatched || warnings.length) {
+        showComfyAutoStatus(true, `${res.family_label || "判定不可"}`, warnings);
+      }
+      return res;
+    } catch (e) {
+      if (showWhenUnmatched) showComfyAutoStatus(true, "自動補完に失敗しました", [String(e)]);
+      return null;
+    }
+  };
+  comfyQuickModelSel.addEventListener("change", async () => {
+    const raw = comfyQuickModelSel.value;
+    if (!raw) return;
+    const idx = raw.indexOf("::");
+    if (idx <= 0) return;
+    const mode = raw.slice(0, idx);
+    const name = raw.slice(idx + 2);
+    model.setComfyField("loader_mode", mode);
+    model.setComfyField(mode === "unet" ? "unet_name" : "checkpoint", name);
+    syncComfy();
+    if (comfyAutoDetectIn.checked) {
+      await runComfyAutoDetect(mode, name, { showWhenUnmatched: true });
+    }
+  });
+  comfyAutoFillBtn.addEventListener("click", async () => {
+    const mode = comfyLoaderModeSel.value === "unet" ? "unet" : "checkpoint";
+    const name = (mode === "unet" ? comfyUnetIn.value : comfyCkptIn.value).trim();
+    await runComfyAutoDetect(mode, name, { showWhenUnmatched: true });
+  });
+  comfyCkptIn.addEventListener("change", async () => {
+    syncComfyQuickModel();
+    if (comfyAutoDetectIn.checked && comfyCkptIn.value.trim()) {
+      await runComfyAutoDetect("checkpoint", comfyCkptIn.value.trim());
+    }
+  });
+  comfyUnetIn.addEventListener("change", async () => {
+    syncComfyQuickModel();
+    if (comfyAutoDetectIn.checked && comfyUnetIn.value.trim()) {
+      await runComfyAutoDetect("unet", comfyUnetIn.value.trim());
+    }
+  });
 
   const bind = (input, key, read = () => input.value) => {
     const evt = input.type === "checkbox" || input.tagName === "SELECT" ? "change" : "input";
@@ -1072,8 +1602,66 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
   const setBusy = (on) => {
     fetchBtn.disabled = on;
     testBtn.disabled = on;
+    comfyFetchBtn.disabled = on;
+    comfyTestBtn.disabled = on;
     saveBtn.disabled = on;
   };
+  comfyFetchBtn.addEventListener("click", async () => {
+    setBusy(true);
+    try {
+      const cat = await model.fetchComfyModels();
+      if (cat === null) return;
+      applyComfyCatalog(cat);
+      const ckpts = cat.checkpoints ?? [];
+      const unets = cat.unets ?? [];
+      const clips = cat.clips ?? [];
+      const vaes = cat.vaes ?? [];
+      const samplers = cat.samplers ?? [];
+      if (!ckpts.length && !unets.length && !clips.length && !vaes.length) {
+        comfyShowResult(false, "モデルが見つかりません（0 件）", ["ComfyUI の models/checkpoints・diffusion_models・text_encoders・vae を確認してください。"]);
+      } else {
+        const previewLines = [];
+        if (ckpts.length) previewLines.push(`Checkpoints: ${ckpts.join(", ")}`);
+        if (unets.length) previewLines.push(`UNET: ${unets.join(", ")}`);
+        if (clips.length) previewLines.push(`CLIP: ${clips.join(", ")}`);
+        if (vaes.length) previewLines.push(`VAE: ${vaes.join(", ")}`);
+        comfyShowResult(
+          true,
+          `一覧を取得しました（Checkpoint:${ckpts.length} / UNET:${unets.length} / CLIP:${clips.length} / VAE:${vaes.length} / Sampler:${samplers.length}）`,
+          previewLines,
+        );
+      }
+    } catch (e) {
+      comfyShowResult(false, "モデル一覧の取得に失敗しました", [String(e)]);
+      onError?.(e);
+    } finally {
+      setBusy(false);
+    }
+  });
+  comfyTestBtn.addEventListener("click", async () => {
+    setBusy(true);
+    comfyShowResult(true, "ComfyUI 接続テスト実行中…");
+    try {
+      const res = await model.testComfyConnection();
+      if (res === null) { comfyResultBox.classList.add("hidden"); return; }
+      if (res.ok) {
+        if (Array.isArray(res.checkpoints) && res.checkpoints.length) {
+          comfyCkptList.replaceChildren(...res.checkpoints.map((name) => el(doc, "option", { value: name })));
+        }
+        const ver = res.comfyui_version ? `ComfyUI ${res.comfyui_version}` : "ComfyUI";
+        const dev = res.device_name ? ` / ${res.device_name}` : "";
+        const cnt = ` / モデル数: ${(res.checkpoints ?? []).length}`;
+        comfyShowResult(true, `成功 (${res.elapsed_ms} ms) — ${ver}${dev}${cnt}`);
+      } else {
+        comfyShowResult(false, `失敗 (${res.elapsed_ms} ms)`, [res.error ?? "不明なエラー"]);
+      }
+    } catch (e) {
+      comfyShowResult(false, "ComfyUI 接続テストに失敗しました", [String(e)]);
+      onError?.(e);
+    } finally {
+      setBusy(false);
+    }
+  });
   const showResult = (ok, title, lines = []) => {
     resultBox.className = `llm-test-result ${ok ? "ok" : "err"}`;
     resultBox.replaceChildren(el(doc, "div", { class: "llm-meta", text: title }));
@@ -1142,7 +1730,7 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     el(doc, "div", { class: "cfg-row" },
       el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "llm-base-url", class: "cfg-label", text: "エンドポイント URL" }),
         el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "OpenAI 互換の /v1 ベース URL" }))),
-      el(doc, "div", { class: "cfg-control" }, baseUrlIn)),
+      el(doc, "div", { class: "cfg-control" }, baseUrlIn, badge)),
     el(doc, "div", { class: "cfg-row" },
       el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "llm-api-key", class: "cfg-label", text: "API キー" }),
         el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "認証不要なローカル LLM では空欄" }))),
@@ -1172,16 +1760,95 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     el(doc, "div", { class: "row" }, testPromptIn, testBtn),
     resultBox);
 
-  baseUrlIn.parentElement.append(badge);
+  const comfySection = el(doc, "details", { class: "llm-profiles llm-comfyui" },
+    el(doc, "summary", { text: "ComfyUI 画像生成設定" }),
+    el(doc, "label", { class: "row" }, comfyEnabledIn, "ComfyUI 画像生成を有効にする（LLM_IMAGE_READY() / 挿絵パネル）"),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-base-url", class: "cfg-label", text: "ComfyUI URL" })),
+      el(doc, "div", { class: "cfg-control" }, comfyBaseUrlIn, comfyBadge)),
+    el(doc, "label", { class: "llm-profile-field", text: "ComfyUI 外部送信ポリシー" }, comfyPolicySel),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-api-key", class: "cfg-label", text: "ComfyUI API キー / Bearer" })),
+      el(doc, "div", { class: "cfg-control" }, comfyApiKeyIn, comfyToggleKeyBtn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-quick-model", class: "cfg-label", text: "モデル選択（自動設定）" }),
+        el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "「モデル一覧を取得」後にここから選ぶと CLIP / VAE・方式を自動設定" }))),
+      el(doc, "div", { class: "cfg-control" }, comfyQuickModelSel, comfyFetchBtn)),
+    el(doc, "div", { class: "row" },
+      el(doc, "label", { class: "row" }, comfyAutoDetectIn, "モデル選択時に CLIP / VAE・方式を自動設定"),
+      comfyAutoFillBtn),
+    comfyAutoStatusBox,
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-loader-mode", class: "cfg-label", text: "読込モード" }),
+        el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "Checkpoint 一括、または UNET + 外部 CLIP / VAE 個別指定" }))),
+      el(doc, "div", { class: "cfg-control" }, comfyLoaderModeSel)),
+    comfyCkptRow,
+    comfyUnetRow,
+    comfyUnetDtypeRow,
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-clip-name", class: "cfg-label", text: "外部 CLIP 1 (CLIPLoader)" }),
+        el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "text_encoders 内（空欄時は Checkpoint 同梱 CLIP）" }))),
+      el(doc, "div", { class: "cfg-control" }, comfyClipIn, comfyClipList)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-clip-name2", class: "cfg-label", text: "外部 CLIP 2 (DualCLIPLoader)" }),
+        el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "指定時は DualCLIPLoader を使用（Flux 等）" }))),
+      el(doc, "div", { class: "cfg-control" }, comfyClip2In)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-clip-type", class: "cfg-label", text: "CLIP タイプ (CLIPLoader / DualCLIP type)" }),
+        el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "Anima=stable_diffusion / Z-Image=lumina2 / Qwen=qwen_image / Flux=flux" }))),
+      el(doc, "div", { class: "cfg-control" }, comfyClipTypeIn, comfyClipTypeList)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-vae-name", class: "cfg-label", text: "外部 VAE (VAELoader)" }),
+        el(doc, "div", { class: "cfg-meta" }, el(doc, "span", { text: "空欄時は Checkpoint 同梱 VAE を使用" }))),
+      el(doc, "div", { class: "cfg-control" }, comfyVaeIn, comfyVaeList)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-latent-type", class: "cfg-label", text: "Latent 形式" })),
+      el(doc, "div", { class: "cfg-control" }, comfyLatentSel)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-sampler-name", class: "cfg-label", text: "サンプラー (sampler_name)" })),
+      el(doc, "div", { class: "cfg-control" }, comfySamplerIn, comfySamplerList)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-scheduler", class: "cfg-label", text: "スケジューラ (scheduler)" })),
+      el(doc, "div", { class: "cfg-control" }, comfySchedulerIn, comfySchedulerList)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-width", class: "cfg-label", text: "幅 (64〜4096 px)" })),
+      el(doc, "div", { class: "cfg-control" }, comfyWidthIn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-height", class: "cfg-label", text: "高さ (64〜4096 px)" })),
+      el(doc, "div", { class: "cfg-control" }, comfyHeightIn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-steps", class: "cfg-label", text: "ステップ数 (1〜150)" })),
+      el(doc, "div", { class: "cfg-control" }, comfyStepsIn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-cfg", class: "cfg-label", text: "CFG スケール (0〜30)" })),
+      el(doc, "div", { class: "cfg-control" }, comfyCfgIn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-timeout", class: "cfg-label", text: "タイムアウト（5〜600 秒）" })),
+      el(doc, "div", { class: "cfg-control" }, comfyTimeoutIn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-style-prefix", class: "cfg-label", text: "スタイル接頭辞" })),
+      el(doc, "div", { class: "cfg-control" }, comfyStyleIn)),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-default-negative", class: "cfg-label", text: "既定ネガティブ" })),
+      el(doc, "div", { class: "cfg-control" }, comfyNegIn)),
+    el(doc, "label", { class: "row" }, comfyFreeVramIn, "生成後に ComfyUI の VRAM を解放する (/free)"),
+    el(doc, "p", { class: "llm-caution", text: "※ 単一 GPU (VRAM 16GB クラス) でローカル LLM（LM Studio 等）と併用する場合、VRAM 溢れや極端な速度低下を防ぐためオン推奨です。" }),
+    el(doc, "div", { class: "cfg-row" },
+      el(doc, "div", { class: "cfg-text" }, el(doc, "label", { for: "comfy-workflow-json", class: "cfg-label", text: "カスタムワークフロー JSON" })),
+      el(doc, "div", { class: "cfg-control" }, comfyWorkflowIn)),
+    el(doc, "div", { class: "row" }, comfyTestBtn),
+    comfyResultBox,
+  );
+
   m.body.append(presetRow, grid,
     el(doc, "label", { class: "llm-profile-field", text: "外部送信ポリシー" }, policy),
     el(doc, "label", { class: "row" }, mask, "プレイヤー名（主人公の名前）・ユーザーパスを送信前にマスク"),
     el(doc, "label", { class: "llm-profile-field", text: "翻訳・字幕の翻訳先" }, translateLang),
     el(doc, "label", { class: "row" }, warmup, "ゲームを開いたらモデルを先読みする（ローカル接続のみ）"),
-    caution, profiles, testBox,
+    caution, profiles, comfySection, testBox,
   );
   saveBtn.addEventListener("click", async () => {
-    if ([...tracked, ...profileControls.map(({ control }) => control)].some((ctrl) => ctrl.classList.contains("invalid"))) {
+    if ([...tracked, ...profileControls.map(({ control }) => control), ...comfyTracked].some((ctrl) => ctrl.classList.contains("invalid"))) {
       onError?.(new Error("入力値にエラーがあります。赤枠の項目を確認してください。"));
       return;
     }
@@ -1201,5 +1868,260 @@ export async function showLlmDialog({ doc, invoke, onSaved, onError }) {
     saveBtn,
   );
   baseUrlIn.focus?.();
+  return { model, modal: m };
+}
+
+// ------------------------------------------------------------------ UpdateDialog
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  return `${bytes} B`;
+}
+
+export function createUpdateModel(invoke, currentVersion = "") {
+  const m = {
+    status: "idle",
+    currentVersion: String(currentVersion ?? ""),
+    result: null,
+    progress: null,
+    error: null,
+    busy: false,
+    locked: false,
+    onProgress(ev) {
+      if (!ev) return;
+      m.progress = ev;
+      if (ev.stage === "applying" || ev.stage === "restarting") {
+        m.locked = true;
+      }
+      if (ev.stage === "restarting") {
+        m.status = "restarting";
+      }
+    },
+    async check() {
+      if (m.busy) return m.result;
+      m.busy = true;
+      m.locked = false;
+      m.error = null;
+      m.progress = null;
+      m.status = "checking";
+      try {
+        const res = await invoke("check_for_updates", {});
+        m.result = res;
+        if (res?.current_version) m.currentVersion = res.current_version;
+        m.status = res?.update_available ? "available" : "up_to_date";
+        return res;
+      } catch (e) {
+        m.status = "error";
+        m.error = String(e?.message ?? e);
+        throw e;
+      } finally {
+        m.busy = false;
+      }
+    },
+    async apply() {
+      if (!m.result?.update_available || !m.result?.can_self_update) {
+        throw new Error("適用可能なアップデートがありません");
+      }
+      if (m.busy) return null;
+      m.busy = true;
+      m.locked = false;
+      m.error = null;
+      m.status = "applying";
+      try {
+        const res = await invoke("apply_update", { tag_name: m.result.tag_name });
+        m.locked = false;
+        m.status = res?.restarting ? "restarting" : "up_to_date";
+        return res;
+      } catch (e) {
+        m.locked = false;
+        m.status = "error";
+        m.error = String(e?.message ?? e);
+        throw e;
+      } finally {
+        m.busy = false;
+      }
+    },
+    async cancel() {
+      return invoke("cancel_update", {});
+    },
+    async openReleasePage() {
+      if (!m.result?.release_url) return;
+      return invoke("open_release_page", { url: m.result.release_url });
+    },
+  };
+  return m;
+}
+
+export function showUpdateDialog({
+  doc, invoke, currentVersion = "", gameLoaded = false, subscribeProgress, onError,
+}) {
+  const model = createUpdateModel(invoke, currentVersion);
+  let unsub = null;
+  const m = openModal(doc, "アップデートを確認", {
+    wide: true,
+    onClose: () => {
+      unsub?.();
+      unsub = null;
+      if (model.busy && !model.locked) {
+        model.cancel().catch(() => {});
+      }
+    },
+  });
+
+  const curVerEl = el(doc, "span", { id: "upd-current-version" });
+  const checkBtn = el(doc, "button", { type: "button", id: "upd-check", text: "更新を確認" });
+  const statusEl = el(doc, "p", { id: "upd-status", class: "upd-status", role: "status" });
+  const metaEl = el(doc, "div", { id: "upd-meta", class: "upd-meta" });
+  const notesEl = el(doc, "pre", { id: "upd-notes", class: "upd-notes" });
+  const gameWarnEl = el(doc, "p", {
+    id: "upd-game-warn",
+    class: "upd-warn",
+    text: "※ アップデートを実行すると Emuera が再起動します。プレイ中のゲームは先にセーブしてください。",
+  });
+  const blockEl = el(doc, "p", { id: "upd-block-reason", class: "upd-block" });
+  const detailsEl = el(doc, "div", { id: "upd-details", class: "upd-details" }, metaEl, notesEl, gameWarnEl, blockEl);
+
+  const progressText = el(doc, "div", { id: "upd-progress-text", class: "upd-meta" });
+  const progressBar = el(doc, "div", { id: "upd-progress-bar", class: "upd-progress-bar" });
+  const progressWrap = el(doc, "div", { id: "upd-progress-wrap", class: "upd-progress-wrap" },
+    progressText,
+    el(doc, "div", { class: "upd-progress-track" }, progressBar),
+  );
+
+  const openReleaseBtn = el(doc, "button", { type: "button", id: "upd-open-release", text: "リリースページを開く" });
+  const cancelBtn = el(doc, "button", { type: "button", id: "upd-cancel", text: "中断" });
+  const closeBtn = el(doc, "button", { type: "button", id: "upd-close", text: "閉じる", onclick: m.close });
+  const applyBtn = el(doc, "button", { type: "button", id: "upd-apply", class: "primary", text: "アップデートを実行" });
+
+  const renderState = () => {
+    const r = model.result;
+    curVerEl.textContent = `現在のバージョン: ${model.currentVersion ? `v${model.currentVersion}` : "確認前"}`;
+    checkBtn.disabled = model.busy;
+
+    switch (model.status) {
+      case "idle":
+        statusEl.textContent = "「更新を確認」ボタンを押すと GitHub Releases の最新バージョンを確認します。（自動更新は行いません）";
+        break;
+      case "checking":
+        statusEl.textContent = "GitHub Releases を確認中…";
+        break;
+      case "up_to_date":
+        statusEl.textContent = r
+          ? `お使いのバージョン (v${r.current_version}) は最新です。`
+          : "アップデートを適用しました。手動で再起動してください。";
+        break;
+      case "available":
+        statusEl.textContent = `新しいバージョン v${r.latest_version} が利用可能です。アップデートを実行しますか？`;
+        break;
+      case "applying":
+        statusEl.textContent = model.progress?.message || "アップデートを適用中…";
+        break;
+      case "restarting":
+        statusEl.textContent = "アップデートを適用しました。新しいバージョンを再起動しています…";
+        break;
+      case "error":
+        statusEl.textContent = `エラー: ${model.error ?? "不明なエラー"}`;
+        break;
+    }
+
+    detailsEl.hidden = !r;
+    if (r) {
+      const parts = [`最新バージョン: ${r.tag_name}`];
+      if (r.published_at) parts.push(`公開日: ${r.published_at.slice(0, 10)}`);
+      if (r.asset_name && r.asset_size != null) parts.push(`${r.asset_name} (${formatBytes(r.asset_size)})`);
+      if (r.expected_sha256) parts.push(`SHA-256: ${r.expected_sha256.slice(0, 16)}…`);
+      metaEl.textContent = parts.join(" / ");
+      notesEl.textContent = r.release_notes || "リリースノートはありません。";
+      gameWarnEl.hidden = !(r.update_available && gameLoaded);
+      blockEl.hidden = !(r.update_available && !r.can_self_update);
+      blockEl.textContent = r.self_update_block_reason ?? "";
+    }
+
+    const showProgress = model.status === "applying" || model.status === "restarting";
+    progressWrap.hidden = !showProgress;
+    if (showProgress) {
+      const ev = model.progress;
+      let label = ev?.message ?? "準備中…";
+      let pct = 0;
+      if (ev?.stage === "downloading" && ev.total_bytes > 0) {
+        pct = Math.min(100, Math.round((ev.downloaded_bytes / ev.total_bytes) * 100));
+        label += ` (${formatBytes(ev.downloaded_bytes)} / ${formatBytes(ev.total_bytes)}, ${pct}%)`;
+      } else if (ev?.stage === "verifying") pct = 100;
+      else if (ev?.stage === "extracting") pct = 100;
+      else if (ev?.stage === "applying" || ev?.stage === "restarting") pct = 100;
+      progressText.textContent = label;
+      progressBar.style.width = `${pct}%`;
+    }
+
+    openReleaseBtn.hidden = !r?.release_url;
+    cancelBtn.hidden = !(model.busy && !model.locked);
+    closeBtn.disabled = model.locked;
+    const headX = m.box.children?.[0]?.children?.[1];
+    if (headX) headX.disabled = model.locked;
+    closeBtn.textContent = r?.update_available && !model.busy ? "今はしない" : "閉じる";
+    applyBtn.hidden = !r?.update_available;
+    applyBtn.disabled = !(r?.can_self_update && !model.busy);
+  };
+
+  if (subscribeProgress) {
+    unsub = subscribeProgress((ev) => {
+      model.onProgress(ev);
+      renderState();
+    });
+  }
+
+  checkBtn.addEventListener("click", async () => {
+    renderState();
+    const p = model.check();
+    renderState();
+    try {
+      await p;
+    } catch (e) {
+      onError?.(e);
+    } finally {
+      renderState();
+    }
+  });
+
+  applyBtn.addEventListener("click", async () => {
+    const p = model.apply();
+    renderState();
+    try {
+      const res = await p;
+      if (res && !res.restarting) {
+        statusEl.textContent = `v${res.updated_version} を適用しました。Emuera を手動で再起動してください。`;
+      }
+    } catch (e) {
+      onError?.(e);
+    } finally {
+      renderState();
+    }
+  });
+
+  cancelBtn.addEventListener("click", () => {
+    model.cancel().catch(() => {});
+  });
+
+  openReleaseBtn.addEventListener("click", () => {
+    model.openReleasePage().catch((e) => onError?.(e));
+  });
+
+  m.body.append(
+    el(doc, "div", { class: "upd-head-row" }, curVerEl, checkBtn),
+    statusEl,
+    detailsEl,
+    progressWrap,
+  );
+  m.foot.append(
+    openReleaseBtn,
+    el(doc, "span", { class: "spacer" }),
+    cancelBtn,
+    closeBtn,
+    applyBtn,
+  );
+  renderState();
+  checkBtn.focus?.();
   return { model, modal: m };
 }

@@ -227,6 +227,7 @@ const MAX_SESSION_WARNINGS: usize = 2000;
 
 pub struct AppSession {
     llm_enabled: bool,
+    comfyui_enabled: bool,
     process: Option<Process>,
     macros: KeyMacroStore,
     game_dir: Option<PathBuf>,
@@ -254,7 +255,7 @@ pub struct AppSession {
 impl Default for AppSession {
     fn default() -> Self {
         Self {
-            llm_enabled: false, process: None, macros: KeyMacroStore::new(), game_dir: None, save_dir: None,
+            llm_enabled: false, comfyui_enabled: false, process: None, macros: KeyMacroStore::new(), game_dir: None, save_dir: None,
             debug_mode: false, error: None, warnings: Vec::new(), warnings_sent: Cell::new(0), anime_timer_ms: 0,
             load_seq: 0, session_epoch: 0, mouse_pos: (0, 0), client_width: None, client_height: None, step_budget: 50_000,
             outcome: None, await_until: None, quit: false, bg_color: None, tooltip: None, cbg: CbgViewSnapshot::default(),
@@ -272,7 +273,7 @@ impl AppSession {
     pub(crate) fn recover_from_panic(&mut self, message: &str) -> Self {
         self.advance_epoch();
         let mut recovered = Self {
-            session_epoch: self.session_epoch, llm_enabled: self.llm_enabled,
+            session_epoch: self.session_epoch, llm_enabled: self.llm_enabled, comfyui_enabled: self.comfyui_enabled,
             debug_mode: self.debug_mode, save_dir: self.save_dir.clone(), ..Self::default()
         };
         recovered.set_error(message);
@@ -280,11 +281,11 @@ impl AppSession {
     }
 
     pub fn from_startup(args: StartupArgs) -> Self {
-        Self::from_startup_with_llm(args, false)
+        Self::from_startup_with_ai(args, false, false)
     }
 
-    pub(crate) fn from_startup_with_llm(args: StartupArgs, llm_enabled: bool) -> Self {
-        let mut session = Self { llm_enabled, debug_mode: args.debug_mode, save_dir: args.save_dir.clone(), ..Self::default() };
+    pub(crate) fn from_startup_with_ai(args: StartupArgs, llm_enabled: bool, comfyui_enabled: bool) -> Self {
+        let mut session = Self { llm_enabled, comfyui_enabled, debug_mode: args.debug_mode, save_dir: args.save_dir.clone(), ..Self::default() };
         session.load_startup_game(args);
         session
     }
@@ -323,6 +324,13 @@ impl AppSession {
         }
     }
 
+    pub fn set_comfyui_enabled(&mut self, enabled: bool) {
+        self.comfyui_enabled = enabled;
+        if let Some(process) = self.process.as_mut() {
+            process.set_comfyui_ready(enabled);
+        }
+    }
+
     pub fn snapshot_async_llm(&self) -> Option<(u64, emuera_runtime::AsyncLlmRequest)> {
         Some((self.session_epoch, self.process.as_ref()?.pending_async()?.clone()))
     }
@@ -354,6 +362,7 @@ impl AppSession {
             AsyncLlmKind::Stream { prompt, .. } => ("stream", prompt),
             AsyncLlmKind::Json { prompt, .. } => ("json", prompt),
             AsyncLlmKind::MemorySearch { query, .. } => ("memory_search", query),
+            AsyncLlmKind::ImageGen { prompt, .. } => ("image_gen", prompt),
         };
         Some(PendingAsyncLlm {
             request_id: request.request_id,
@@ -453,6 +462,7 @@ impl AppSession {
                 }
                 let mut process = Process::new(game, Box::new(console));
                 process.set_llm_ready(self.llm_enabled);
+                process.set_comfyui_ready(self.comfyui_enabled);
                 match process.begin_title() {
                     Ok(()) => {
                         self.process = Some(process);
@@ -1191,6 +1201,10 @@ pub fn validate_readonly_debug_expr_with_idents(expr: &str, idents: &IdentifierD
 
 impl AppSession {
     pub fn session_epoch(&self) -> u64 { self.session_epoch }
+
+    pub fn variant_context(&self) -> (u64, Option<PathBuf>, String) {
+        (self.session_epoch, self.game_dir.clone(), self.window_title())
+    }
 
     fn advance_epoch(&mut self) {
         self.session_epoch = self.session_epoch.saturating_add(1);

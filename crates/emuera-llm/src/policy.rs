@@ -10,11 +10,21 @@ pub enum SendDecision {
 }
 
 pub fn evaluate_send_policy(config: &LlmConfig, user_confirmed_remote: bool, preview: &str) -> SendDecision {
-    if config.is_loopback() {
+    let endpoint = || config.normalized_base_url().unwrap_or_else(|_| config.base_url.clone());
+    evaluate_send_policy_for(config.is_loopback(), config.remote_policy, endpoint, user_confirmed_remote, preview)
+}
+
+pub(crate) fn evaluate_send_policy_for(
+    is_loopback: bool,
+    policy: RemotePolicy,
+    endpoint: impl FnOnce() -> String,
+    user_confirmed_remote: bool,
+    preview: &str,
+) -> SendDecision {
+    if is_loopback {
         return SendDecision::Allowed;
     }
-    let endpoint = || config.normalized_base_url().unwrap_or_else(|_| config.base_url.clone());
-    match config.remote_policy {
+    match policy {
         RemotePolicy::LocalOnly => SendDecision::BlockedRemote { endpoint: endpoint() },
         RemotePolicy::ConfirmRemote if !user_confirmed_remote => SendDecision::NeedsConfirmation {
             endpoint: endpoint(),

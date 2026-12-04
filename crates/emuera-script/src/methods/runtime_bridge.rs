@@ -29,7 +29,9 @@ pub fn check_args(
             require_arg(name, args, 0, ValueType::Int)?;
             optional_arg(name, args, 1, ValueType::Str)
         }
-        BuiltinMethodId::LlmReady | BuiltinMethodId::LlmLastError => {
+        BuiltinMethodId::LlmReady
+        | BuiltinMethodId::LlmImageReady
+        | BuiltinMethodId::LlmLastError => {
             check_fixed_types(name, args, &[])
         }
         BuiltinMethodId::LlmCharaBrief => check_fixed_types(name, args, &[ValueType::Int]),
@@ -950,6 +952,7 @@ pub fn eval(
             Ok(Value::Int(0))
         }
         BuiltinMethodId::LlmReady => Ok(Value::Int(ctx.console.llm_ready())),
+        BuiltinMethodId::LlmImageReady => Ok(Value::Int(ctx.console.comfyui_ready())),
         BuiltinMethodId::LlmLastError => Ok(Value::Str(ctx.console.llm_last_error())),
         BuiltinMethodId::LlmHistoryCount => {
             let thread = arg_str(args, 0, ctx)?;

@@ -43,10 +43,13 @@
     <div class="launcher-inner">
       <header class="launcher-head">
         <div>
-          <h1 class="brand">Emuera</h1>
+          <div class="launcher-brand-row"><h1 class="brand">Emuera</h1><span id="launcher-version" class="launcher-version"></span></div>
           <p id="empty-msg" class="launcher-msg">ゲームフォルダを選んでください。</p>
         </div>
-        <button type="button" id="launcher-close" class="icon hidden" title="閉じる (Esc)" aria-label="閉じる">×</button>
+        <div class="launcher-head-actions">
+          <button type="button" id="launcher-update-btn" class="ghost">更新を確認…</button>
+          <button type="button" id="launcher-close" class="icon hidden" title="閉じる (Esc)" aria-label="閉じる">×</button>
+        </div>
       </header>
       <div class="launcher-actions">
         <button type="button" id="open-btn" class="primary">ゲームフォルダを開く…</button>
@@ -75,6 +78,7 @@
       <button type="button" data-ai-tab="subtitle">字幕</button>
       <button type="button" data-ai-tab="story">しおり</button>
       <button type="button" data-ai-tab="choices">選択肢</button>
+      <button type="button" data-ai-tab="image">挿絵</button>
     </nav>
     <section id="ai-term" class="ai-pane">
       <p id="ai-term-source">ゲーム画面で文字を選択してください。</p>
@@ -98,6 +102,28 @@
       </div>
       <p id="ai-choice-status" role="status"></p>
       <div id="ai-choice-results" class="ai-details" aria-live="polite"></div>
+    </section>
+    <section id="ai-image" class="ai-pane" hidden>
+      <div class="ai-image-controls">
+        <div class="ai-prompt">
+          <input id="ai-image-hint" type="text" placeholder="場面の補足（任意・日本語可）" aria-label="場面の補足">
+          <button id="ai-image-auto" type="button" class="primary">画面から自動生成</button>
+          <button id="ai-image-draft" type="button">プロンプト作成</button>
+        </div>
+        <textarea id="ai-image-prompt" class="ai-image-textarea" rows="3" placeholder="英語プロンプト（例: 1girl, cozy cafe, warm sunlight）" aria-label="画像プロンプト"></textarea>
+        <textarea id="ai-image-negative" class="ai-image-textarea" rows="2" placeholder="ネガティブプロンプト（空欄時は設定の既定値）" aria-label="ネガティブプロンプト"></textarea>
+        <div class="ai-image-actions">
+          <button id="ai-image-generate" type="button">このプロンプトで生成</button>
+          <button id="ai-image-save" type="button" disabled>保存…</button>
+          <button id="ai-image-clear" type="button" disabled>履歴をクリア</button>
+        </div>
+      </div>
+      <p id="ai-image-status" class="ai-image-status" role="status"></p>
+      <figure id="ai-image-preview" class="ai-image-preview hidden">
+        <img id="ai-image-img" alt="ComfyUI 生成画像">
+        <figcaption id="ai-image-caption"></figcaption>
+      </figure>
+      <div id="ai-image-gallery" class="ai-image-gallery" aria-label="生成履歴"></div>
     </section>
   </aside>
   <button id="ai-selection-chip" type="button" tabindex="-1" class="ai-selection-chip hidden">AIで解説 / 翻訳</button>

@@ -12,7 +12,7 @@ import {
 } from "./macros.mjs";
 import {
   CONFIG_FIELDS, CONFIG_TABS, createConfigModel, createDebugModel, createClipboardModel, coerceFieldValue,
-  colorToHex, hexToColor, fieldMatches, LLM_PRESETS, createLlmModel, showDebugDialog, showMacroDialog,
+  colorToHex, hexToColor, fieldMatches, LLM_PRESETS, DEFAULT_COMFYUI_CONFIG, createLlmModel, showDebugDialog, showMacroDialog, createUpdateModel, showUpdateDialog,
 } from "./dialogs.mjs";
 import {
   diagnosticsFrom, errorDiagnostic, diagnosticsSummary, diagnosticsText, formatPosition, waitChip,
@@ -915,7 +915,8 @@ test("LlmDialog model: load, validation/coercion, presets, fetchModels, testConn
   });
 
   const m = createLlmModel(invoke);
-  assert.equal(LLM_PRESETS.length, 3);
+  assert.equal(LLM_PRESETS.length, 2);
+  assert.deepEqual(LLM_PRESETS.map((p) => p.id), ["lmstudio", "openai"]);
   await m.load();
   assert.equal(m.dirty, false);
 
@@ -1439,4 +1440,569 @@ test("positioned rows let clicks through to overflowing EM+EE <div> buttons", ()
   const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   assert.match(css, /\.line\.positioned\s*\{\s*pointer-events:\s*none;\s*\}/);
   assert.match(css, /\.line\.positioned > \.btn, \.line\.positioned > \.seg\s*\{\s*pointer-events:\s*auto;\s*\}/);
+});
+
+test("waitChip shows ComfyUI label when pendingAsync.kind is image_gen", () => {
+  const loaded = true;
+  assert.equal(
+    waitChip({ loaded, pendingAsync: { request_id: 1, kind: "image_gen" } }).text,
+    "ComfyUI で画像を生成中…",
+  );
+  assert.equal(
+    waitChip({ loaded, pendingAsync: { request_id: 2, kind: "chat" } }).text,
+    "AI 生成中…",
+  );
+});
+
+test("LlmDialog model handles ComfyUI validation, legacy preservation, checkpoints, and testConnection", async () => {
+  const initial = {
+    enabled: false, base_url: "http://localhost:1234/v1", api_key: "", model: "",
+  };
+  const invoke = mockInvoke({
+    get_llm_config: initial,
+    list_comfyui_checkpoints: ({ config }) => ({
+      ok: true,
+      data: [`ckpt_for_${config.width}x${config.height}.safetensors`],
+    }),
+    test_comfyui_connection: () => ({
+      ok: true,
+      data: {
+        ok: true,
+        elapsed_ms: 12,
+        comfyui_version: "0.3.20",
+        device_name: "RTX 5080",
+        checkpoints: ["illustrious.safetensors"],
+        error: null,
+      },
+    }),
+    save_llm_config: ({ config }) => config,
+  });
+
+  const m = await createLlmModel(invoke).load();
+  assert.deepEqual(m.config, initial);
+  assert.equal(m.dirty, false);
+  assert.deepEqual(m.comfyDraft(), DEFAULT_COMFYUI_CONFIG);
+
+  assert.equal(m.setComfyField("base_url", "ftp://bad"), false);
+  assert.equal(m.setComfyField("width", "32"), false);
+  assert.equal(m.setComfyField("height", "5000"), false);
+  assert.equal(m.setComfyField("steps", "0"), false);
+  assert.equal(m.setComfyField("cfg", "31"), false);
+  assert.equal(m.setComfyField("timeout_secs", "4"), false);
+  assert.equal(m.setComfyField("workflow_json", "{broken"), false);
+  assert.equal(m.setComfyField("workflow_json", "[1,2]"), false);
+  assert.equal(m.dirty, false, "invalid ComfyUI edits must not dirty legacy config");
+
+  const tmpl = '{"5":{"inputs":{"seed":{{seed}},"width":{{width}},"height":{{height}},"steps":{{steps}},"cfg":{{cfg}}}}}';
+  assert.equal(m.setComfyField("workflow_json", tmpl), true);
+  assert.equal(m.setComfyField("enabled", true), true);
+  assert.equal(m.setComfyField("width", "512"), true);
+  assert.equal(m.setComfyField("height", "768"), true);
+  assert.equal(m.setComfyField("free_vram_after", true), true);
+  assert.equal(m.dirty, true);
+
+  const ckpts = await m.fetchComfyCheckpoints();
+  assert.deepEqual(ckpts, ["ckpt_for_512x768.safetensors"]);
+  const tested = await m.testComfyConnection();
+  assert.equal(tested.comfyui_version, "0.3.20");
+  assert.equal(m.lastComfyTest.device_name, "RTX 5080");
+
+  await m.save();
+  assert.equal(m.dirty, false);
+  assert.equal(invoke.of("save_llm_config")[0].config.comfyui.free_vram_after, true);
+});
+
+test("AI drawer image tab drafts prompts, tracks progress, renders gallery, and clears history", async () => {
+  const { actions, $ } = await testBoot({
+    list_comfyui_images: () => [],
+    generate_scene_prompt: (args) => ({
+      ok: true,
+      data: {
+        prompt: "cozy cafe, sunlight",
+        negative: "blurry",
+        summary_ja: `ひだまりの昼下がり(${args.instruction ?? ""})`,
+        model: "local",
+        elapsed_ms: 15,
+      },
+    }),
+    generate_comfyui_image: (args) => ({
+      ok: true,
+      data: {
+        id: "comfy-1",
+        asset_path: "/comfy/comfy-1",
+        mime_type: "image/png",
+        prompt: args.prompt,
+        negative: args.negative ?? "",
+        seed: 77,
+        width: 768,
+        height: 1024,
+        elapsed_ms: 120,
+        summary_ja: null,
+        created_at: 1,
+        saved_path: "E:/AI_temp/emuera-rs/temp_images/llm-demo/panel.png",
+      },
+    }),
+    clear_comfyui_images: () => null,
+    save_comfyui_image: () => "C:/out/comfy-1.png",
+  });
+
+  actions["ai-drawer"]();
+  const imageTabBtn = $("ai-drawer").querySelectorAll("[data-ai-tab]").find((b) => b.dataset.aiTab === "image");
+  assert.ok(imageTabBtn);
+  await imageTabBtn.click();
+  assert.equal($("ai-image").hidden, false);
+
+  $("ai-image-hint").value = "午後の店内";
+  await $("ai-image-auto").click();
+  await flush();
+
+  assert.equal($("ai-image-prompt").value, "cozy cafe, sunlight");
+  assert.equal($("ai-image-img").src, "http://emuera.localhost/comfy/comfy-1");
+  assert.match($("ai-image-caption").textContent, /ひだまりの昼下がり\(午後の店内\)/);
+  assert.match($("ai-image-caption").textContent, /保存先: E:\/AI_temp\/emuera-rs\/temp_images\/llm-demo\/panel\.png/);
+  assert.equal($("ai-image-gallery").children.length, 1);
+  assert.equal($("ai-image-save").disabled, false);
+  assert.equal($("ai-image-clear").disabled, false);
+
+  await $("ai-image-save").click();
+  await $("ai-image-clear").click();
+  await flush();
+  assert.equal($("ai-image-gallery").children.length, 0);
+  assert.equal($("ai-image-clear").disabled, true);
+  assert.ok($("ai-image-preview").classList.contains("hidden"));
+});
+
+test("comfyui-progress event updates #ai-image-status for active image request", async () => {
+  const doc = testDocument();
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const voidTags = new Set(["meta", "link", "input", "img", "br", "hr"]);
+  const stack = [doc.body];
+  for (const m of html.matchAll(/<\/?([a-z]+)\b([^<>]*)>/gi)) {
+    const raw = m[0];
+    const tag = m[1].toLowerCase();
+    if (["html", "head", "body", "meta", "title", "link", "script"].includes(tag)) continue;
+    if (raw.startsWith("</")) {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const node = doc.createElement(tag);
+    for (const [, k, v] of m[2].matchAll(/([a-z-]+)(?:="([^"]*)")?/gi)) {
+      if (k === "id") node.id = v;
+      else if (k === "class") node.className = v;
+      else node.setAttribute(k, v ?? "");
+    }
+    stack.at(-1).append(node);
+    if (!voidTags.has(tag)) stack.push(node);
+  }
+
+  let finishGen;
+  let capturedReqId = null;
+  const listeners = new Map();
+  const win = {
+    document: doc,
+    innerWidth: 1024,
+    innerHeight: 768,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    addEventListener() {},
+    confirm: () => true,
+  };
+  const invoke = async (cmd, args) => {
+    if (cmd === "get_session_state") return snapshot();
+    if (cmd === "get_macros") return { groups: [], macros: [] };
+    if (cmd === "llm_status") return { state: "disabled" };
+    if (cmd === "list_comfyui_images") return [];
+    if (cmd === "get_story_bookmarks") return null;
+    if (cmd === "generate_comfyui_image") {
+      capturedReqId = args.request_id;
+      return await new Promise((resolve) => { finishGen = resolve; });
+    }
+    return null;
+  };
+  const listen = async (event, cb) => {
+    listeners.set(event, cb);
+    return () => {};
+  };
+
+  bootDom({ window: win, invoke, listen });
+  await flush();
+  doc.getElementById("ai-image-prompt").value = "starry sky";
+  const pending = doc.getElementById("ai-image-generate").click();
+  await flush();
+  assert.ok(capturedReqId);
+  listeners.get("comfyui-progress")({
+    payload: { request_id: capturedReqId, stage: "polling", message: "ComfyUI で画像を生成中…", epoch: 0 },
+  });
+  assert.equal(doc.getElementById("ai-image-status").textContent, "ComfyUI で画像を生成中…");
+  finishGen({
+    ok: true,
+    data: {
+      id: "comfy-2",
+      asset_path: "/comfy/comfy-2",
+      mime_type: "image/png",
+      prompt: "starry sky",
+      negative: "",
+      seed: 1,
+      width: 64,
+      height: 64,
+      elapsed_ms: 10,
+      summary_ja: null,
+      created_at: 2,
+    },
+  });
+  await pending;
+  assert.equal(doc.getElementById("ai-image-img").src, "http://emuera.localhost/comfy/comfy-2");
+});
+
+test("createUpdateModel only checks and applies on explicit calls", async () => {
+  const invoke = mockInvoke({
+    check_for_updates: ({ tag } = {}) => ({
+      current_version: "0.1.4",
+      latest_version: tag === "same" ? "0.1.4" : "0.1.5",
+      tag_name: "v0.1.5",
+      update_available: true,
+      release_name: "v0.1.5",
+      release_notes: "## 改善点",
+      release_url: "https://github.com/shihou1115/emuera-rs/releases/tag/v0.1.5",
+      published_at: "2026-12-04T00:00:00Z",
+      asset_name: "emuera-rs-v0.1.5-windows-x64.zip",
+      download_url: "https://github.com/shihou1115/emuera-rs/releases/download/v0.1.5/emuera-rs-v0.1.5-windows-x64.zip",
+      asset_size: 12345678,
+      expected_sha256: "a".repeat(64),
+      can_self_update: true,
+      self_update_block_reason: null,
+    }),
+    apply_update: () => ({
+      updated_version: "0.1.5",
+      replaced_files: ["emuera-tauri.exe"],
+      restarting: true,
+    }),
+    cancel_update: () => true,
+    open_release_page: () => null,
+  });
+
+  const model = createUpdateModel(invoke, "0.1.4");
+  assert.equal(invoke.calls.length, 0, "creating model must not check updates automatically");
+  assert.equal(model.status, "idle");
+
+  const res = await model.check();
+  assert.equal(res.update_available, true);
+  assert.equal(model.status, "available");
+  assert.equal(invoke.of("check_for_updates").length, 1);
+
+  await model.openReleasePage();
+  assert.deepEqual(invoke.of("open_release_page")[0], {
+    url: "https://github.com/shihou1115/emuera-rs/releases/tag/v0.1.5",
+  });
+
+  await model.cancel();
+  assert.equal(invoke.of("cancel_update").length, 1);
+
+  const applied = await model.apply();
+  assert.equal(applied.restarting, true);
+  assert.equal(model.status, "restarting");
+  assert.deepEqual(invoke.of("apply_update")[0], { tag_name: "v0.1.5" });
+});
+
+test("manual update dialog never checks until clicked and honors decline vs apply", async () => {
+  const doc = testDocument();
+  const calls = [];
+  let progressCb = null;
+  const invoke = async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "check_for_updates") {
+      return {
+        current_version: "0.1.4",
+        latest_version: "0.1.5",
+        tag_name: "v0.1.5",
+        update_available: true,
+        release_name: "v0.1.5",
+        release_notes: "新しいリリース内容",
+        release_url: "https://github.com/shihou1115/emuera-rs/releases/tag/v0.1.5",
+        published_at: "2026-12-04T00:00:00Z",
+        asset_name: "emuera-rs-v0.1.5-windows-x64.zip",
+        download_url: "https://github.com/shihou1115/emuera-rs/releases/download/v0.1.5/emuera-rs-v0.1.5-windows-x64.zip",
+        asset_size: 1024 * 1024,
+        expected_sha256: "b".repeat(64),
+        can_self_update: true,
+        self_update_block_reason: null,
+      };
+    }
+    if (cmd === "apply_update") {
+      progressCb?.({ stage: "applying", message: "新しいファイルを適用中…", downloaded_bytes: 0, total_bytes: null });
+      return { updated_version: "0.1.5", replaced_files: ["emuera-tauri.exe"], restarting: true };
+    }
+    return null;
+  };
+
+  showUpdateDialog({
+    doc,
+    invoke,
+    currentVersion: "0.1.4",
+    gameLoaded: true,
+    subscribeProgress: (fn) => { progressCb = fn; return () => { progressCb = null; }; },
+  });
+  assert.equal(calls.length, 0, "opening dialog must not auto-check");
+  assert.equal(doc.getElementById("upd-apply").hidden, true);
+
+  await doc.getElementById("upd-check").click();
+  assert.equal(calls.filter(([c]) => c === "check_for_updates").length, 1);
+  assert.equal(doc.getElementById("upd-notes").textContent, "新しいリリース内容");
+  assert.equal(doc.getElementById("upd-game-warn").hidden, false);
+  assert.equal(doc.getElementById("upd-apply").hidden, false);
+  assert.equal(doc.getElementById("upd-apply").disabled, false);
+  assert.equal(doc.getElementById("upd-close").textContent, "今はしない");
+
+  // User chooses not to update right now
+  await doc.getElementById("upd-close").click();
+  assert.equal(calls.some(([c]) => c === "apply_update"), false);
+
+  // Re-open, check, and execute update
+  showUpdateDialog({
+    doc,
+    invoke,
+    currentVersion: "0.1.4",
+    gameLoaded: false,
+    subscribeProgress: (fn) => { progressCb = fn; return () => { progressCb = null; }; },
+  });
+  await doc.getElementById("upd-check").click();
+  await doc.getElementById("upd-apply").click();
+  assert.deepEqual(calls.find(([c]) => c === "apply_update"), ["apply_update", { tag_name: "v0.1.5" }]);
+  assert.match(doc.getElementById("upd-status").textContent, /再起動しています/);
+});
+
+test("testBoot wires launcher update button without automatic update check on startup", async () => {
+  const { actions, calls, $ } = await testBoot({
+    check_for_updates: () => ({
+      current_version: "0.1.4",
+      latest_version: "0.1.4",
+      tag_name: "v0.1.4",
+      update_available: false,
+      release_name: "v0.1.4",
+      release_notes: "",
+      release_url: "https://github.com/shihou1115/emuera-rs/releases/tag/v0.1.4",
+      published_at: null,
+      asset_name: "emuera-rs-v0.1.4-windows-x64.zip",
+      download_url: null,
+      asset_size: null,
+      expected_sha256: null,
+      can_self_update: false,
+      self_update_block_reason: null,
+    }),
+  });
+
+  await flush();
+  assert.equal(calls.some(([c]) => c === "check_for_updates"), false, "startup must never call check_for_updates");
+
+  actions.update();
+  assert.equal(calls.some(([c]) => c === "check_for_updates"), false, "opening dialog must not auto-check");
+  await $("upd-check").click();
+  assert.equal(calls.filter(([c]) => c === "check_for_updates").length, 1);
+  assert.match($("upd-status").textContent, /最新です/);
+});
+
+test("ComfyUI model and dialog handle loader modes, external CLIP/VAE, catalog fetch, and legacy compatibility", async () => {
+  const { showLlmDialog } = await import("./dialogs.mjs");
+  const initial = {
+    enabled: false, base_url: "http://localhost:1234/v1", api_key: "", model: "",
+  };
+  const catalogPayload = {
+    checkpoints: ["illustrious.safetensors", "ANIMA\\JANIMA29b_V1.1_bf16.safetensors"],
+    unets: ["flux\\flux1-dev.safetensors"],
+    unet_weight_dtypes: ["default", "fp8_e4m3fn"],
+    clips: ["JANIMA_v10_txt.safetensors", "clip_l.safetensors", "t5xxl_fp8_e4m3fn.safetensors"],
+    clip_types: ["stable_diffusion", "qwen_image", "lumina2"],
+    dual_clip_types: ["flux", "sd3"],
+    vaes: ["qwen_image_vae.safetensors", "ae.safetensors"],
+    samplers: ["euler", "er_sde"],
+    schedulers: ["normal", "simple"],
+  };
+  const invoke = mockInvoke({
+    get_llm_config: initial,
+    list_comfyui_models: () => ({ ok: true, data: catalogPayload }),
+    suggest_comfyui_preset: ({ loader_mode, model_name, catalog }) => {
+      const mLower = model_name.toLowerCase();
+      if (mLower.includes("anima")) {
+        return {
+          family: "anima",
+          family_label: "Anima",
+          matched: true,
+          loader_mode,
+          unet_weight_dtype: "default",
+          clip_name: catalog.clips.find((c) => c.startsWith("JANIMA")) ?? "",
+          clip_name2: "",
+          clip_type: "stable_diffusion",
+          vae_name: catalog.vaes.find((v) => v.includes("qwen_image_vae")) ?? "",
+          latent_type: "standard",
+          sampler_name: "er_sde",
+          scheduler: "simple",
+          steps: 30,
+          cfg: 4.0,
+          warnings: [],
+        };
+      }
+      if (mLower.includes("flux")) {
+        return {
+          family: "flux",
+          family_label: "Flux",
+          matched: true,
+          loader_mode,
+          unet_weight_dtype: "default",
+          clip_name: "clip_l.safetensors",
+          clip_name2: "t5xxl_fp8_e4m3fn.safetensors",
+          clip_type: "flux",
+          vae_name: "ae.safetensors",
+          latent_type: "sd3",
+          sampler_name: "euler",
+          scheduler: "simple",
+          steps: 20,
+          cfg: 1.0,
+          warnings: [],
+        };
+      }
+      return {
+        family: "sdxl",
+        family_label: "SDXL / Illustrious / Pony（CLIP/VAE 同梱）",
+        matched: true,
+        loader_mode,
+        unet_weight_dtype: "default",
+        clip_name: "",
+        clip_name2: "",
+        clip_type: "",
+        vae_name: "",
+        latent_type: "standard",
+        sampler_name: "euler",
+        scheduler: "normal",
+        steps: 20,
+        cfg: 7.0,
+        warnings: [],
+      };
+    },
+    save_llm_config: ({ config }) => config,
+  });
+
+  // Model-level defaults, validation, legacy compatibility, and fetchComfyModels()
+  const m = await createLlmModel(invoke).load();
+  assert.equal(DEFAULT_COMFYUI_CONFIG.loader_mode, "checkpoint");
+  assert.equal(DEFAULT_COMFYUI_CONFIG.unet_weight_dtype, "default");
+  assert.equal(DEFAULT_COMFYUI_CONFIG.latent_type, "standard");
+  assert.equal(DEFAULT_COMFYUI_CONFIG.sampler_name, "euler");
+  assert.equal(DEFAULT_COMFYUI_CONFIG.scheduler, "normal");
+  assert.deepEqual(m.config, initial);
+  assert.equal(m.dirty, false);
+  assert.equal(m.applyComfySuggestion(null), false);
+  assert.equal(m.applyComfySuggestion({ matched: false }), false);
+  assert.equal(m.dirty, false);
+
+  assert.equal(m.setComfyField("loader_mode", "bad"), false);
+  assert.equal(m.setComfyField("unet_weight_dtype", "int4"), false);
+  assert.equal(m.setComfyField("latent_type", "lat"), false);
+  assert.equal(m.dirty, false);
+
+  assert.equal(m.setComfyField("loader_mode", "unet"), true);
+  assert.equal(m.setComfyField("unet_weight_dtype", "fp8_e4m3fn"), true);
+  assert.equal(m.setComfyField("latent_type", "sd3"), true);
+  assert.equal(m.setComfyField("clip_name", "clip_l.safetensors"), true);
+  assert.equal(m.setComfyField("clip_name2", "t5xxl_fp8_e4m3fn.safetensors"), true);
+  assert.equal(m.setComfyField("clip_type", "flux"), true);
+  assert.equal(m.setComfyField("vae_name", "ae.safetensors"), true);
+  assert.equal(m.setComfyField("sampler_name", "er_sde"), true);
+  assert.equal(m.setComfyField("scheduler", "simple"), true);
+  assert.equal(m.dirty, true);
+
+  const fetched = await m.fetchComfyModels();
+  assert.deepEqual(fetched, catalogPayload);
+  assert.deepEqual(m.comfyCheckpoints, catalogPayload.checkpoints);
+
+  // Dialog UI wiring: loader mode row visibility, dual clip types, datalist population, and quick-model auto-detect
+  const doc = testDocument();
+  await showLlmDialog({ doc, invoke });
+  const ckptIn = doc.getElementById("comfy-checkpoint");
+  const unetIn = doc.getElementById("comfy-unet-name");
+  const ckptRow = ckptIn.parentNode.parentNode;
+  const unetRow = unetIn.parentNode.parentNode;
+  const dtypeRow = doc.getElementById("comfy-unet-dtype").parentNode.parentNode;
+
+  assert.equal(ckptRow.hidden, false);
+  assert.equal(unetRow.hidden, true);
+  assert.equal(dtypeRow.hidden, true);
+  assert.equal(doc.getElementById("comfy-auto-detect").checked, true);
+
+  await doc.getElementById("comfy-fetch-checkpoints").click();
+  assert.deepEqual(
+    doc.getElementById("comfy-unet-list").children.map((o) => o.value),
+    ["flux\\flux1-dev.safetensors"],
+  );
+  assert.deepEqual(
+    doc.getElementById("comfy-vae-list").children.map((o) => o.value),
+    ["qwen_image_vae.safetensors", "ae.safetensors"],
+  );
+  assert.deepEqual(
+    doc.getElementById("comfy-sampler-list").children.map((o) => o.value),
+    ["euler", "er_sde"],
+  );
+  assert.deepEqual(
+    doc.getElementById("comfy-clip-type-list").children.map((o) => o.value),
+    ["stable_diffusion", "qwen_image", "lumina2"],
+  );
+
+  // Quick-model select Anima auto-fills external CLIP / VAE / sampler / steps / CFG
+  const quickSel = doc.getElementById("comfy-quick-model");
+  quickSel.value = "checkpoint::ANIMA\\JANIMA29b_V1.1_bf16.safetensors";
+  await quickSel.dispatch("change");
+  assert.equal(ckptIn.value, "ANIMA\\JANIMA29b_V1.1_bf16.safetensors");
+  assert.equal(doc.getElementById("comfy-clip-name").value, "JANIMA_v10_txt.safetensors");
+  assert.equal(doc.getElementById("comfy-clip-type").value, "stable_diffusion");
+  assert.equal(doc.getElementById("comfy-vae-name").value, "qwen_image_vae.safetensors");
+  assert.equal(doc.getElementById("comfy-latent-type").value, "standard");
+  assert.equal(doc.getElementById("comfy-sampler-name").value, "er_sde");
+  assert.equal(doc.getElementById("comfy-scheduler").value, "simple");
+  assert.equal(doc.getElementById("comfy-steps").value, 30);
+  assert.equal(doc.getElementById("comfy-cfg").value, 4.0);
+  assert.match(doc.getElementById("comfy-auto-status").textContent, /自動設定 \[Anima\]/);
+
+  // Quick-model select Flux switches to UNETLoader + DualCLIPLoader + EmptySD3LatentImage
+  quickSel.value = "unet::flux\\flux1-dev.safetensors";
+  await quickSel.dispatch("change");
+  assert.equal(doc.getElementById("comfy-loader-mode").value, "unet");
+  assert.equal(unetIn.value, "flux\\flux1-dev.safetensors");
+  assert.equal(doc.getElementById("comfy-clip-name").value, "clip_l.safetensors");
+  assert.equal(doc.getElementById("comfy-clip-name2").value, "t5xxl_fp8_e4m3fn.safetensors");
+  assert.equal(doc.getElementById("comfy-vae-name").value, "ae.safetensors");
+  assert.equal(doc.getElementById("comfy-latent-type").value, "sd3");
+
+  // Quick-model select Illustrious clears external CLIP / VAE and returns to checkpoint mode
+  quickSel.value = "checkpoint::illustrious.safetensors";
+  await quickSel.dispatch("change");
+  assert.equal(doc.getElementById("comfy-loader-mode").value, "checkpoint");
+  assert.equal(doc.getElementById("comfy-clip-name").value, "");
+  assert.equal(doc.getElementById("comfy-clip-name2").value, "");
+  assert.equal(doc.getElementById("comfy-vae-name").value, "");
+
+  // Turning off auto-detect preserves manual settings when switching quick-model, until manual button is clicked
+  doc.getElementById("comfy-auto-detect").checked = false;
+  quickSel.value = "checkpoint::ANIMA\\JANIMA29b_V1.1_bf16.safetensors";
+  await quickSel.dispatch("change");
+  assert.equal(doc.getElementById("comfy-clip-name").value, "", "auto-detect off must preserve manual fields");
+  await doc.getElementById("comfy-auto-fill").click();
+  assert.equal(doc.getElementById("comfy-clip-name").value, "JANIMA_v10_txt.safetensors");
+
+  // Switching clip_name2 non-empty switches clip type datalist to dual_clip_types
+  const clip2 = doc.getElementById("comfy-clip-name2");
+  clip2.value = "t5xxl_fp8_e4m3fn.safetensors";
+  await clip2.dispatch("input");
+  assert.deepEqual(
+    doc.getElementById("comfy-clip-type-list").children.map((o) => o.value),
+    ["flux", "sd3"],
+  );
+
+  // Switching loader mode toggles checkpoint vs unet rows
+  const loaderSel = doc.getElementById("comfy-loader-mode");
+  loaderSel.value = "unet";
+  await loaderSel.dispatch("change");
+  assert.equal(ckptRow.hidden, true);
+  assert.equal(unetRow.hidden, false);
+  assert.equal(dtypeRow.hidden, false);
 });

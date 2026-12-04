@@ -217,6 +217,7 @@ impl std::ops::DerefMut for ExecConsole<'_> {
 /// LLM query data shared by the console adapter and the method invoker during evaluation.
 pub(crate) struct LlmQueries {
     ready: bool,
+    comfyui_ready: bool,
     last_error: String,
     last_json: std::collections::BTreeMap<String, crate::LlmJsonValue>,
     history_counts: std::collections::BTreeMap<String, i64>,
@@ -227,6 +228,7 @@ impl LlmQueries {
     pub fn new(llm: &crate::llm::LlmRuntimeState) -> Self {
         Self {
             ready: llm.ready,
+            comfyui_ready: llm.comfyui_ready,
             last_error: llm.last_error.clone(),
             last_json: llm.last_json.clone(),
             history_counts: llm.memory.history_counts(),
@@ -256,6 +258,10 @@ macro_rules! forward_console_queries {
 impl ConsoleQuery for LlmConsoleQuery<'_> {
     fn llm_ready(&self) -> i64 {
         i64::from(self.llm.borrow().ready)
+    }
+
+    fn comfyui_ready(&self) -> i64 {
+        i64::from(self.llm.borrow().comfyui_ready)
     }
 
     fn llm_last_error(&self) -> String {

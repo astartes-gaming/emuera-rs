@@ -58,7 +58,13 @@ const WAIT_LABELS = {
 export function waitChip({ loaded, pending, pendingAsync, busy, quit, error } = {}) {
   if (!loaded) return { kind: "idle", text: "" };
   if (quit) return { kind: "quit", text: "終了" };
-  if (pendingAsync) return { kind: "run", text: "AI 生成中…", cancelText: "中断" };
+  if (pendingAsync) {
+    return {
+      kind: "run",
+      text: pendingAsync.kind === "image_gen" ? "ComfyUI で画像を生成中…" : "AI 生成中…",
+      cancelText: "中断",
+    };
+  }
   if (busy || !pending) return error ? { kind: "error", text: "停止中" } : { kind: "run", text: "実行中" };
   const [kind, base] = WAIT_LABELS[pending.input_type] ?? ["str", "入力待ち"];
   let text = base;

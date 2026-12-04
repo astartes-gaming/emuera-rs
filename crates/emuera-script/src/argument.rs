@@ -328,6 +328,17 @@ pub struct LlmMemSearchArg {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmImageArg {
+    pub prompt: Expr,
+    pub gid: Expr,
+    pub sprite_name: Option<Expr>,
+    pub negative: Option<Expr>,
+    pub width: Option<Expr>,
+    pub height: Option<Expr>,
+    pub seed: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DtColumnOptionsArg {
     pub dt: Expr,
     pub column: Expr,
@@ -413,6 +424,7 @@ pub enum InstructionArg {
     LlmHistoryPop(Box<LlmHistoryPopArg>),
     LlmMemAdd(Box<LlmMemAddArg>),
     LlmMemSearch(Box<LlmMemSearchArg>),
+    LlmImage(Box<LlmImageArg>),
     DtColumnOptions(Box<DtColumnOptionsArg>),
     BgImage(Box<BgImageArg>),
 }

@@ -96,6 +96,8 @@ pub struct LlmConfig {
     /// local server to load the model (loopback endpoints only).
     #[serde(default)]
     pub warmup_on_load: bool,
+    #[serde(default)]
+    pub comfyui: crate::comfyui::ComfyUiConfig,
 }
 
 fn default_mask_sensitive() -> bool { true }
@@ -145,6 +147,7 @@ impl Default for LlmConfig {
             profiles: BTreeMap::new(),
             translate_lang: default_translate_lang(),
             warmup_on_load: false,
+            comfyui: crate::comfyui::ComfyUiConfig::default(),
         }
     }
 }
@@ -158,6 +161,7 @@ impl fmt::Debug for LlmConfig {
             .field("profiles", &self.profiles)
             .field("translate_lang", &self.translate_lang)
             .field("warmup_on_load", &self.warmup_on_load)
+            .field("comfyui", &self.comfyui)
             .field("base_url", &self.base_url)
             .field("api_key", &if self.api_key.is_empty() { "" } else { "<redacted>" })
             .field("model", &self.model)
@@ -170,58 +174,66 @@ impl fmt::Debug for LlmConfig {
     }
 }
 
+pub(crate) fn normalize_http_url(raw: &str) -> Result<String, LlmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LlmError::InvalidConfig(
+            "エンドポイントURLを指定してください".into(),
+        ));
+    }
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return Err(LlmError::InvalidConfig(
+            "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
+                .into(),
+        ));
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err(LlmError::InvalidConfig(
+            "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
+                .into(),
+        ));
+    }
+    let url = Url::parse(trimmed)
+        .map_err(|e| LlmError::InvalidConfig(format!("エンドポイントURLが不正です: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.cannot_be_a_base()
+        || !url.host_str().is_some_and(|h| !h.is_empty())
+    {
+        return Err(LlmError::InvalidConfig(
+            "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
+                .into(),
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn is_loopback_url(raw: &str) -> bool {
+    let Ok(normalized) = normalize_http_url(raw) else {
+        return false;
+    };
+    let Ok(url) = Url::parse(&normalized) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl LlmConfig {
     /// Parses `base_url`, verifies `http` or `https` + host, and strips trailing slashes.
     pub fn normalized_base_url(&self) -> Result<String, LlmError> {
-        let trimmed = self.base_url.trim();
-        if trimmed.is_empty() {
-            return Err(LlmError::InvalidConfig(
-                "エンドポイントURLを指定してください".into(),
-            ));
-        }
-        let Some((_, after_scheme)) = trimmed.split_once("://") else {
-            return Err(LlmError::InvalidConfig(
-                "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
-                    .into(),
-            ));
-        };
-        if after_scheme.is_empty() || after_scheme.starts_with('/') {
-            return Err(LlmError::InvalidConfig(
-                "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
-                    .into(),
-            ));
-        }
-        let url = Url::parse(trimmed)
-            .map_err(|e| LlmError::InvalidConfig(format!("エンドポイントURLが不正です: {e}")))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.cannot_be_a_base()
-            || !url.host_str().is_some_and(|h| !h.is_empty())
-        {
-            return Err(LlmError::InvalidConfig(
-                "エンドポイントURLには http:// または https:// で始まる有効なホストを指定してください"
-                    .into(),
-            ));
-        }
-        Ok(trimmed.trim_end_matches('/').to_owned())
+        normalize_http_url(&self.base_url)
     }
 
     /// Returns true if `base_url` points to a local loopback address (`localhost`, `127.x`, `::1`).
     pub fn is_loopback(&self) -> bool {
-        let Ok(normalized) = self.normalized_base_url() else {
-            return false;
-        };
-        let Ok(url) = Url::parse(&normalized) else {
-            return false;
-        };
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if bare.eq_ignore_ascii_case("localhost") {
-            return true;
-        }
-        bare.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        is_loopback_url(&self.base_url)
     }
 
     pub fn validate(&self) -> Result<(), LlmError> {
@@ -229,6 +241,7 @@ impl LlmConfig {
         for name in self.profiles.keys() {
             self.resolve_profile(Some(name)).validate_endpoint()?;
         }
+        self.comfyui.validate()?;
         Ok(())
     }
 

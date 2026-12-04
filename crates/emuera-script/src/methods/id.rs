@@ -85,6 +85,7 @@ impl BuiltinMethodId {
                 | Self::LlmHistoryCount
                 | Self::LlmCharaProfile
                 | Self::LlmMemCount
+                | Self::LlmImageReady
         )
     }
 }
@@ -331,6 +332,7 @@ define_builtin_methods! {
     (LlmHistoryCount, "LLM_HISTORY_COUNT", Int, false, false),
     (LlmCharaProfile, "LLM_CHARA_PROFILE", Str, false, false),
     (LlmMemCount, "LLM_MEM_COUNT", Int, false, false),
+    (LlmImageReady, "LLM_IMAGE_READY", Int, false, false),
     (ArrayMSortEx, "ARRAYMSORTEX", Int, false, true),
     (XmlDocument, "XML_DOCUMENT", Int, false, true),
     (XmlRelease, "XML_RELEASE", Int, false, true),
@@ -399,6 +401,6 @@ mod tests {
         for (idx, meta) in BUILTIN_METHODS.iter().enumerate() {
             assert_eq!(meta.id as usize, idx, "mismatch at {}", meta.name);
         }
-        assert_eq!(BUILTIN_METHODS.len(), 277);
+        assert_eq!(BUILTIN_METHODS.len(), 278);
     }
 }
