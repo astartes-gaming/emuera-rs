@@ -362,6 +362,23 @@ pub fn load_image_from_path(path: impl AsRef<Path>) -> image::ImageResult<RgbaIm
     image::ImageReader::open(path)?.with_guessed_format()?.decode().map(|image| image.to_rgba8())
 }
 
+/// Decodes raster image bytes from memory (guessing PNG/WebP/JPEG/BMP/GIF from headers).
+pub fn load_image_from_memory(bytes: &[u8]) -> image::ImageResult<RgbaImage> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .decode()
+        .map(|image| image.to_rgba8())
+}
+
+/// Reads `(width, height)` from encoded image bytes without decoding full pixels.
+pub fn probe_image_dimensions_from_memory(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 pub(crate) fn png(bitmap: &RgbaImage) -> Option<Vec<u8>> {
     let mut output = Cursor::new(Vec::new());
     bitmap.write_to(&mut output, ImageFormat::Png).ok()?;

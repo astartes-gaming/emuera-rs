@@ -445,7 +445,7 @@ fn retry_delay(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
 
 /// One `reqwest::Client` per (timeout, loopback) shared by every `LlmClient`, so connections
 /// (and TLS sessions for remote APIs) are pooled instead of being set up for every request.
-fn shared_http_client(timeout_secs: u64, loopback: bool) -> Result<reqwest::Client, LlmError> {
+pub(crate) fn shared_http_client(timeout_secs: u64, loopback: bool) -> Result<reqwest::Client, LlmError> {
     static CLIENTS: OnceLock<Mutex<HashMap<(u64, bool), reqwest::Client>>> = OnceLock::new();
     let mut clients = CLIENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(client) = clients.get(&(timeout_secs, loopback)) {

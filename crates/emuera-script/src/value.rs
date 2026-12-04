@@ -96,6 +96,9 @@ pub trait ConsoleQuery {
     fn llm_ready(&self) -> i64 {
         0
     }
+    fn comfyui_ready(&self) -> i64 {
+        0
+    }
     fn llm_history_count(&self, _thread: &str) -> i64 {
         0
     }

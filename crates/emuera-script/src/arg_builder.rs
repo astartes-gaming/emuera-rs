@@ -1704,6 +1704,18 @@ pub fn build_instruction_arg(
                         thread: opt_str_at(&args, required + 3, fn_name)?,
                     })))
                 }
+                FunctionCode::LLM_IMAGE => {
+                    check_len_range(&args, 2, 7, fn_name)?;
+                    Ok(InstructionArg::LlmImage(Box::new(crate::argument::LlmImageArg {
+                        prompt: require_str_at(&args, 0, fn_name)?,
+                        gid: require_int_at(&args, 1, fn_name)?,
+                        sprite_name: opt_str_at(&args, 2, fn_name)?,
+                        negative: opt_str_at(&args, 3, fn_name)?,
+                        width: opt_int_at(&args, 4, fn_name)?,
+                        height: opt_int_at(&args, 5, fn_name)?,
+                        seed: opt_int_at(&args, 6, fn_name)?,
+                    })))
+                }
                 _ => unreachable!("invalid LLM argument kind for {fn_name}"),
             }
         }

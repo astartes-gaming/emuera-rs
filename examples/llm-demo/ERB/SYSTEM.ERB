@@ -63,7 +63,7 @@ PRINTFORML {DAY}日目　喫茶ひだまり　　会話相手：%NAME:TARGET%（
 PRINTFORML 状態：関係=%CSTR:TARGET:関係% ／ 気分=%気分名(CSTR:TARGET:気分)% ／ 呼び方=%MASTERNAME:TARGET%
 PRINTFORML 数値：好感度 {CFLAG:TARGET:好感度} ｜ 信頼度 {CFLAG:TARGET:信頼度} ｜ 緊張度 {CFLAG:TARGET:緊張度} ｜ 体力 {BASE:TARGET:体力}/{MAXBASE:TARGET:体力} ｜ 気力 {BASE:TARGET:気力}/{MAXBASE:TARGET:気力} ｜ 親密 {ABL:TARGET:親密} ｜ 反発 {MARK:TARGET:反発刻印}
 PRINTFORML 素質：%所持素質一覧(TARGET)%
-PRINTFORML AI：\@ LLM_READY() ? 接続中 # オフライン（定型応答） \@ ｜ 会話スレッド {LLM_HISTORY_COUNT(スレッド名(TARGET))}件 ｜ 記憶 %CALLNAME:TARGET% {LLM_MEM_COUNT(キャラ記憶キー(TARGET))}件 / 店全体 {LLM_MEM_COUNT(店記憶キー)}件（計 {総記憶数}件）
+PRINTFORML AI：\@ LLM_READY() ? 接続中 # オフライン（定型応答） \@ ｜ 挿絵：\@ LLM_IMAGE_READY() ? 有効 # オフライン \@ ｜ 会話スレッド {LLM_HISTORY_COUNT(スレッド名(TARGET))}件 ｜ 記憶 %CALLNAME:TARGET% {LLM_MEM_COUNT(キャラ記憶キー(TARGET))}件 / 店全体 {LLM_MEM_COUNT(店記憶キー)}件（計 {総記憶数}件）
 DRAWLINE
 PRINT 店内の顔ぶれ：
 FOR LOCAL, 1, CHARANUM
@@ -82,6 +82,7 @@ PRINTL [107] パラメーター調整（デモ）…… 状態プリセット切
 PRINTL [108] 店を出る（一日を終える）…… LLM_STREAM で日記生成・翌日へ（体力気力回復）
 PRINTL [109] AI 接続状態・解説　　　 …… LLM_READY() テスト ＋ ゲーム内 5 章実装チュートリアル
 PRINTL [110] セーブ　　[111] ロード　（長期記憶・会話スレッドもセーブに連動保存されます）
+PRINTL [112] 場面の挿絵を描く　　　…… LLM_CHAT でプロンプト作成 ＋ LLM_IMAGE（ComfyUI）
 
 @USERSHOP
 SELECTCASE RESULT
@@ -109,4 +110,6 @@ SELECTCASE RESULT
 		SAVEGAME
 	CASE 111
 		LOADGAME
+	CASE 112
+		CALL 場面挿絵生成
 ENDSELECT

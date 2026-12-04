@@ -3,6 +3,7 @@ pub mod commands;
 pub mod sidecar;
 pub mod recent;
 pub mod session;
+pub mod updater;
 
 use commands::*;
 use session::{StartupArgs, handle_emuera_asset_request};
@@ -57,6 +58,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, MenuItem<Wry>)> {
         .item(&item("config", "コンフィグ(&C)…", "Ctrl+,")?)
         .item(&item("macro", "キーボードマクロ(&M)…", "")?)
         .item(&item("llm", "LLM 接続設定(&L)…", "")?)
+        .separator()
+        .item(&item("update", "アップデートを確認(&U)…", "")?)
         .item(&groups.build()?)
         .build()?;
     let debug_item = MenuItemBuilder::with_id("debug", "デバッグウィンドウ(&D)…").enabled(false).build(app)?;
@@ -66,17 +69,24 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, MenuItem<Wry>)> {
 }
 
 pub fn run() {
+    updater::cleanup_old_update_files();
     let args = StartupArgs::parse(std::env::args_os());
     tauri::Builder::default()
         .manage(UiState::default())
         .manage(ai::AiHub::default())
+        .manage(updater::UpdaterState::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let handle = app.handle().clone();
-            let enabled = llm_config_file(&handle).ok()
+            let ai_cfg = llm_config_file(&handle).ok()
                 .and_then(|path| emuera_llm::load_config(&path).ok())
-                .is_some_and(|config| config.enabled);
-            app.manage(SessionHost::new_with_llm(args, enabled));
+                .unwrap_or_default();
+            let (temp_primary, temp_fallback) = ai::resolve_comfy_temp_dir(
+                std::env::current_exe().ok().as_deref(),
+                handle.path().app_data_dir().ok().as_deref(),
+            );
+            app.state::<ai::AiHub>().set_comfy_temp_dirs(temp_primary, temp_fallback);
+            app.manage(SessionHost::new_with_ai(args, ai_cfg.enabled, ai_cfg.comfyui.enabled));
             if let Some(window) = app.get_webview_window("main") {
                 let (menu, debug_item) = build_menu(&handle)?;
                 window.set_menu(menu)?;
@@ -101,6 +111,29 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("emuera", |ctx, request, responder| {
             let path = request.uri().path().to_owned();
+            let raw_path = path.split('?').next().unwrap_or_default();
+            if let Some(id) = raw_path.strip_prefix("/comfy/") {
+                let valid = !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                let asset = if valid {
+                    ctx.app_handle().state::<ai::AiHub>().get_comfy_image(id)
+                } else {
+                    None
+                };
+                let (status, content_type, body) = match asset {
+                    Some((bytes, mime)) => (200, mime, bytes),
+                    None => (404, "text/plain".to_owned(), b"Not Found".to_vec()),
+                };
+                if let Ok(resp) = Response::builder()
+                    .status(status)
+                    .header("Content-Type", content_type)
+                    .header("Cache-Control", "no-store")
+                    .body(body)
+                {
+                    responder.respond(resp);
+                }
+                return;
+            }
             ctx.app_handle().state::<SessionHost>().call_async(
                 move |session| {
                     let now_ms = session.process_mut().map(|process| process.now_ms()).unwrap_or_default();
@@ -169,6 +202,19 @@ pub fn run() {
             translate_text,
             get_story_bookmarks,
             update_story_bookmark,
+            test_comfyui_connection,
+            list_comfyui_checkpoints,
+            list_comfyui_models,
+            suggest_comfyui_preset,
+            generate_scene_prompt,
+            generate_comfyui_image,
+            list_comfyui_images,
+            clear_comfyui_images,
+            save_comfyui_image,
+            check_for_updates,
+            apply_update,
+            cancel_update,
+            open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Emuera");

@@ -105,7 +105,7 @@ input[type=text], input[type=search], input[type=number], select, textarea {
 input:focus, select:focus, textarea:focus { outline: none; border-bottom: 2px solid var(--accent); padding-bottom: 4px; }
 button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 input:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
-input.invalid { border-color: var(--error); }
+input.invalid, select.invalid, textarea.invalid { border-color: var(--error); }
 input[type=checkbox] { accent-color: var(--accent-strong); width: 16px; height: 16px; }
 input[type=color] { width: 44px; height: 28px; padding: 2px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--field); }
 
@@ -349,3 +349,35 @@ table.watch th, table.watch td { border: 1px solid var(--line); padding: 4px 6px
 .ai-details { overflow-wrap: anywhere; }
 .ai-details li > span, .ai-details li > strong, .ai-details li > code { margin-inline-end: .7em; }
 .ai-origin { border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; }
+
+.ai-image-controls { display: flex; flex-direction: column; gap: 6px; }
+.ai-image-textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; font-size: 12px; padding: 6px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface-2); color: var(--text); }
+.ai-image-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-image-status { margin: 8px 0 4px; font-size: 12px; color: var(--text-2); min-height: 1.2em; }
+.ai-image-preview { margin: 8px 0; }
+.ai-image-preview img { display: block; max-width: 100%; max-height: 42vh; object-fit: contain; border-radius: 6px; border: 1px solid var(--line); background: #0002; }
+.ai-image-preview figcaption { margin-top: 6px; font-size: 12px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-image-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 6px; margin-top: 8px; }
+.ai-image-thumb { padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); cursor: pointer; }
+.ai-image-thumb[aria-pressed="true"] { border-color: var(--accent); outline: 1px solid var(--accent); }
+.ai-image-thumb img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px; }
+@media (min-width: 601px) { .llm-comfyui .cfg-row { grid-template-columns: 1fr minmax(260px, 380px); } }
+.llm-comfyui .cfg-control > button { flex: none; white-space: nowrap; }
+.llm-comfyui .llm-textarea { width: 100%; box-sizing: border-box; }
+.llm-auto-status { margin: 4px 0 8px; padding: 6px 10px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--line); font-size: 12px; }
+.llm-auto-status.ok { border-left: 3px solid var(--ok); }
+.llm-auto-status.warn { border-left: 3px solid var(--warn); }
+
+.launcher-brand-row { display: flex; align-items: baseline; gap: 8px; }
+.launcher-version { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.launcher-head-actions { display: flex; align-items: center; gap: 6px; }
+.upd-head-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.upd-status { margin: 6px 0; font-weight: 600; color: var(--text); }
+.upd-details { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.upd-meta { font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.upd-notes { max-height: 220px; overflow: auto; margin: 0; padding: 8px 10px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--line); font: 12px/1.45 var(--ui-font); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.upd-warn { margin: 4px 0; font-size: 12px; color: var(--warn); }
+.upd-block { margin: 4px 0; font-size: 12px; color: var(--error); }
+.upd-progress-wrap { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.upd-progress-track { width: 100%; height: 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); overflow: hidden; }
+.upd-progress-bar { height: 100%; width: 0%; background: var(--accent-strong); transition: width .12s linear; }

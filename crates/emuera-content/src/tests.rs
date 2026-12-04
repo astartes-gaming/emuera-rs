@@ -288,3 +288,17 @@ fn resource_images_decode_lazily_and_evict_lru_under_budget() {
     store.unload_contents();
     assert_eq!(store.image_cache_stats(), (0, 0));
 }
+
+#[test]
+fn load_image_from_memory_decodes_png_and_rejects_invalid_bytes() {
+    let mut store = ContentStore::default();
+    let graphics = store.graphics_mut(1);
+    graphics.g_create(3, 2).unwrap();
+    graphics.g_set_color(0xff112233, 2, 1);
+    let png = store.render_graphics_png(1).unwrap();
+
+    let decoded = load_image_from_memory(&png).unwrap();
+    assert_eq!(decoded.dimensions(), (3, 2));
+    assert_eq!(decoded.get_pixel(2, 1).0, [0x11, 0x22, 0x33, 0xff]);
+    assert!(load_image_from_memory(b"not-an-image").is_err());
+}

@@ -344,6 +344,7 @@ pub enum AsyncLlmKind {
     Stream { prompt: String, system: String, max_tokens: Option<i64>, profile: String },
     Json { prompt: String, schema_dsl: String, schema: CompactJsonSchema, system: String, max_tokens: Option<i64>, profile: String },
     MemorySearch { query: String, top_k: usize, scope: String, entries: Vec<LlmMemoryEntry> },
+    ImageGen { prompt: String, gid: i32, sprite_name: String, negative: String, width: Option<u32>, height: Option<u32>, seed: Option<i64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,7 +360,7 @@ impl AsyncLlmKind {
     pub fn prompt(&self) -> Option<&str> {
         match self {
             Self::Chat { prompt, .. } | Self::Stream { prompt, .. } | Self::Json { prompt, .. } => Some(prompt),
-            Self::MemorySearch { .. } => None,
+            Self::MemorySearch { .. } | Self::ImageGen { .. } => None,
         }
     }
 }
@@ -371,6 +372,7 @@ pub struct AsyncLlmResponse {
     pub text: String,
     pub json_fields: BTreeMap<String, LlmJsonValue>,
     pub search_hits: Vec<String>,
+    pub image_bytes: Option<Vec<u8>>,
     pub error: Option<String>,
     pub stream_printed: bool,
 }
@@ -383,6 +385,7 @@ impl AsyncLlmResponse {
             text: text.into(),
             json_fields: BTreeMap::new(),
             search_hits: Vec::new(),
+            image_bytes: None,
             error: None,
             stream_printed: false,
         }
@@ -400,6 +403,7 @@ impl AsyncLlmResponse {
 #[derive(Default)]
 pub(crate) struct LlmRuntimeState {
     pub ready: bool,
+    pub comfyui_ready: bool,
     pub pending: Option<AsyncLlmRequest>,
     pub last_error: String,
     pub last_json: BTreeMap<String, LlmJsonValue>,

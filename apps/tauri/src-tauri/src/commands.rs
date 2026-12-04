@@ -2,7 +2,11 @@ use std::{path::PathBuf, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc,
 use emuera_core::{Config, ScriptPosition};
 use crate::ai::*;
 use crate::sidecar::{self, SlotBookmark, StoryBookmarks};
-use emuera_llm::{ConnectionTestResult, LlmClient, LlmConfig, ModelInfo};
+use emuera_llm::{
+    ComfyConnectionTestResult, ComfyGenerateRequest, ComfyLoaderMode, ComfyModelCatalog,
+    ComfyPresetSuggestion, ComfyUiClient, ComfyUiConfig, ConnectionTestResult, LlmClient,
+    LlmConfig, ModelInfo, compose_prompts, suggest_comfy_preset,
+};
 use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State, Window, Wry, menu::MenuItem};
@@ -23,6 +27,7 @@ pub struct UiEnv {
     /// True when the Mica backdrop was applied (Windows 11); the frontend then uses
     /// translucent chrome. False → opaque chrome.
     pub mica: bool,
+    pub app_version: &'static str,
 }
 
 fn recent_file(app: &AppHandle) -> SessionResult<PathBuf> {
@@ -54,14 +59,18 @@ impl SessionHost {
     }
 
     pub(crate) fn new_with_llm(args: StartupArgs, llm_enabled: bool) -> Self {
+        Self::new_with_ai(args, llm_enabled, false)
+    }
+
+    pub(crate) fn new_with_ai(args: StartupArgs, llm_enabled: bool, comfyui_enabled: bool) -> Self {
         let startup_debug = args.debug_mode;
         let (jobs, queue) = mpsc::channel::<Job>();
         // Keep the runtime and its console on one thread. IPC and asset rendering share this queue.
         // 数千行を行連結した1つの式 (SinEraTenseiP の ERH など) は式木が深く、既定の 2MB では溢れる。
         std::thread::Builder::new().name("emuera-session".into()).stack_size(SESSION_STACK_SIZE).spawn(move || {
-            let mut session = AppSession::from_startup_with_llm(StartupArgs {
+            let mut session = AppSession::from_startup_with_ai(StartupArgs {
                 game_dir: None, ..args.clone()
-            }, llm_enabled);
+            }, llm_enabled, comfyui_enabled);
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.load_startup_game(args))).is_err() {
                 session = session.recover_from_panic("セッション初期化中にパニックが発生しました。");
             }
@@ -216,7 +225,10 @@ pub async fn resolve_game_dir(path: PathBuf) -> SessionResult<Option<PathBuf>> {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_ui_env(ui: State<'_, UiState>) -> SessionResult<UiEnv> {
-    Ok(UiEnv { mica: ui.mica.load(Ordering::SeqCst) })
+    Ok(UiEnv {
+        mica: ui.mica.load(Ordering::SeqCst),
+        app_version: env!("CARGO_PKG_VERSION"),
+    })
 }
 
 /// Shows/hides the native menu bar (`UseMenu`) and enables the debug menu in debug mode.
@@ -449,21 +461,33 @@ pub async fn save_llm_config(app: AppHandle, host: State<'_, SessionHost>, confi
     let path = llm_config_file(&app)?;
     emuera_llm::save_config(&path, &config).map_err(|e| e.to_string())?;
     let enabled = config.enabled;
+    let comfy_enabled = config.comfyui.enabled;
     host.call(move |session| {
         session.set_llm_enabled(enabled);
+        session.set_comfyui_enabled(comfy_enabled);
         Ok(())
     })?;
     Ok(config)
 }
 
-fn connection_config(path: &std::path::Path, mut draft: LlmConfig) -> SessionResult<LlmConfig> {
+fn strictest_policy(a: emuera_llm::RemotePolicy, b: emuera_llm::RemotePolicy) -> emuera_llm::RemotePolicy {
     use emuera_llm::RemotePolicy::*;
-    let saved = emuera_llm::load_config(path).map_err(|error| error.to_string())?;
-    draft.remote_policy = match (saved.remote_policy, draft.remote_policy) {
+    match (a, b) {
         (LocalOnly, _) | (_, LocalOnly) => LocalOnly,
         (ConfirmRemote, _) | (_, ConfirmRemote) => ConfirmRemote,
         _ => AllowRemote,
-    };
+    }
+}
+
+fn connection_config(path: &std::path::Path, mut draft: LlmConfig) -> SessionResult<LlmConfig> {
+    let saved = emuera_llm::load_config(path).map_err(|error| error.to_string())?;
+    draft.remote_policy = strictest_policy(saved.remote_policy, draft.remote_policy);
+    Ok(draft)
+}
+
+fn comfy_connection_config(path: &std::path::Path, mut draft: ComfyUiConfig) -> SessionResult<ComfyUiConfig> {
+    let saved = emuera_llm::load_config(path).map_err(|error| error.to_string())?;
+    draft.remote_policy = strictest_policy(saved.comfyui.remote_policy, draft.remote_policy);
     Ok(draft)
 }
 
@@ -532,10 +556,13 @@ pub async fn resolve_async_llm_with_config(
     host: &SessionHost, hub: &AiHub, config: SessionResult<LlmConfig>, request_id: u64,
     approval: RemoteApproval<'_>, emit: impl Fn(AsyncLlmChunkEvent) + Send + Sync + 'static,
 ) -> SessionResult<AiCallOutcome<StepBatch>> {
-    let (epoch, request) = host.call(move |session| {
-        session.snapshot_async_llm().filter(|(_, req)| req.request_id == request_id)
-            .ok_or_else(|| "Async LLM request is no longer pending".into())
+    let (epoch, request, game_dir, title) = host.call(move |session| {
+        let (epoch, req) = session.snapshot_async_llm().filter(|(_, req)| req.request_id == request_id)
+            .ok_or_else(|| "Async LLM request is no longer pending".to_owned())?;
+        let (_, game_dir, title) = session.variant_context();
+        Ok((epoch, req, game_dir, title))
     })?;
+    let variant = variant_folder_name(game_dir.as_deref(), &title);
     let registry_id = script_request_id(request_id);
     let Some((cancel, _registration)) = hub.register(&registry_id) else {
         return Ok(AiCallOutcome::empty(epoch));
@@ -546,7 +573,7 @@ pub async fn resolve_async_llm_with_config(
     let result = match config {
         Ok(config) => {
             let emit = std::sync::Arc::new(emit);
-            hub.run_script_llm(&config, request, epoch, approval, &cancel, |delta_content| {
+            hub.run_script_llm(&config, request, epoch, &variant, approval, &cancel, |delta_content| {
                 let chunk = delta_content.clone();
                 let emit = std::sync::Arc::clone(&emit);
                 host.call_async(
@@ -1042,4 +1069,453 @@ pub async fn semantic_search_log_with_config(
     let outcome = hub.search(&phase_two_request!(config, request_id, "semantic_search_log", snapshot,
         approval, context, path, Low, true), &query, &snapshot.chunks, max_results.unwrap_or(10).clamp(1, 50)).await;
     reconcile_ai_outcome(host, outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_comfyui_checkpoints(
+    app: AppHandle, hub: State<'_, AiHub>, config: ComfyUiConfig,
+    allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<Vec<String>>> {
+    list_comfyui_checkpoints_with_config(
+        &hub,
+        &llm_config_file(&app)?,
+        config,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() },
+    )
+    .await
+}
+
+pub async fn list_comfyui_checkpoints_with_config(
+    hub: &AiHub,
+    saved_path: &std::path::Path,
+    config: ComfyUiConfig,
+    approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<Vec<String>>> {
+    let config = comfy_connection_config(saved_path, config)?;
+    if let Err(outcome) = hub.authorize_comfyui(
+        &config,
+        ("list_comfyui_checkpoints", "", 0),
+        approval,
+        "ComfyUI のチェックポイント一覧を取得します。",
+        "",
+    ) {
+        return Ok(outcome.into_outcome(0));
+    }
+    let client = ComfyUiClient::new(config)
+        .map_err(|error| error.to_string())?
+        .with_remote_confirmation();
+    match client.list_checkpoints().await {
+        Ok(checkpoints) => Ok(AiCallOutcome::success(0, checkpoints)),
+        Err(error) => Ok(AiCallOutcome::empty(0).fail(error.to_string())),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_comfyui_models(
+    app: AppHandle, hub: State<'_, AiHub>, config: ComfyUiConfig,
+    allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<ComfyModelCatalog>> {
+    list_comfyui_models_with_config(
+        &hub,
+        &llm_config_file(&app)?,
+        config,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() },
+    )
+    .await
+}
+
+pub async fn list_comfyui_models_with_config(
+    hub: &AiHub,
+    saved_path: &std::path::Path,
+    config: ComfyUiConfig,
+    approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<ComfyModelCatalog>> {
+    let config = comfy_connection_config(saved_path, config)?;
+    if let Err(outcome) = hub.authorize_comfyui(
+        &config,
+        ("list_comfyui_models", "", 0),
+        approval,
+        "ComfyUI のモデル・CLIP・VAE・サンプラー一覧を取得します。",
+        "",
+    ) {
+        return Ok(outcome.into_outcome(0));
+    }
+    let client = ComfyUiClient::new(config)
+        .map_err(|error| error.to_string())?
+        .with_remote_confirmation();
+    match client.list_models().await {
+        Ok(catalog) => Ok(AiCallOutcome::success(0, catalog)),
+        Err(error) => Ok(AiCallOutcome::empty(0).fail(error.to_string())),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn suggest_comfyui_preset(
+    loader_mode: ComfyLoaderMode,
+    model_name: String,
+    catalog: ComfyModelCatalog,
+) -> ComfyPresetSuggestion {
+    suggest_comfy_preset(loader_mode, &model_name, &catalog)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn test_comfyui_connection(
+    app: AppHandle, hub: State<'_, AiHub>, config: ComfyUiConfig,
+    allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<ComfyConnectionTestResult>> {
+    test_comfyui_connection_with_config(
+        &hub,
+        &llm_config_file(&app)?,
+        config,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() },
+    )
+    .await
+}
+
+pub async fn test_comfyui_connection_with_config(
+    hub: &AiHub,
+    saved_path: &std::path::Path,
+    config: ComfyUiConfig,
+    approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<ComfyConnectionTestResult>> {
+    let config = comfy_connection_config(saved_path, config)?;
+    if let Err(outcome) = hub.authorize_comfyui(
+        &config,
+        ("test_comfyui_connection", "", 0),
+        approval,
+        "ComfyUI サーバーの稼働状態とチェックポイント一覧を取得します。",
+        "",
+    ) {
+        return Ok(outcome.into_outcome(0));
+    }
+    let client = ComfyUiClient::new(config)
+        .map_err(|error| error.to_string())?
+        .with_remote_confirmation();
+    Ok(AiCallOutcome::success(0, client.test_connection().await))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn generate_scene_prompt(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>, request_id: String,
+    instruction: Option<String>, allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<ScenePromptResult>> {
+    generate_scene_prompt_with_config(
+        &host,
+        &hub,
+        get_llm_config(app),
+        request_id,
+        instruction,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() },
+    )
+    .await
+}
+
+pub async fn generate_scene_prompt_with_config(
+    host: &SessionHost,
+    hub: &AiHub,
+    config: impl std::future::Future<Output = SessionResult<LlmConfig>>,
+    request_id: String,
+    instruction: Option<String>,
+    approval: RemoteApproval<'_>,
+) -> SessionResult<AiCallOutcome<ScenePromptResult>> {
+    let snapshot = host.call(|session| Ok(session.snapshot_player_context(28, 3000)))?;
+    if !snapshot.loaded {
+        return reconcile_ai_outcome(host, AiCallOutcome::empty(snapshot.epoch).fail("ゲームが読み込まれていません。"));
+    }
+    let config = config.await?;
+    let path = snapshot.game_dir.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    let chars: Vec<_> = snapshot
+        .characters
+        .iter()
+        .take(6)
+        .map(|c| json!({
+            "name": c.name,
+            "callname": c.callname,
+            "attributes": c.attributes,
+        }))
+        .collect();
+    let context = json!({
+        "title": snapshot.title,
+        "hint": instruction.as_deref().unwrap_or("").trim(),
+        "characters": chars,
+        "plain_tail": snapshot.plain_tail,
+    })
+    .to_string();
+    let string = json!({"type": "string"});
+    let schema = object_schema(&[
+        ("prompt", string.clone()),
+        ("negative", string.clone()),
+        ("summary_ja", string),
+    ]);
+    sync_player_names(host, hub);
+    let outcome = hub
+        .structured(
+            &phase_two_request!(
+                config,
+                request_id,
+                "generate_scene_prompt",
+                snapshot,
+                approval,
+                context,
+                path,
+                High,
+                false
+            ),
+            "Convert the current Era game scene (Japanese text and optional user hint) into an English Stable Diffusion / ComfyUI image prompt. Fill `prompt` with comma-separated English Danbooru/SDXL visual tags covering subject, expression, pose, clothing, lighting, framing, and background (no commentary), `negative` with extra unwanted tags (or empty string), and `summary_ja` with one concise Japanese sentence describing the scene.",
+            schema,
+            || None,
+        )
+        .await;
+
+    let comfy_cfg = config.comfyui.clone();
+    let mapped = outcome.map(|data| {
+        let raw_prompt = data["prompt"].as_str().unwrap_or_default().trim().to_owned();
+        let llm_negative = data["negative"].as_str().unwrap_or_default().trim().to_owned();
+        let summary_ja = data["summary_ja"].as_str().unwrap_or_default().trim().to_owned();
+        let model = data["model"].as_str().unwrap_or_default().to_owned();
+        let elapsed_ms = data["elapsed_ms"].as_u64().unwrap_or_default();
+
+        let (prompt, base_neg) = compose_prompts(
+            &comfy_cfg,
+            &ComfyGenerateRequest { prompt: raw_prompt, ..Default::default() },
+        );
+        let negative = match (base_neg.is_empty(), llm_negative.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => base_neg,
+            (true, false) => llm_negative,
+            (false, false) => {
+                if base_neg.to_ascii_lowercase().contains(&llm_negative.to_ascii_lowercase()) {
+                    base_neg
+                } else {
+                    format!("{base_neg}, {llm_negative}")
+                }
+            }
+        };
+        ScenePromptResult { prompt, negative, summary_ja, model, elapsed_ms }
+    });
+    reconcile_ai_outcome(host, mapped)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_comfyui_image(
+    app: AppHandle, host: State<'_, SessionHost>, hub: State<'_, AiHub>,
+    request_id: String, prompt: Option<String>, negative: Option<String>,
+    width: Option<u32>, height: Option<u32>, seed: Option<i64>,
+    auto_prompt: Option<bool>, instruction: Option<String>,
+    allow_remote: Option<bool>, confirm_token: Option<String>,
+) -> SessionResult<AiCallOutcome<ComfyImageResult>> {
+    let config = get_llm_config(app.clone()).await;
+    generate_comfyui_image_with_config(
+        &host,
+        &hub,
+        async { config },
+        request_id,
+        ComfyGenerateRequest {
+            prompt: prompt.unwrap_or_default(),
+            negative,
+            width,
+            height,
+            seed,
+            ..Default::default()
+        },
+        auto_prompt.unwrap_or(false),
+        instruction,
+        RemoteApproval { allow_remote: allow_remote.unwrap_or_default(), confirm_token: confirm_token.as_deref() },
+        move |event| { let _ = app.emit("comfyui-progress", event); },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_comfyui_image_with_config(
+    host: &SessionHost,
+    hub: &AiHub,
+    config: impl std::future::Future<Output = SessionResult<LlmConfig>>,
+    request_id: String,
+    mut req: ComfyGenerateRequest,
+    auto_prompt: bool,
+    instruction: Option<String>,
+    approval: RemoteApproval<'_>,
+    emit: impl Fn(ComfyProgressEvent) + Send + Sync,
+) -> SessionResult<AiCallOutcome<ComfyImageResult>> {
+    let (epoch, game_dir, title) = host.call(|session| Ok(session.variant_context()))?;
+    let variant = variant_folder_name(game_dir.as_deref(), &title);
+    let config = config.await?;
+    let mut summary_ja = None;
+
+    if auto_prompt && req.prompt.trim().is_empty() {
+        emit(ComfyProgressEvent {
+            request_id: request_id.clone(),
+            stage: "prompting".into(),
+            message: "場面ログから画像プロンプトを生成中…".into(),
+            epoch,
+        });
+        let cfg_clone = config.clone();
+        let drafted = generate_scene_prompt_with_config(
+            host,
+            hub,
+            async { Ok(cfg_clone) },
+            request_id.clone(),
+            instruction,
+            approval,
+        )
+        .await?;
+        let Some(prompt_data) = drafted.data else {
+            return Ok(AiCallOutcome {
+                ok: drafted.ok,
+                data: None,
+                needs_confirmation: drafted.needs_confirmation,
+                blocked_remote: drafted.blocked_remote,
+                cancelled: drafted.cancelled,
+                fallback_used: drafted.fallback_used,
+                epoch: drafted.epoch,
+                error: drafted.error,
+            });
+        };
+        req.prompt = prompt_data.prompt;
+        if req.negative.as_deref().map(str::trim).unwrap_or("").is_empty() && !prompt_data.negative.is_empty() {
+            req.negative = Some(prompt_data.negative);
+        }
+        if !prompt_data.summary_ja.is_empty() {
+            summary_ja = Some(prompt_data.summary_ja);
+        }
+    }
+
+    if req.prompt.trim().is_empty() {
+        return reconcile_ai_outcome(
+            host,
+            AiCallOutcome::empty(epoch).fail("画像生成プロンプトが空です。プロンプトを入力するか「画面から自動生成」を使用してください。"),
+        );
+    }
+
+    let outcome = hub
+        .generate_comfyui_panel(
+            &config.comfyui,
+            &request_id,
+            epoch,
+            &variant,
+            approval,
+            req,
+            summary_ja,
+            |progress| {
+                emit(ComfyProgressEvent {
+                    request_id: request_id.clone(),
+                    stage: progress.stage,
+                    message: progress.message,
+                    epoch,
+                });
+            },
+        )
+        .await;
+    reconcile_ai_outcome(host, outcome)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_comfyui_images(hub: State<'_, AiHub>) -> SessionResult<Vec<ComfyImageResult>> {
+    Ok(hub.list_comfy_images())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clear_comfyui_images(hub: State<'_, AiHub>) -> SessionResult<()> {
+    hub.clear_comfy_images();
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_comfyui_image(app: AppHandle, hub: State<'_, AiHub>, image_id: String) -> SessionResult<Option<String>> {
+    let Some((bytes, mime_type)) = hub.get_comfy_image(&image_id) else {
+        return Err("指定された画像が見つかりません（履歴から削除済みの可能性があります）".into());
+    };
+    let ext = match mime_type.as_str() {
+        "image/webp" => "webp",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let default_name = format!("{image_id}.{ext}");
+    let (send, receive) = mpsc::sync_channel(1);
+    app.dialog()
+        .file()
+        .set_file_name(&default_name)
+        .add_filter("Image", &["png", "webp", "jpg", "jpeg", "gif"])
+        .save_file(move |file| {
+            let _ = send.send(file);
+        });
+    let chosen = tauri::async_runtime::spawn_blocking(move || receive.recv().ok().flatten())
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(file_path) = chosen else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|error| error.to_string())?;
+    std::fs::write(&path, &bytes).map_err(|error| format!("画像の保存に失敗しました: {error}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn check_for_updates(
+    updater: State<'_, crate::updater::UpdaterState>,
+) -> SessionResult<crate::updater::UpdateCheckResult> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("実行ファイルのパス取得に失敗しました: {e}"))?;
+    crate::updater::check_for_updates_with(
+        &crate::updater::UpdaterClient::production(),
+        &updater,
+        env!("CARGO_PKG_VERSION"),
+        &exe,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn apply_update(
+    app: AppHandle,
+    updater: State<'_, crate::updater::UpdaterState>,
+    tag_name: String,
+) -> SessionResult<crate::updater::ApplyUpdateResult> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("実行ファイルのパス取得に失敗しました: {e}"))?;
+    let app_emit = app.clone();
+    let mut res = crate::updater::apply_update_with(
+        &crate::updater::UpdaterClient::production(),
+        &updater,
+        &tag_name,
+        &exe,
+        move |ev| {
+            let _ = app_emit.emit("updater-progress", ev);
+        },
+    )
+    .await?;
+
+    if crate::updater::spawn_restarted_exe_after_exit(&exe).is_ok() {
+        let _ = app.emit(
+            "updater-progress",
+            crate::updater::UpdateProgressEvent {
+                stage: "restarting".to_owned(),
+                message: "新しいバージョンを起動しています…".to_owned(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+            },
+        );
+        res.restarting = true;
+        let app_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            app_exit.exit(0);
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_update(
+    updater: State<'_, crate::updater::UpdaterState>,
+) -> SessionResult<bool> {
+    Ok(updater.cancel_active())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_release_page(url: String) -> SessionResult<()> {
+    crate::updater::open_release_page_in_browser(&url)
 }

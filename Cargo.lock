@@ -920,15 +920,19 @@ dependencies = [
 name = "emuera-tauri"
 version = "0.1.4"
 dependencies = [
+ "crc32fast",
  "emuera-console",
  "emuera-content",
  "emuera-core",
  "emuera-data",
  "emuera-llm",
  "emuera-runtime",
+ "flate2",
  "mimalloc",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

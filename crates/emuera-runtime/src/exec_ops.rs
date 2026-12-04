@@ -70,7 +70,7 @@ pub(crate) fn exec_non_flow_instruction(
     use FunctionCode::*;
     let pos = position(env);
     match code {
-        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH | LLM_HISTORY_ADD | LLM_HISTORY_CLEAR | LLM_HISTORY_POP => {
+        LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH | LLM_HISTORY_ADD | LLM_HISTORY_CLEAR | LLM_HISTORY_POP | LLM_IMAGE => {
             return exec_llm(env, code, arg);
         }
         PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
@@ -783,6 +783,37 @@ fn exec_llm(
                     };
                     AsyncLlmKind::Json { prompt, schema_dsl, schema, system, max_tokens, profile }
                 }
+            }
+        }
+        (FunctionCode::LLM_IMAGE, InstructionArg::LlmImage(a)) => {
+            let (prompt, gid_raw, sprite_name, negative, width, height, seed) = env.with_eval_ctx(pos, |ctx| {
+                Ok::<_, EmueraError>((
+                    eval_str(&a.prompt, ctx)?,
+                    eval_int(&a.gid, ctx)?,
+                    a.sprite_name.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    a.negative.as_ref().map(|expr| eval_str(expr, ctx)).transpose()?.unwrap_or_default(),
+                    a.width.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
+                    a.height.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
+                    a.seed.as_ref().map(|expr| eval_int(expr, ctx)).transpose()?,
+                ))
+            })?;
+            let Some(gid) = i32::try_from(gid_raw).ok().filter(|&id| id >= 0) else {
+                env.llm.last_error = format!("不正なグラフィックスIDです: {gid_raw}");
+                env.vars.set_result(AsyncLlmStatus::OfflineOrError as i64);
+                env.vars.set_results("");
+                return Ok(StepResult::Continue);
+            };
+            let width = width.filter(|&v| v > 0).and_then(|v| u32::try_from(v).ok());
+            let height = height.filter(|&v| v > 0).and_then(|v| u32::try_from(v).ok());
+            let seed = seed.filter(|&v| v >= 0);
+            AsyncLlmKind::ImageGen {
+                prompt,
+                gid,
+                sprite_name,
+                negative,
+                width,
+                height,
+                seed,
             }
         }
         _ => return Err(EmueraError::code("Invalid LLM instruction arguments")),

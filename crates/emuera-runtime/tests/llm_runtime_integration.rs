@@ -434,3 +434,62 @@ QUIT"#, "#LLM_ENABLE\n");
         assert!(log.contains(expected), "{expected} missing in {log:?}");
     }
 }
+
+#[test]
+fn llm_image_populates_graphics_and_sprite_and_handles_errors() {
+    // Build a valid 2x3 PNG in memory with emuera_content to avoid fragile CRC mismatches.
+    let mut store = emuera_content::ContentStore::default();
+    store.graphics_mut(1).g_create(2, 3).unwrap();
+    store.graphics_mut(1).g_clear(0xff224466);
+    let valid_png = store.render_graphics_png(1).unwrap();
+
+    let fixture = Fixture::new(r#"
+PRINTFORML ready={LLM_IMAGE_READY()}
+LLM_IMAGE "bad gid", -5, "BAD_GID"
+PRINTFORML neg_gid={RESULT}:%LLM_LAST_ERROR()%
+LLM_IMAGE "sunset cafe", 12, "SCENE_SP", "bad", 512, 768, 99
+PRINTFORML ok={RESULT}:%RESULTS%:gc={GCREATED(12)}:gw={GWIDTH(12)}:gh={GHEIGHT(12)}:sc={SPRITECREATED("SCENE_SP")}:sw={SPRITEWIDTH("SCENE_SP")}
+LLM_IMAGE "corrupt", 13, "CORRUPT_SP"
+PRINTFORML corrupt={RESULT}:gc={GCREATED(13)}:sc={SPRITECREATED("CORRUPT_SP")}
+LLM_IMAGE "offline", 14, "OFF_SP"
+PRINTFORML offline={RESULT}:%LLM_LAST_ERROR()%
+QUIT"#, "#LLM_ENABLE\n");
+    let mut process = fixture.process();
+    process.set_comfyui_ready(true);
+    let rev_before = process.game().contents.asset_revision();
+
+    let req1 = pending(&mut process);
+    assert_eq!(req1.kind, AsyncLlmKind::ImageGen {
+        prompt: "sunset cafe".into(),
+        gid: 12,
+        sprite_name: "SCENE_SP".into(),
+        negative: "bad".into(),
+        width: Some(512),
+        height: Some(768),
+        seed: Some(99),
+    });
+    let mut ok_resp = AsyncLlmResponse::ok(req1.request_id, "ignored.png");
+    ok_resp.image_bytes = Some(valid_png);
+    assert!(process.submit_async_llm_result(ok_resp));
+    assert!(process.game().contents.asset_revision() > rev_before);
+
+    let req2 = pending(&mut process);
+    let mut bad_resp = AsyncLlmResponse::ok(req2.request_id, "bad.png");
+    bad_resp.image_bytes = Some(b"not valid image bytes".to_vec());
+    assert!(process.submit_async_llm_result(bad_resp));
+
+    let req3 = pending(&mut process);
+    assert!(process.submit_async_llm_result(AsyncLlmResponse::offline(req3.request_id, "offline")));
+
+    assert_eq!(run(&mut process), RunOutcome::Quit);
+    let log = process.console().plain_log_text();
+    for expected in [
+        "ready=1",
+        "neg_gid=1:不正なグラフィックスID",
+        "ok=0:SCENE_SP:gc=1:gw=2:gh=3:sc=1:sw=2",
+        "corrupt=1:gc=0:sc=0",
+        "offline=1:offline",
+    ] {
+        assert!(log.contains(expected), "{expected} missing in {log:?}");
+    }
+}

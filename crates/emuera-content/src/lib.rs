@@ -4,7 +4,10 @@ mod resources;
 mod text_draw;
 
 pub use cbg::{CbgEntry, CbgImages, CbgSnapshot, CbgState};
-pub use image_ops::{ColorMatrix, GraphicsImage, load_image_from_path};
+pub use image_ops::{
+    ColorMatrix, GraphicsImage, load_image_from_memory, load_image_from_path,
+    probe_image_dimensions_from_memory,
+};
 pub use text_draw::{FontStore, STYLE_BOLD, STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_UNDERLINE, draw_line, draw_rotated, draw_text, measure_text};
 pub use resources::{AnimeFrame, ConstImage, ContentStore, Sprite, SpriteAnime, SpriteF, SpriteG, SpriteSource};
 

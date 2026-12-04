@@ -1,6 +1,9 @@
 use super::{CapturedConsole, next_response};
 use emuera_core::{Sfmt19937, Warning};
-use emuera_llm::{ChatMessage, ChatRequest, LlmClient, LlmConfig, LlmError, RemotePolicy, ResponseFormat};
+use emuera_llm::{
+    ChatMessage, ChatRequest, ComfyGenerateRequest, ComfyUiClient, LlmClient, LlmConfig, LlmError,
+    RemotePolicy, ResponseFormat,
+};
 use emuera_runtime::{
     AsyncLlmKind, AsyncLlmRequest, AsyncLlmResponse, AsyncLlmStatus, ButtonValue, HeadlessConsole,
     InputResponse, InputType, LlmJsonValue, Process, RunOutcome, RuntimeGame,
@@ -205,6 +208,7 @@ impl ResponseSnapshot {
         }).collect::<std::result::Result<_, _>>()?;
         Ok(AsyncLlmResponse {
             request_id, status, text: self.text, json_fields, search_hits: self.search_hits,
+            image_bytes: None,
             error: self.error, stream_printed: self.stream_printed,
         })
     }
@@ -247,6 +251,8 @@ struct PlaytestTrace {
     seed: u64,
     debug: bool,
     llm_ready: bool,
+    #[serde(default)]
+    comfyui_ready: bool,
     max_steps: u64,
     max_turns: u64,
     recorded_steps: VecDeque<RecordedStep>,
@@ -353,8 +359,46 @@ impl Online {
             Chat { prompt, system, max_tokens, profile }
             | Stream { prompt, system, max_tokens, profile }
             | Json { prompt, system, max_tokens, profile, .. } => (prompt, system, max_tokens, profile),
-            MemorySearch { query, entries, top_k, .. } => return Ok(self.search_memory(id, query, entries, *top_k)),
+            MemorySearch { query, entries, top_k, .. } => {
+                if !self.config.enabled {
+                    return Ok(AsyncLlmResponse::offline(id, "LLM is disabled"));
+                }
+                return Ok(self.search_memory(id, query, entries, *top_k));
+            }
+            ImageGen { prompt, negative, width, height, seed, .. } => {
+                if !self.config.comfyui.enabled {
+                    return Ok(AsyncLlmResponse::offline(id, "ComfyUI is disabled"));
+                }
+                let client = ComfyUiClient::new(self.config.comfyui.clone())?;
+                let client = if self.allow_remote { client.with_remote_confirmation() } else { client };
+                let req = ComfyGenerateRequest {
+                    prompt: prompt.clone(),
+                    negative: (!negative.is_empty()).then(|| negative.clone()),
+                    width: *width,
+                    height: *height,
+                    seed: *seed,
+                    ..Default::default()
+                };
+                return Ok(match self.runtime.block_on(client.generate(&req, None, |_| {})) {
+                    Ok(img) => {
+                        let mut resp = AsyncLlmResponse::ok(id, img.filename);
+                        resp.image_bytes = Some(img.bytes);
+                        resp
+                    }
+                    Err(error) => {
+                        let status = match error {
+                            LlmError::PolicyBlocked(_) => AsyncLlmStatus::RemoteBlocked,
+                            LlmError::Cancelled => AsyncLlmStatus::Cancelled,
+                            _ => AsyncLlmStatus::OfflineOrError,
+                        };
+                        AsyncLlmResponse::err(id, status, error.to_string())
+                    }
+                });
+            }
         };
+        if !self.config.enabled {
+            return Ok(AsyncLlmResponse::offline(id, "LLM is disabled"));
+        }
         let client = self.client(self.config.resolve_profile(Some(profile)))?;
         let mut messages = Vec::new();
         if !system.is_empty() {
@@ -463,7 +507,7 @@ impl Mode {
                 }
                 snapshot.into_response(id)
             }
-            Self::Online(online) if online.config.enabled => online.respond(request),
+            Self::Online(online) if online.config.enabled || online.config.comfyui.enabled => online.respond(request),
             _ => Ok(AsyncLlmResponse::offline(id, "CLI offline")),
         }
     }
@@ -494,6 +538,7 @@ fn kind_name(kind: &AsyncLlmKind) -> &'static str {
         AsyncLlmKind::Stream { .. } => "stream",
         AsyncLlmKind::Json { .. } => "json",
         AsyncLlmKind::MemorySearch { .. } => "memory_search",
+        AsyncLlmKind::ImageGen { .. } => "image_gen",
     }
 }
 
@@ -593,13 +638,13 @@ fn run(options: Options) -> Result<bool> {
         } else {
             Mode::Online(Box::new(Online::load(&options)?))
         };
-        let llm_ready = match &mode {
-            Mode::Online(online) => online.config.enabled,
-            Mode::Mock(_) => true,
-            _ => false,
+        let (llm_ready, comfyui_ready) = match &mode {
+            Mode::Online(online) => (online.config.enabled, online.config.comfyui.enabled),
+            Mode::Mock(_) => (true, true),
+            _ => (false, false),
         };
         (PlaytestTrace {
-            seed: options.seed.unwrap_or(1), debug: options.debug, llm_ready,
+            seed: options.seed.unwrap_or(1), debug: options.debug, llm_ready, comfyui_ready,
             max_steps: options.max_steps.unwrap_or(1_000_000), max_turns: options.max_turns.unwrap_or(100),
             recorded_steps: VecDeque::new(),
         }, mode)
@@ -620,6 +665,7 @@ fn run(options: Options) -> Result<bool> {
             };
             let mut process = Process::new(game, Box::new(console));
             process.set_llm_ready(trace.llm_ready);
+            process.set_comfyui_ready(trace.comfyui_ready);
             let result = drive(&mut process, &mut mode, &mut trace, &mut report, &button_generation);
             report.steps = process.total_steps();
             report.warnings.extend(process.game_mut().diag.drain());

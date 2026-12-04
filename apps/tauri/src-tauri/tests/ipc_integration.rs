@@ -1064,4 +1064,942 @@ WAIT"#);
         }
     }
 
+    fn make_test_png_1x1() -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut crc_input = Vec::with_capacity(4 + data.len());
+            crc_input.extend_from_slice(tag);
+            crc_input.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        }
+        let raw = [0u8, 255, 0, 0, 255];
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut idat = vec![0x78, 0x01, 0x01, 5, 0, 0xFA, 0xFF];
+        idat.extend_from_slice(&raw);
+        idat.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        push_chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+        push_chunk(&mut png, b"IDAT", &idat);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    async fn receive_http(listener: &TcpListener) -> (tokio::net::TcpStream, String, String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0u8; 4096];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = headers.lines();
+        let req_line = lines.next().unwrap_or_default().to_string();
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let content_len = lines
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let mut chunk = [0u8; 4096];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for HTTP body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = if content_len > 0 {
+            serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        (socket, method, path, body)
+    }
+
+    async fn reply_http(mut socket: tokio::net::TcpStream, content_type: &str, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn comfyui_panel_auto_prompt_and_session_cache() {
+        use emuera_llm::{ComfyGenerateRequest, ComfyUiConfig};
+        use emuera_tauri::commands::{
+            generate_comfyui_image_with_config, list_comfyui_checkpoints_with_config,
+        };
+
+        let (llm_listener, mut config) = mock().await;
+        let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comfy_addr = comfy_listener.local_addr().unwrap();
+        let saved_dir = TempDir::new();
+        config.comfyui = ComfyUiConfig {
+            enabled: true,
+            base_url: format!("http://{comfy_addr}"),
+            checkpoint: "model_a.safetensors".into(),
+            style_prefix: "masterpiece".into(),
+            default_negative: "lowres".into(),
+            free_vram_after: true,
+            ..ComfyUiConfig::default()
+        };
+
+        let png = make_test_png_1x1();
+        let png_for_server = png.clone();
+        let llm_server = tokio::spawn(async move {
+            let (socket, body) = receive(&llm_listener).await;
+            assert!(body["messages"][1]["content"].as_str().unwrap().contains("昼の森"));
+            let inner = json!({
+                "prompt": "forest clearing, sunlight",
+                "negative": "blurry",
+                "summary_ja": "森の広場"
+            })
+            .to_string();
+            reply(socket, "application/json", &json!({"choices":[{"message":{"content": inner}}]}).to_string()).await;
+        });
+
+        let comfy_server = tokio::spawn(async move {
+            // 1. GET /object_info/CheckpointLoaderSimple
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/object_info/CheckpointLoaderSimple"));
+            let ckpts = json!({
+                "CheckpointLoaderSimple": {
+                    "input": { "required": { "ckpt_name": [["model_a.safetensors", "model_b.safetensors"]] } }
+                }
+            });
+            reply_http(sock, "application/json", ckpts.to_string().as_bytes()).await;
+
+            // 2. POST /prompt
+            let (sock, method, path, body) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("POST", "/prompt"));
+            assert_eq!(body["prompt"]["1"]["inputs"]["ckpt_name"], "model_a.safetensors");
+            let pos = body["prompt"]["2"]["inputs"]["text"].as_str().unwrap();
+            assert!(pos.contains("masterpiece") && pos.contains("forest clearing, sunlight"), "{pos}");
+            let neg = body["prompt"]["3"]["inputs"]["text"].as_str().unwrap();
+            assert!(neg.contains("lowres") && neg.contains("blurry"), "{neg}");
+            reply_http(sock, "application/json", br#"{"prompt_id":"p-1"}"#).await;
+
+            // 3. GET /history/p-1
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/history/p-1"));
+            let hist = json!({
+                "p-1": {
+                    "outputs": {
+                        "9": { "images": [{ "filename": "out.png", "subfolder": "", "type": "output" }] }
+                    }
+                }
+            });
+            reply_http(sock, "application/json", hist.to_string().as_bytes()).await;
+
+            // 4. GET /view?...
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!(method, "GET");
+            assert!(path.starts_with("/view?"), "{path}");
+            reply_http(sock, "image/png", &png_for_server).await;
+
+            // 5. POST /free
+            let (sock, method, path, body) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("POST", "/free"));
+            assert_eq!(body["unload_models"], true);
+            reply_http(sock, "application/json", b"{}").await;
+        });
+
+        let hub = AiHub::default();
+        let ckpts = list_comfyui_checkpoints_with_config(
+            &hub,
+            &saved_dir.0.join("missing.json"),
+            config.comfyui.clone(),
+            RemoteApproval::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ckpts.data.unwrap(), vec!["model_a.safetensors", "model_b.safetensors"]);
+
+        let (_game, host, _snap) = script_host("PRINTL test\nWAIT");
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let events_tx = events.clone();
+        let outcome = generate_comfyui_image_with_config(
+            &host,
+            &hub,
+            async { Ok(config.clone()) },
+            "panel-1".into(),
+            ComfyGenerateRequest::default(),
+            true,
+            Some("昼の森".into()),
+            RemoteApproval::default(),
+            move |ev| events_tx.lock().unwrap().push(ev),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.ok, "{:?}", outcome.error);
+        let img = outcome.data.unwrap();
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(img.summary_ja.as_deref(), Some("森の広場"));
+        assert!(events.lock().unwrap().iter().any(|e| e.stage == "prompting"));
+        assert_eq!(hub.get_comfy_image(&img.id).unwrap().0, png);
+        assert_eq!(hub.list_comfy_images().len(), 1);
+        hub.clear_comfy_images();
+        assert!(hub.list_comfy_images().is_empty());
+        assert!(hub.get_comfy_image(&img.id).is_none());
+
+        llm_server.await.unwrap();
+        comfy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn script_llm_image_loads_sprite_and_serves_asset() {
+        use emuera_llm::ComfyUiConfig;
+        let (_game, host, _snap) = script_host(
+            r#"
+WAIT
+PRINTFORML ready={LLM_IMAGE_READY()}
+LLM_IMAGE "sunny beach", 5, "BEACH_IMG", "dark", 512, 512, 42
+PRINTFORML status={RESULT}
+HTML_PRINT "<img src='BEACH_IMG'>"
+WAIT"#,
+        );
+        let batch = host
+            .call(|session| {
+                session.set_comfyui_enabled(true);
+                Ok(session.submit_text_input(String::new(), false, false))
+            })
+            .unwrap();
+        let id = batch.pending_async.unwrap().request_id;
+        assert!(batch.pending_input.is_none());
+
+        let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comfy_addr = comfy_listener.local_addr().unwrap();
+        let config = LlmConfig {
+            comfyui: ComfyUiConfig {
+                enabled: true,
+                base_url: format!("http://{comfy_addr}"),
+                checkpoint: "model_a.safetensors".into(),
+                free_vram_after: false,
+                ..ComfyUiConfig::default()
+            },
+            ..LlmConfig::default()
+        };
+        let png = make_test_png_1x1();
+        let png_for_server = png.clone();
+        let server = tokio::spawn(async move {
+            let (sock, method, path, body) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("POST", "/prompt"));
+            assert!(body["prompt"]["2"]["inputs"]["text"].as_str().unwrap().contains("sunny beach"));
+            assert_eq!(body["prompt"]["5"]["inputs"]["seed"], 42);
+            reply_http(sock, "application/json", br#"{"prompt_id":"p-script"}"#).await;
+
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/history/p-script"));
+            let hist = json!({
+                "p-script": {
+                    "outputs": { "9": { "images": [{ "filename": "s.png", "subfolder": "", "type": "output" }] } }
+                }
+            });
+            reply_http(sock, "application/json", hist.to_string().as_bytes()).await;
+
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!(method, "GET");
+            assert!(path.starts_with("/view?"), "{path}");
+            reply_http(sock, "image/png", &png_for_server).await;
+        });
+
+        let hub = AiHub::default();
+        let outcome = resolve_script(&host, &hub, config, id, None).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+        let done = outcome.data.unwrap();
+        assert!(done.pending_input.is_some());
+        let log = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log.contains("ready=1") && log.contains("status=0"), "{log}");
+
+        let asset = host
+            .call(|session| Ok(handle_emuera_asset_request(session, "/sprite/BEACH_IMG", 1)))
+            .unwrap();
+        assert_eq!(asset.status, 200);
+        assert_eq!(asset.content_type, "image/png");
+        assert!(asset.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn comfyui_remote_policy_and_interrupt_cancellation() {
+        use emuera_llm::{ComfyGenerateRequest, ComfyUiConfig, RemotePolicy};
+        use emuera_tauri::commands::{
+            generate_comfyui_image_with_config, list_comfyui_checkpoints_with_config,
+        };
+
+        let saved_dir = TempDir::new();
+        let hub = AiHub::default();
+        let (_game, host, _snap) = script_host("PRINTL test\nWAIT");
+
+        let blocked_cfg = ComfyUiConfig {
+            enabled: true,
+            base_url: "https://comfy.example.com:8188".into(),
+            remote_policy: RemotePolicy::LocalOnly,
+            ..ComfyUiConfig::default()
+        };
+        let blocked = list_comfyui_checkpoints_with_config(
+            &hub,
+            &saved_dir.0.join("missing.json"),
+            blocked_cfg,
+            RemoteApproval::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.ok && blocked.blocked_remote);
+
+        let confirm_llm = LlmConfig {
+            comfyui: ComfyUiConfig {
+                enabled: true,
+                base_url: "https://comfy.example.com:8188".into(),
+                remote_policy: RemotePolicy::ConfirmRemote,
+                ..ComfyUiConfig::default()
+            },
+            ..LlmConfig::default()
+        };
+        let confirm = generate_comfyui_image_with_config(
+            &host,
+            &hub,
+            async { Ok(confirm_llm) },
+            "panel-confirm".into(),
+            ComfyGenerateRequest { prompt: "cat in rain".into(), ..Default::default() },
+            false,
+            None,
+            RemoteApproval::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let preview = confirm.needs_confirmation.expect("expected confirmation");
+        assert!(preview.preview.contains("cat in rain"));
+
+        // Cancellation sends POST /interrupt
+        let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comfy_addr = comfy_listener.local_addr().unwrap();
+        let cancel_cfg = LlmConfig {
+            comfyui: ComfyUiConfig {
+                enabled: true,
+                base_url: format!("http://{comfy_addr}"),
+                checkpoint: "model_a.safetensors".into(),
+                free_vram_after: false,
+                ..ComfyUiConfig::default()
+            },
+            ..LlmConfig::default()
+        };
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("POST", "/prompt"));
+            reply_http(sock, "application/json", br#"{"prompt_id":"p-cancel"}"#).await;
+
+            let mut started_tx = Some(started_tx);
+            let mut saw_interrupt = false;
+            while !saw_interrupt {
+                let (sock, method, path, _body) = receive_http(&comfy_listener).await;
+                if method == "GET" && path == "/history/p-cancel" {
+                    reply_http(sock, "application/json", b"{}").await;
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                } else if method == "POST" && path == "/interrupt" {
+                    reply_http(sock, "application/json", b"{}").await;
+                    saw_interrupt = true;
+                } else {
+                    panic!("unexpected request {method} {path}");
+                }
+            }
+        });
+
+        let inference = generate_comfyui_image_with_config(
+            &host,
+            &hub,
+            async { Ok(cancel_cfg) },
+            "panel-cancel".into(),
+            ComfyGenerateRequest { prompt: "night sky".into(), ..Default::default() },
+            false,
+            None,
+            RemoteApproval::default(),
+            |_| {},
+        );
+        let probe = async {
+            started_rx.await.unwrap();
+            assert!(hub.cancel("panel-cancel"));
+        };
+        let (cancelled, ()) = tokio::join!(inference, probe);
+        let cancelled = cancelled.unwrap();
+        assert!(cancelled.cancelled && cancelled.data.is_none());
+        server.await.unwrap();
+    }
+
+    fn build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let lfh_offset = out.len() as u32;
+            let crc = crc32fast::hash(data);
+            let nb = name.as_bytes();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_be_bytes());
+        // Fix cd_size endianness right below:
+        let len = out.len();
+        out[len - 4..len].copy_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    async fn reply_redirect(mut socket: tokio::net::TcpStream, location: &str) {
+        use tokio::io::AsyncWriteExt;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn updater_manual_check_sha256_redirect_replace_and_cleanup() {
+        use emuera_tauri::updater::{
+            UpdaterClient, UpdaterState, apply_update_with, check_for_updates_with,
+            cleanup_old_update_files_in,
+        };
+        use sha2::{Digest, Sha256};
+
+        let zip_bytes = build_store_zip(&[
+            ("emuera-rs-v0.1.5-windows-x64/emuera-tauri.exe", b"MZ-v015-tauri"),
+            ("emuera-rs-v0.1.5-windows-x64/emuera-cli.exe", b"MZ-v015-cli"),
+            ("emuera-rs-v0.1.5-windows-x64/LLM_GUIDE.md", b"# guide v0.1.5"),
+        ]);
+        let actual_sha: String = Sha256::digest(&zip_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let install_dir = TempDir::new();
+        let exe_path = install_dir.0.join("emuera-tauri.exe");
+        let cli_path = install_dir.0.join("emuera-cli.exe");
+        fs::write(&exe_path, b"MZ-v014-tauri").unwrap();
+        fs::write(&cli_path, b"MZ-v014-cli").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let latest_url = format!("{base}/latest");
+        let dl_redirect_url = format!("{base}/redirect");
+        let dl_final_url = format!("{base}/download/emuera-rs-v0.1.5-windows-x64.zip");
+
+        let sha_for_server = actual_sha.clone();
+        let zip_for_server = zip_bytes.clone();
+        let server = tokio::spawn(async move {
+            let release_json = |digest: &str| {
+                json!({
+                    "tag_name": "v0.1.5",
+                    "name": "v0.1.5",
+                    "body": "## v0.1.5\n- 改善",
+                    "html_url": "https://github.com/shihou1115/emuera-rs/releases/tag/v0.1.5",
+                    "published_at": "2026-12-04T00:00:00Z",
+                    "assets": [{
+                        "name": "emuera-rs-v0.1.5-windows-x64.zip",
+                        "browser_download_url": dl_redirect_url,
+                        "size": zip_for_server.len(),
+                        "digest": format!("sha256:{digest}"),
+                    }]
+                })
+                .to_string()
+            };
+
+            // 1. Check when already up-to-date
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/latest"));
+            reply_http(sock, "application/json", release_json(&sha_for_server).as_bytes()).await;
+
+            // 2. Check with mismatched digest (expect apply failure & no file mutation)
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/latest"));
+            reply_http(sock, "application/json", release_json(&"0".repeat(64)).as_bytes()).await;
+
+            // 3. Apply #1 downloads from redirect -> asset, then fails SHA check
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/redirect"));
+            reply_redirect(sock, &dl_final_url).await;
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/download/emuera-rs-v0.1.5-windows-x64.zip"));
+            reply_http(sock, "application/zip", &zip_for_server).await;
+
+            // 4. Check with real SHA-256
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/latest"));
+            reply_http(sock, "application/json", release_json(&sha_for_server).as_bytes()).await;
+
+            // 5. Apply #2 downloads via redirect -> valid ZIP -> applies
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/redirect"));
+            reply_redirect(sock, &dl_final_url).await;
+            let (sock, method, path, _) = receive_http(&listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/download/emuera-rs-v0.1.5-windows-x64.zip"));
+            reply_http(sock, "application/zip", &zip_for_server).await;
+        });
+
+        let client = UpdaterClient::for_test_loopback(latest_url).unwrap();
+        let state = UpdaterState::default();
+
+        // 1. Up-to-date check
+        let up_to_date = check_for_updates_with(&client, &state, "0.1.5", &exe_path).await.unwrap();
+        assert!(!up_to_date.update_available);
+
+        // 2-3. SHA mismatch rejection leaves files unchanged
+        let bad_chk = check_for_updates_with(&client, &state, "0.1.4", &exe_path).await.unwrap();
+        assert!(bad_chk.update_available && bad_chk.can_self_update);
+        let bad_err = apply_update_with(&client, &state, "v0.1.5", &exe_path, |_| {})
+            .await
+            .unwrap_err();
+        assert!(bad_err.contains("SHA-256"), "{bad_err}");
+        assert_eq!(fs::read(&exe_path).unwrap(), b"MZ-v014-tauri");
+
+        // 4-5. Valid update via redirect + replacement + cleanup
+        let good_chk = check_for_updates_with(&client, &state, "0.1.4", &exe_path).await.unwrap();
+        assert_eq!(good_chk.expected_sha256.as_deref(), Some(actual_sha.as_str()));
+        assert!(good_chk.can_self_update);
+
+        let stages = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let stages_tx = stages.clone();
+        let applied = apply_update_with(&client, &state, "v0.1.5", &exe_path, move |ev| {
+            stages_tx.lock().unwrap().push(ev.stage);
+        })
+        .await
+        .unwrap();
+        assert_eq!(applied.updated_version, "0.1.5");
+        assert!(applied.replaced_files.contains(&"emuera-tauri.exe".to_owned()));
+        assert_eq!(fs::read(&exe_path).unwrap(), b"MZ-v015-tauri");
+        assert_eq!(fs::read(&cli_path).unwrap(), b"MZ-v015-cli");
+        assert_eq!(fs::read(install_dir.0.join("LLM_GUIDE.md")).unwrap(), b"# guide v0.1.5");
+        assert!(install_dir.0.join("emuera-tauri.exe.old").exists());
+
+        let recorded_stages = stages.lock().unwrap().clone();
+        for required in ["downloading", "verifying", "extracting", "applying"] {
+            assert!(recorded_stages.iter().any(|s| s == required), "{recorded_stages:?}");
+        }
+
+        cleanup_old_update_files_in(&exe_path);
+        assert!(!install_dir.0.join("emuera-tauri.exe.old").exists());
+        assert!(!install_dir.0.join("emuera-cli.exe.old").exists());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_comfyui_models_with_config_and_remote_policy() {
+        use emuera_llm::{ComfyUiConfig, RemotePolicy};
+        use emuera_tauri::commands::list_comfyui_models_with_config;
+
+        let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comfy_addr = comfy_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for expected in [
+                "/object_info/CheckpointLoaderSimple",
+                "/object_info/UNETLoader",
+                "/object_info/CLIPLoader",
+                "/object_info/DualCLIPLoader",
+                "/object_info/VAELoader",
+                "/object_info/KSampler",
+            ] {
+                let (sock, method, path, _) = receive_http(&comfy_listener).await;
+                assert_eq!((method.as_str(), path.as_str()), ("GET", expected));
+                let body = match expected {
+                    "/object_info/CheckpointLoaderSimple" => json!({
+                        "CheckpointLoaderSimple": { "input": { "required": { "ckpt_name": [["illustrious.safetensors"]] } } }
+                    }),
+                    "/object_info/UNETLoader" => json!({
+                        "UNETLoader": { "input": { "required": {
+                            "unet_name": [["flux1-dev.safetensors"]],
+                            "weight_dtype": [["default", "fp8_e4m3fn"]]
+                        } } }
+                    }),
+                    "/object_info/CLIPLoader" => json!({
+                        "CLIPLoader": { "input": { "required": {
+                            "clip_name": [["qwen_3_06b_base.safetensors"]],
+                            "type": [["qwen_image", "lumina2"]]
+                        } } }
+                    }),
+                    "/object_info/DualCLIPLoader" => json!({
+                        "DualCLIPLoader": { "input": { "required": {
+                            "clip_name1": [["clip_l.safetensors"]],
+                            "type": [["flux", "sd3"]]
+                        } } }
+                    }),
+                    "/object_info/VAELoader" => json!({
+                        "VAELoader": { "input": { "required": { "vae_name": [["ae.safetensors"]] } } }
+                    }),
+                    "/object_info/KSampler" => json!({
+                        "KSampler": { "input": { "required": {
+                            "sampler_name": [["euler", "er_sde"]],
+                            "scheduler": [["normal", "simple"]]
+                        } } }
+                    }),
+                    _ => unreachable!(),
+                };
+                reply_http(sock, "application/json", body.to_string().as_bytes()).await;
+            }
+        });
+
+        let saved_dir = TempDir::new();
+        let hub = AiHub::default();
+        let blocked = list_comfyui_models_with_config(
+            &hub,
+            &saved_dir.0.join("missing.json"),
+            ComfyUiConfig {
+                base_url: "https://comfy.example.invalid:8188".into(),
+                remote_policy: RemotePolicy::LocalOnly,
+                ..ComfyUiConfig::default()
+            },
+            RemoteApproval::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.ok && blocked.blocked_remote);
+
+        let ok = list_comfyui_models_with_config(
+            &hub,
+            &saved_dir.0.join("missing.json"),
+            ComfyUiConfig {
+                base_url: format!("http://{comfy_addr}"),
+                ..ComfyUiConfig::default()
+            },
+            RemoteApproval::default(),
+        )
+        .await
+        .unwrap();
+        assert!(ok.ok, "{:?}", ok.error);
+        let cat = ok.data.unwrap();
+        assert_eq!(cat.checkpoints, vec!["illustrious.safetensors"]);
+        assert_eq!(cat.unets, vec!["flux1-dev.safetensors"]);
+        assert_eq!(cat.clips, vec!["qwen_3_06b_base.safetensors"]);
+        assert_eq!(cat.clip_types, vec!["qwen_image", "lumina2"]);
+        assert_eq!(cat.dual_clip_types, vec!["flux", "sd3"]);
+        assert_eq!(cat.vaes, vec!["ae.safetensors"]);
+        assert_eq!(cat.samplers, vec!["euler", "er_sde"]);
+        assert_eq!(cat.schedulers, vec!["normal", "simple"]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn llm_demo_scene_illustration_112_generates_sprite_without_day_warning() {
+        use emuera_llm::ComfyUiConfig;
+
+        let demo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/llm-demo");
+        let save_dir = TempDir::new();
+        let host = SessionHost::new(StartupArgs::default());
+        let demo_for_load = demo_dir.clone();
+        let save_for_load = save_dir.0.clone();
+        let loaded = host
+            .call(move |session| {
+                session.set_comfyui_enabled(true);
+                Ok(session.load_game(demo_for_load, Some(save_for_load), false))
+            })
+            .unwrap();
+        assert_loaded(&loaded);
+
+        // Start New Game (0) -> @OPENING WAIT -> "" -> @SHOW_SHOP INPUT -> "112" -> @場面挿絵生成 INPUTS
+        let after_opening = host
+            .call(|session| Ok(session.submit_text_input("0".into(), false, false)))
+            .unwrap();
+        assert!(after_opening.error.is_none(), "{:?}", after_opening.error);
+        let at_shop = host
+            .call(|session| Ok(session.submit_text_input(String::new(), false, false)))
+            .unwrap();
+        assert!(at_shop.error.is_none(), "{:?}", at_shop.error);
+        let at_hint = host
+            .call(|session| Ok(session.submit_text_input("112".into(), false, false)))
+            .unwrap();
+        assert!(at_hint.error.is_none(), "{:?}", at_hint.error);
+        assert!(at_hint.warnings.is_empty(), "unexpected warnings: {:?}", at_hint.warnings);
+        let log_before_hint = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log_before_hint.contains("1日目"), "{log_before_hint}");
+
+        let batch = host
+            .call(|session| Ok(session.submit_text_input(String::new(), false, false)))
+            .unwrap();
+        assert!(batch.error.is_none(), "{:?}", batch.error);
+        let req_id = batch.pending_async.expect("LLM_IMAGE should yield pending_async").request_id;
+
+        let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comfy_addr = comfy_listener.local_addr().unwrap();
+        let config = LlmConfig {
+            comfyui: ComfyUiConfig {
+                enabled: true,
+                base_url: format!("http://{comfy_addr}"),
+                checkpoint: "anima.safetensors".into(),
+                clip_name: "JANIMA_v10_txt.safetensors".into(),
+                clip_type: "stable_diffusion".into(),
+                vae_name: "qwen_image_vae.safetensors".into(),
+                free_vram_after: false,
+                ..ComfyUiConfig::default()
+            },
+            ..LlmConfig::default()
+        };
+        let png = make_test_png_1x1();
+        let png_for_server = png.clone();
+        let server = tokio::spawn(async move {
+            let (sock, method, path, body) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("POST", "/prompt"));
+            assert_eq!(body["prompt"]["8"]["class_type"], "CLIPLoader");
+            assert_eq!(body["prompt"]["9"]["class_type"], "VAELoader");
+            reply_http(sock, "application/json", br#"{"prompt_id":"p-demo-112"}"#).await;
+
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!((method.as_str(), path.as_str()), ("GET", "/history/p-demo-112"));
+            let hist = json!({
+                "p-demo-112": {
+                    "outputs": { "7": { "images": [{ "filename": "demo.png", "subfolder": "", "type": "output" }] } }
+                }
+            });
+            reply_http(sock, "application/json", hist.to_string().as_bytes()).await;
+
+            let (sock, method, path, _) = receive_http(&comfy_listener).await;
+            assert_eq!(method, "GET");
+            assert!(path.starts_with("/view?"), "{path}");
+            reply_http(sock, "image/png", &png_for_server).await;
+        });
+
+        let hub = AiHub::default();
+        let outcome = resolve_script(&host, &hub, config, req_id, None).await;
+        assert!(outcome.ok, "{:?}", outcome.error);
+        let done = outcome.data.unwrap();
+        assert!(done.error.is_none(), "{:?}", done.error);
+        let log_after = host.call(|session| Ok(session.get_plain_log())).unwrap();
+        assert!(log_after.contains("生成完了（スプライト：DEMO_SCENE ／ G:10）"), "{log_after}");
+
+        let asset = host
+            .call(|session| Ok(handle_emuera_asset_request(session, "/sprite/DEMO_SCENE", 1)))
+            .unwrap();
+        assert_eq!(asset.status, 200);
+        assert_eq!(asset.content_type, "image/png");
+        assert!(asset.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn suggest_comfyui_preset_ipc_covers_anima_flux_zimage_and_illustrious() {
+        use emuera_llm::{ComfyLatentType, ComfyLoaderMode, ComfyModelCatalog};
+        use emuera_tauri::commands::suggest_comfyui_preset;
+
+        let catalog = ComfyModelCatalog {
+            clips: vec![
+                "JANIMA_v10_txt.safetensors".into(),
+                "clip_l.safetensors".into(),
+                "t5xxl_fp8_e4m3fn.safetensors".into(),
+                "qwen_3_4b.safetensors".into(),
+            ],
+            vaes: vec!["ae.safetensors".into(), "qwen_image_vae.safetensors".into()],
+            samplers: vec!["euler".into(), "er_sde".into(), "res_multistep".into()],
+            schedulers: vec!["normal".into(), "simple".into()],
+            ..Default::default()
+        };
+
+        let anima = suggest_comfyui_preset(
+            ComfyLoaderMode::Checkpoint,
+            r"ANIMA\JANIMA29b_V1.1_bf16.safetensors".into(),
+            catalog.clone(),
+        );
+        assert!(anima.matched);
+        assert_eq!(anima.clip_name, "JANIMA_v10_txt.safetensors");
+        assert_eq!(anima.clip_type, "stable_diffusion");
+        assert_eq!(anima.vae_name, "qwen_image_vae.safetensors");
+        assert_eq!(anima.latent_type, ComfyLatentType::Standard);
+
+        let flux = suggest_comfyui_preset(
+            ComfyLoaderMode::Unet,
+            r"flux\flux1-dev.safetensors".into(),
+            catalog.clone(),
+        );
+        assert!(flux.matched);
+        assert_eq!(flux.clip_name, "clip_l.safetensors");
+        assert_eq!(flux.clip_name2, "t5xxl_fp8_e4m3fn.safetensors");
+        assert_eq!(flux.vae_name, "ae.safetensors");
+        assert_eq!(flux.latent_type, ComfyLatentType::Sd3);
+
+        let zimg = suggest_comfyui_preset(
+            ComfyLoaderMode::Unet,
+            "z_image_turbo_bf16.safetensors".into(),
+            catalog.clone(),
+        );
+        assert!(zimg.matched);
+        assert_eq!(zimg.clip_name, "qwen_3_4b.safetensors");
+        assert_eq!(zimg.clip_type, "lumina2");
+        assert_eq!(zimg.vae_name, "ae.safetensors");
+        assert_eq!(zimg.sampler_name, "res_multistep");
+        assert_eq!(zimg.steps, Some(8));
+
+        let ill = suggest_comfyui_preset(
+            ComfyLoaderMode::Checkpoint,
+            r"illustrious\waiIllustriousSDXL_v170.safetensors".into(),
+            catalog,
+        );
+        assert!(ill.matched);
+        assert!(ill.clip_name.is_empty() && ill.vae_name.is_empty());
+        assert_eq!(ill.latent_type, ComfyLatentType::Standard);
+    }
+
+    #[tokio::test]
+    async fn comfyui_saves_panel_and_script_images_under_variant_temp_dir() {
+        use emuera_llm::ComfyUiConfig;
+        use emuera_tauri::ai::COMFY_TEMP_DIR_NAME;
+        use emuera_tauri::commands::generate_comfyui_image_with_config;
+
+        let temp_base = TempDir::new();
+        let temp_root = temp_base.0.join(COMFY_TEMP_DIR_NAME);
+        let hub = AiHub::default();
+        hub.set_comfy_temp_dirs(Some(temp_root.clone()), None);
+
+        let comfy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let comfy_addr = comfy_listener.local_addr().unwrap();
+        let png = make_test_png_1x1();
+        let png_srv = png.clone();
+        let server = tokio::spawn(async move {
+            for (job, fname) in [("p-panel", "panel.png"), ("p-script", "script.png")] {
+                let (sock, method, path, _) = receive_http(&comfy_listener).await;
+                assert_eq!((method.as_str(), path.as_str()), ("POST", "/prompt"));
+                reply_http(sock, "application/json", json!({ "prompt_id": job }).to_string().as_bytes()).await;
+
+                let (sock, method, path, _) = receive_http(&comfy_listener).await;
+                assert_eq!((method.as_str(), path.as_str()), ("GET", format!("/history/{job}").as_str()));
+                let hist = json!({
+                    job: { "outputs": { "7": { "images": [{ "filename": fname, "subfolder": "", "type": "temp" }] } } }
+                });
+                reply_http(sock, "application/json", hist.to_string().as_bytes()).await;
+
+                let (sock, method, path, _) = receive_http(&comfy_listener).await;
+                assert_eq!(method, "GET");
+                assert!(path.contains("type=temp"), "{path}");
+                reply_http(sock, "image/png", &png_srv).await;
+            }
+        });
+
+        let config = LlmConfig {
+            comfyui: ComfyUiConfig {
+                enabled: true,
+                base_url: format!("http://{comfy_addr}"),
+                checkpoint: "model_a.safetensors".into(),
+                free_vram_after: false,
+                ..ComfyUiConfig::default()
+            },
+            ..LlmConfig::default()
+        };
+
+        // 1. Panel generation saves under <temp_root>/<fixture_dir_name>/
+        let (panel_game, panel_host, _) = script_host("WAIT");
+        let panel_variant = panel_game.0.file_name().unwrap().to_string_lossy().into_owned();
+        let panel_res = generate_comfyui_image_with_config(
+            &panel_host,
+            &hub,
+            async { Ok(config.clone()) },
+            "panel-temp".into(),
+            emuera_llm::ComfyGenerateRequest { prompt: "tea".into(), seed: Some(101), ..Default::default() },
+            false,
+            None,
+            RemoteApproval::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let panel_img = panel_res.data.unwrap();
+        let saved = PathBuf::from(panel_img.saved_path.expect("saved_path should be populated"));
+        assert_eq!(saved.parent(), Some(temp_root.join(&panel_variant).as_path()));
+        assert!(saved.file_name().unwrap().to_string_lossy().contains("_panel_seed101."));
+        assert_eq!(fs::read(&saved).unwrap(), png);
+
+        // 2. ERB LLM_IMAGE on examples/llm-demo saves under <temp_root>/llm-demo/
+        let demo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/llm-demo");
+        let save_dir = TempDir::new();
+        let demo_host = SessionHost::new(StartupArgs::default());
+        let demo_load = demo_dir.clone();
+        let save_load = save_dir.0.clone();
+        assert_loaded(&demo_host.call(move |s| {
+            s.set_comfyui_enabled(true);
+            Ok(s.load_game(demo_load, Some(save_load), false))
+        }).unwrap());
+        let _ = demo_host.call(|s| Ok(s.submit_text_input("0".into(), false, false))).unwrap();
+        let _ = demo_host.call(|s| Ok(s.submit_text_input(String::new(), false, false))).unwrap();
+        let _ = demo_host.call(|s| Ok(s.submit_text_input("112".into(), false, false))).unwrap();
+        let batch = demo_host.call(|s| Ok(s.submit_text_input(String::new(), false, false))).unwrap();
+        let req_id = batch.pending_async.unwrap().request_id;
+        let script_res = resolve_script(&demo_host, &hub, config, req_id, None).await;
+        assert!(script_res.ok, "{:?}", script_res.error);
+
+        let demo_temp_dir = temp_root.join("llm-demo");
+        let files: Vec<PathBuf> = fs::read_dir(&demo_temp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].file_name().unwrap().to_string_lossy().contains("_script_DEMO_SCENE_seed"));
+        assert_eq!(fs::read(&files[0]).unwrap(), png);
+
+        server.await.unwrap();
+    }
+
 }

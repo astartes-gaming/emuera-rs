@@ -254,11 +254,16 @@ fn header_directives_validate_order_and_entries() {
     assert!(fixture.idents.check_user_label_name("LLM_CHARA_PROFILE", false).0.is_some());
     assert!(fixture.idents.check_user_label_name("LLM_MEM_COUNT", false).0.is_some());
     assert!(fixture.idents.check_user_label_name("LLM_HISTORY_POP", false).0.is_some());
+    assert!(fixture.idents.check_user_label_name("LLM_IMAGE", false).0.is_some());
+    assert!(fixture.idents.check_user_label_name("LLM_IMAGE_READY", false).0.is_some());
 }
 
 #[test]
 fn enabled_instructions_build_typed_arguments() {
-    use FunctionCode::{LLM_CANCEL, LLM_CHAT, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_HISTORY_POP, LLM_JSON, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_STREAM};
+    use FunctionCode::{
+        LLM_CANCEL, LLM_CHAT, LLM_HISTORY_ADD, LLM_HISTORY_CLEAR, LLM_HISTORY_POP, LLM_IMAGE,
+        LLM_JSON, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_STREAM,
+    };
 
     let (mut fixture, result) = Fixture::load("#LLM_ENABLE\n");
     assert!(!result.had_error);
@@ -275,6 +280,7 @@ LLM_HISTORY_POP "npc", 2
 LLM_HISTORY_POP "npc"
 LLM_HISTORY_CLEAR "npc"
 LLM_HISTORY_CLEAR
+LLM_IMAGE "sunset", 10, "CG_SUN", "blurry", 512, 768, 42
 @GET_PROFILE
 #FUNCTIONS
 RETURNF "json"
@@ -290,7 +296,20 @@ RETURNF "json"
         .collect();
     assert_eq!(
         nodes.iter().map(|node| node.code).collect::<Vec<_>>(),
-        [LLM_CHAT, LLM_STREAM, LLM_JSON, LLM_CANCEL, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_HISTORY_ADD, LLM_HISTORY_POP, LLM_HISTORY_POP, LLM_HISTORY_CLEAR, LLM_HISTORY_CLEAR]
+        [
+            LLM_CHAT,
+            LLM_STREAM,
+            LLM_JSON,
+            LLM_CANCEL,
+            LLM_MEM_ADD,
+            LLM_MEM_SEARCH,
+            LLM_HISTORY_ADD,
+            LLM_HISTORY_POP,
+            LLM_HISTORY_POP,
+            LLM_HISTORY_CLEAR,
+            LLM_HISTORY_CLEAR,
+            LLM_IMAGE,
+        ]
     );
     assert!(nodes
         .iter()
@@ -353,6 +372,15 @@ RETURNF "json"
             thread: Some(string("npc")),
         })),
         InstructionArg::LlmHistoryClear(Box::new(LlmHistoryClearArg { thread: None })),
+        InstructionArg::LlmImage(Box::new(emuera_script::LlmImageArg {
+            prompt: string("sunset"),
+            gid: Expr::Int(10),
+            sprite_name: Some(string("CG_SUN")),
+            negative: Some(string("blurry")),
+            width: Some(Expr::Int(512)),
+            height: Some(Expr::Int(768)),
+            seed: Some(Expr::Int(42)),
+        })),
     ];
     for (node, expected) in nodes.iter().zip(&expected) {
         assert_eq!(node.arg.get(), Some(expected));
@@ -378,6 +406,13 @@ RETURNF "json"
         (LLM_HISTORY_POP, r#"1"#),
         (LLM_HISTORY_POP, r#""npc", "bad""#),
         (LLM_HISTORY_POP, r#""npc", 1, 2"#),
+        (LLM_IMAGE, ""),
+        (LLM_IMAGE, r#""prompt""#),
+        (LLM_IMAGE, r#"10, 1"#),
+        (LLM_IMAGE, r#""prompt", "bad""#),
+        (LLM_IMAGE, r#""prompt", 1, 2"#),
+        (LLM_IMAGE, r#""prompt", 1, "sp", "neg", "badw""#),
+        (LLM_IMAGE, r#""prompt", 1, "sp", "neg", 512, 512, 1, 9"#),
     ] {
         assert!(
             build_instruction_arg(code, args, &mut ctx, false).is_err(),
@@ -390,6 +425,10 @@ struct LlmConsole;
 
 impl ConsoleQuery for LlmConsole {
     fn llm_ready(&self) -> i64 {
+        1
+    }
+
+    fn comfyui_ready(&self) -> i64 {
         1
     }
 
@@ -426,6 +465,7 @@ fn enabled_methods_type_check_and_evaluate() {
     fixture.vars.characters[chara_id].data_string[emuera_data::VariableCode::NAME.slot_index()] = Some("人物".into());
     for (source, expected) in [
         ("LLM_READY()", Value::Int(1)),
+        ("LLM_IMAGE_READY()", Value::Int(1)),
         ("LLM_LAST_ERROR()", Value::Str("接続エラー".into())),
         ("LLM_CHARA_BRIEF(0)", Value::Str("人物".into())),
         ("LLM_CHARA_BRIEF(8)", Value::Str(String::new())),
@@ -454,6 +494,7 @@ fn enabled_methods_type_check_and_evaluate() {
 
     for source in [
         "LLM_READY(1)",
+        "LLM_IMAGE_READY(1)",
         r#"LLM_LAST_ERROR("unused")"#,
         r#"LLM_CHARA_BRIEF("8")"#,
         "LLM_CHARA_PROFILE()",
@@ -477,6 +518,7 @@ fn enabled_methods_type_check_and_evaluate() {
     let mut headless = HeadlessConsoleQuery::default();
     let ctx = fixture.eval_context(&mut headless);
     assert_eq!(ctx.console.llm_ready(), 0);
+    assert_eq!(ctx.console.comfyui_ready(), 0);
     assert_eq!(ctx.console.llm_last_error(), "");
     assert_eq!(ctx.console.llm_chara_brief(8), "");
     assert_eq!(ctx.console.llm_json_int("count", 42), 42);
