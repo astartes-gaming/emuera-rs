@@ -7,6 +7,7 @@ use emuera_data::UserDefinedVarDef;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Stable handle to a loaded `@FUNCTION` inside `Program::labels`.
@@ -192,25 +193,29 @@ pub struct InstructionExtra {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstructionNode {
-    pub raw_arg: Box<str>,
     pub arg: LazyArg,
     pub extra: Option<Box<InstructionExtra>>,
-    jump_to_line: u32,
+    raw_start: u32,
+    raw_len: u32,
+    jump_target: u32,
     jump_to_end: u32,
-    jump_to_label: u32,
     pub code: FunctionCode,
     pub is_error: bool,
 }
 
 impl InstructionNode {
-    pub fn new(code: FunctionCode, raw_arg: impl Into<String>) -> Self {
+    pub fn new(code: FunctionCode) -> Self {
+        Self::with_raw_span(code, 0, 0)
+    }
+
+    pub fn with_raw_span(code: FunctionCode, raw_start: u32, raw_len: u32) -> Self {
         Self {
-            raw_arg: raw_arg.into().into_boxed_str(),
             arg: LazyArg::empty(),
             extra: None,
-            jump_to_line: NO_INDEX,
+            raw_start,
+            raw_len,
+            jump_target: NO_INDEX,
             jump_to_end: NO_INDEX,
-            jump_to_label: NO_INDEX,
             code,
             is_error: false,
         }
@@ -219,15 +224,15 @@ impl InstructionNode {
     pub fn invalid(message: impl Into<String>) -> Self {
         let msg: Box<str> = message.into().into_boxed_str();
         Self {
-            raw_arg: Box::from(""),
             arg: LazyArg::empty(),
             extra: Some(Box::new(InstructionExtra {
                 err_message: Some(msg),
                 ..InstructionExtra::default()
             })),
-            jump_to_line: NO_INDEX,
+            raw_start: 0,
+            raw_len: 0,
+            jump_target: NO_INDEX,
             jump_to_end: NO_INDEX,
-            jump_to_label: NO_INDEX,
             code: FunctionCode::Null,
             is_error: true,
         }
@@ -239,17 +244,41 @@ impl InstructionNode {
             Some(msg.into().into_boxed_str());
     }
 
+    pub fn raw_arg<'a>(&self, buf: &'a str) -> &'a str {
+        if self.raw_len == 0 {
+            return "";
+        }
+        let start = self.raw_start as usize;
+        let end = start + self.raw_len as usize;
+        &buf[start..end]
+    }
+
+    pub fn raw_span(&self) -> (u32, u32) {
+        (self.raw_start, self.raw_len)
+    }
+
+    pub fn set_raw_span(&mut self, start: u32, len: u32) {
+        self.raw_start = start;
+        self.raw_len = len;
+    }
+
     pub fn set_arg(&mut self, arg: InstructionArg) {
         self.arg.set(arg);
-        self.raw_arg = Box::from("");
+        self.raw_start = 0;
+        self.raw_len = 0;
     }
 
     pub fn jump_to_line(&self) -> Option<usize> {
-        (self.jump_to_line != NO_INDEX).then_some(self.jump_to_line as usize)
+        (!self.code.uses_jump_label() && self.jump_target != NO_INDEX)
+            .then_some(self.jump_target as usize)
     }
 
     pub fn set_jump_to_line(&mut self, v: Option<usize>) {
-        self.jump_to_line = v.map_or(NO_INDEX, |i| u32::try_from(i).expect("line index overflow"));
+        debug_assert!(!self.code.uses_jump_label());
+        self.jump_target = v.map_or(NO_INDEX, |i| {
+            assert!(i < NO_INDEX as usize, "line index overflow");
+            i as u32
+        });
     }
 
     pub fn jump_to_end(&self) -> Option<usize> {
@@ -257,16 +286,23 @@ impl InstructionNode {
     }
 
     pub fn set_jump_to_end(&mut self, v: Option<usize>) {
-        self.jump_to_end = v.map_or(NO_INDEX, |i| u32::try_from(i).expect("line index overflow"));
+        self.jump_to_end = v.map_or(NO_INDEX, |i| {
+            assert!(i < NO_INDEX as usize, "line index overflow");
+            i as u32
+        });
     }
 
     pub fn jump_to_label(&self) -> Option<LabelId> {
-        (self.jump_to_label != NO_INDEX).then_some(LabelId(self.jump_to_label as usize))
+        (self.code.uses_jump_label() && self.jump_target != NO_INDEX)
+            .then_some(LabelId(self.jump_target as usize))
     }
 
     pub fn set_jump_to_label(&mut self, v: Option<LabelId>) {
-        self.jump_to_label =
-            v.map_or(NO_INDEX, |id| u32::try_from(id.0).expect("label index overflow"));
+        debug_assert!(self.code.uses_jump_label());
+        self.jump_target = v.map_or(NO_INDEX, |id| {
+            assert!(id.0 < NO_INDEX as usize, "label index overflow");
+            id.0 as u32
+        });
     }
 
     pub fn case_jumps(&self) -> &[u32] {
@@ -360,46 +396,66 @@ impl LogicalLine {
 /// Private `#DIM` definitions of a function in definition order (see `FunctionLabel::private_vars`).
 pub type PrivateVarDefs = indexmap::IndexMap<String, UserDefinedVarDef, rustc_hash::FxBuildHasher>;
 
+static EMPTY_PRIVATE_VARS: LazyLock<PrivateVarDefs> = LazyLock::new(PrivateVarDefs::default);
+static EMPTY_GOTO_LABELS: LazyLock<HashMap<String, usize>> = LazyLock::new(HashMap::new);
+
+pub fn empty_private_vars() -> &'static PrivateVarDefs {
+    &EMPTY_PRIVATE_VARS
+}
+
+fn opt_usize_from_u32(v: u32) -> Option<usize> {
+    (v != NO_INDEX).then_some(v as usize)
+}
+
+fn opt_usize_to_u32(v: Option<usize>) -> u32 {
+    v.map_or(NO_INDEX, |n| {
+        assert!(n < NO_INDEX as usize, "label length overflow");
+        n as u32
+    })
+}
+
+/// Rare / cold-path label metadata boxed out of [`FunctionLabel`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LabelCold {
+    pub private_vars: PrivateVarDefs,
+    pub goto_labels: HashMap<String, usize>,
+    pub err_message: Option<Box<str>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FunctionLabel {
     pub id: LabelId,
-    pub name: String,
-    pub key: String,
+    pub name: Box<str>,
+    pub key: Box<str>,
     pub position: ScriptPosition,
-    pub file_order: usize,
+    pub raw_arg_buf: Box<str>,
+    pub lines: Box<[LogicalLine]>,
+    pub params: Box<[FunctionParam]>,
+    pub cold: Option<Box<LabelCold>>,
+    pub file_order: u32,
+    local_length: u32,
+    locals_length: u32,
+    arg_length: u32,
+    args_length: u32,
+    depth: u32,
+    pub method_return_type: Option<ValueType>,
     pub is_event: bool,
     pub is_system: bool,
     pub is_only: bool,
     pub is_pri: bool,
     pub is_later: bool,
     pub is_single: bool,
-    pub method_return_type: Option<ValueType>,
-    pub local_length: Option<usize>,
-    pub locals_length: Option<usize>,
-    pub arg_length: Option<usize>,
-    pub args_length: Option<usize>,
-    pub raw_arg_text: String,
-    pub params: Vec<FunctionParam>,
-    /// Keyed by normalized variable name (`idents.norm_var(&def.name)`). The definition order
-    /// index is the slot of the variable in a frame's / label's private storage.
-    pub private_vars: PrivateVarDefs,
-    pub lines: Vec<LogicalLine>,
-    /// `$LABEL` key (`idents.norm_func(name)`) -> line index within `lines`.
-    pub goto_labels: HashMap<String, usize>,
-    pub depth: Option<u32>,
     pub is_called: bool,
     pub is_overloaded: bool,
     pub is_error: bool,
-    pub err_message: Option<String>,
 }
 
 impl FunctionLabel {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: LabelId,
-        name: String,
-        key: String,
-        raw_arg_text: String,
+        name: impl Into<Box<str>>,
+        key: impl Into<Box<str>>,
         position: ScriptPosition,
         file_order: usize,
         is_event: bool,
@@ -407,52 +463,164 @@ impl FunctionLabel {
     ) -> Self {
         Self {
             id,
-            name,
-            key,
+            name: name.into(),
+            key: key.into(),
             position,
-            file_order,
+            raw_arg_buf: Box::from(""),
+            lines: Box::new([]),
+            params: Box::new([]),
+            cold: None,
+            file_order: u32::try_from(file_order).expect("file_order overflow"),
+            local_length: NO_INDEX,
+            locals_length: NO_INDEX,
+            arg_length: NO_INDEX,
+            args_length: NO_INDEX,
+            depth: NO_INDEX,
+            method_return_type: None,
             is_event,
             is_system,
             is_only: false,
             is_pri: false,
             is_later: false,
             is_single: false,
-            method_return_type: None,
-            local_length: None,
-            locals_length: None,
-            arg_length: None,
-            args_length: None,
-            raw_arg_text,
-            params: Vec::new(),
-            private_vars: Default::default(),
-            lines: Vec::new(),
-            goto_labels: HashMap::new(),
-            depth: None,
             is_called: false,
             is_overloaded: false,
             is_error: false,
-            err_message: None,
         }
+    }
+
+    pub fn local_length(&self) -> Option<usize> {
+        opt_usize_from_u32(self.local_length)
+    }
+
+    pub fn set_local_length(&mut self, v: Option<usize>) {
+        self.local_length = opt_usize_to_u32(v);
+    }
+
+    pub fn locals_length(&self) -> Option<usize> {
+        opt_usize_from_u32(self.locals_length)
+    }
+
+    pub fn set_locals_length(&mut self, v: Option<usize>) {
+        self.locals_length = opt_usize_to_u32(v);
+    }
+
+    pub fn arg_length(&self) -> Option<usize> {
+        opt_usize_from_u32(self.arg_length)
+    }
+
+    pub fn set_arg_length(&mut self, v: Option<usize>) {
+        self.arg_length = opt_usize_to_u32(v);
+    }
+
+    pub fn args_length(&self) -> Option<usize> {
+        opt_usize_from_u32(self.args_length)
+    }
+
+    pub fn set_args_length(&mut self, v: Option<usize>) {
+        self.args_length = opt_usize_to_u32(v);
+    }
+
+    pub fn depth(&self) -> Option<u32> {
+        (self.depth != NO_INDEX).then_some(self.depth)
+    }
+
+    pub fn set_depth(&mut self, v: Option<u32>) {
+        self.depth = v.map_or(NO_INDEX, |d| {
+            assert!(d < NO_INDEX, "depth overflow");
+            d
+        });
+    }
+
+    pub fn private_vars(&self) -> &PrivateVarDefs {
+        self.cold.as_deref().map_or(&EMPTY_PRIVATE_VARS, |c| &c.private_vars)
+    }
+
+    pub fn private_vars_mut(&mut self) -> &mut PrivateVarDefs {
+        &mut self.cold.get_or_insert_with(Default::default).private_vars
+    }
+
+    pub fn goto_labels(&self) -> &HashMap<String, usize> {
+        self.cold.as_deref().map_or(&EMPTY_GOTO_LABELS, |c| &c.goto_labels)
+    }
+
+    pub fn err_message(&self) -> Option<&str> {
+        self.cold.as_deref().and_then(|c| c.err_message.as_deref())
     }
 
     pub fn mark_error(&mut self, msg: impl Into<String>) {
         self.is_error = true;
-        self.err_message = Some(msg.into());
+        self.cold.get_or_insert_with(Default::default).err_message =
+            Some(msg.into().into_boxed_str());
     }
 
     pub fn add_goto_label(&mut self, name: &str, key: String, line_idx: usize) -> Result<(), String> {
-        if let Some(&prev_idx) = self.goto_labels.get(&key) {
-            let prev_line = self
-                .lines
-                .get(prev_idx)
-                .map(|l| l.line_no)
-                .unwrap_or(0);
+        self.add_goto_label_in_lines(name, key, line_idx, None)
+    }
+
+    pub(crate) fn add_goto_label_with_lines(
+        &mut self,
+        name: &str,
+        key: String,
+        line_idx: usize,
+        lines: &[LogicalLine],
+    ) -> Result<(), String> {
+        self.add_goto_label_in_lines(name, key, line_idx, Some(lines))
+    }
+
+    fn add_goto_label_in_lines(
+        &mut self,
+        name: &str,
+        key: String,
+        line_idx: usize,
+        lines_override: Option<&[LogicalLine]>,
+    ) -> Result<(), String> {
+        if let Some(&prev_idx) = self.goto_labels().get(&key) {
+            let lines = lines_override.unwrap_or(&self.lines);
+            let prev_line = lines.get(prev_idx).map(|l| l.line_no).unwrap_or(0);
             return Err(format!(
                 "ラベル\"${name}\"は既に{prev_line}行目で定義されています"
             ));
         }
-        self.goto_labels.insert(key, line_idx);
+        self.cold
+            .get_or_insert_with(Default::default)
+            .goto_labels
+            .insert(key, line_idx);
         Ok(())
+    }
+
+    /// Shrinks `raw_arg_buf` after Pass 3 so lines whose arguments were already reduced or
+    /// folded to `Void` don't keep unused source text pinned in RAM.
+    pub fn compact_raw_arg_buf(&mut self) {
+        let retained_bytes: usize = self
+            .lines
+            .iter()
+            .filter_map(LogicalLine::as_instruction)
+            .filter(|n| n.raw_len > 0)
+            .map(|n| n.raw_len as usize)
+            .sum();
+        if retained_bytes == 0 {
+            if !self.raw_arg_buf.is_empty() {
+                self.raw_arg_buf = Box::from("");
+            }
+            return;
+        }
+        if retained_bytes >= self.raw_arg_buf.len() {
+            return;
+        }
+        let mut compacted = String::with_capacity(retained_bytes);
+        for line in &mut self.lines {
+            let Some(node) = line.as_instruction_mut() else {
+                continue;
+            };
+            if node.raw_len == 0 {
+                continue;
+            }
+            let start = u32::try_from(compacted.len()).expect("raw_arg_buf overflow");
+            compacted.push_str(node.raw_arg(&self.raw_arg_buf));
+            node.set_raw_span(start, node.raw_len);
+        }
+        self.raw_arg_buf = compacted.into_boxed_str();
     }
 
     pub fn line_position(&self, line_idx: usize) -> ScriptPosition {
@@ -577,7 +745,7 @@ impl Program {
         let (exact, upper) = self.function_lookup_cache.0.get_or_init(|| {
             let (mut exact, mut upper) = (HashMap::new(), HashMap::new());
             for (i, l) in self.labels.iter().enumerate() {
-                exact.entry(l.name.clone()).or_insert(LabelId(i));
+                exact.entry(l.name.to_string()).or_insert(LabelId(i));
                 upper.entry(l.name.to_uppercase()).or_insert(LabelId(i));
             }
             (exact, upper)
@@ -595,7 +763,7 @@ impl Program {
 
     pub fn sorted_function_names(&self) -> &[String] {
         self.function_name_cache.0.get_or_init(|| {
-            let mut names: Vec<String> = self.labels.iter().map(|l| l.name.clone()).collect();
+            let mut names: Vec<String> = self.labels.iter().map(|l| l.name.to_string()).collect();
             names.sort();
             names.dedup();
             names
@@ -673,8 +841,8 @@ impl Program {
             ) = {
                 let l = &self.labels[id.0];
                 (
-                    l.key.clone(),
-                    l.name.clone(),
+                    l.key.to_string(),
+                    l.name.to_string(),
                     l.position.clone(),
                     l.is_event,
                     l.is_error,
@@ -682,8 +850,8 @@ impl Program {
                     l.is_pri,
                     l.is_later,
                     l.method_return_type.is_some(),
-                    l.local_length,
-                    l.locals_length,
+                    l.local_length(),
+                    l.locals_length(),
                 )
             };
             if is_err {
@@ -758,11 +926,11 @@ impl Program {
         // Unify LOCAL / LOCALS lengths across shared event functions (`LabelDictionary.SortLabels`).
         for label in &mut self.labels {
             if label.is_event && !label.is_error {
-                if let Some(&max_n) = max_event_local.get(&label.key) {
-                    label.local_length = Some(max_n);
+                if let Some(&max_n) = max_event_local.get(&*label.key) {
+                    label.set_local_length(Some(max_n));
                 }
-                if let Some(&max_s) = max_event_locals.get(&label.key) {
-                    label.locals_length = Some(max_s);
+                if let Some(&max_s) = max_event_locals.get(&*label.key) {
+                    label.set_locals_length(Some(max_s));
                 }
             }
         }
@@ -778,14 +946,19 @@ mod size_tests {
     #[test]
     fn ir_and_ast_type_sizes_stay_within_budget() {
         assert!(
-            size_of::<InstructionNode>() <= 48,
+            size_of::<InstructionNode>() <= 40,
             "InstructionNode size = {}",
             size_of::<InstructionNode>()
         );
         assert!(
-            size_of::<LogicalLine>() <= 56,
+            size_of::<LogicalLine>() <= 48,
             "LogicalLine size = {}",
             size_of::<LogicalLine>()
+        );
+        assert!(
+            size_of::<FunctionLabel>() <= 160,
+            "FunctionLabel size = {}",
+            size_of::<FunctionLabel>()
         );
         assert!(
             size_of::<Expr>() <= 32,

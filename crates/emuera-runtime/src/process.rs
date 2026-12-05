@@ -747,7 +747,7 @@ impl ExecEnv<'_> {
             .map_or((None, None), |fr| {
                 (Some(fr.local_key.clone()), Some(fr.current_label))
             });
-        let private_var_defs = def_label.map(|id| &self.program.get_label(id).private_vars);
+        let private_var_defs = def_label.map(|id| self.program.get_label(id).private_vars());
         let save_base = self.save_dir.unwrap_or(self.game_dir);
         let llm_queries = self.idents.llm_enabled().then(|| {
             RefCell::new(LlmQueries::new(self.llm))
@@ -855,7 +855,7 @@ impl ExecEnv<'_> {
         label: LabelId,
         name: &str,
     ) -> Result<&mut PrivateSlot, EmueraError> {
-        let (index, _, def) = self.program.get_label(label).private_vars.get_full(name).ok_or_else(|| {
+        let (index, _, def) = self.program.get_label(label).private_vars().get_full(name).ok_or_else(|| {
             EmueraError::code(format!("プライベート変数 {name} の定義が見つかりません"))
         })?;
         Ok(self.state.static_privates.get_or_insert_with(label, index, || slot_from_def(def)))
@@ -1324,7 +1324,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
     fn doing_function(&self) -> String {
         self.state
             .current_frame()
-            .map(|fr| self.program.get_label(fr.current_label).name.clone())
+            .map(|fr| self.program.get_label(fr.current_label).name.to_string())
             .unwrap_or_default()
     }
 
@@ -1366,8 +1366,8 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         if label.is_error {
             return Err(err_at(
                 label
-                    .err_message
-                    .clone()
+                    .err_message()
+                    .map(str::to_owned)
                     .unwrap_or_else(|| format!("関数@{}は読込時にエラーがあります", label.name)),
                 pos_ref,
             ));
@@ -1791,7 +1791,7 @@ pub(crate) fn step_env(env: &mut ExecEnv<'_>) -> Result<StepResult, EmueraError>
         } else {
             inv.message.to_string()
         })),
-        LineKind::Instruction(node) => match instruction_arg(env, node, pos) {
+        LineKind::Instruction(node) => match instruction_arg(env, fl, node, pos) {
             Ok(arg) => exec_instruction(env, line_id, node, arg, pos),
             Err(e) => Err(e),
         },
@@ -1802,6 +1802,7 @@ pub(crate) fn step_env(env: &mut ExecEnv<'_>) -> Result<StepResult, EmueraError>
 /// The parsed argument of `node`, building (and caching on the node) on first execution.
 fn instruction_arg<'n>(
     env: &mut ExecEnv<'_>,
+    fl: &FunctionLabel,
     node: &'n InstructionNode,
     pos: PositionRef<'_>,
 ) -> Result<&'n InstructionArg, EmueraError> {
@@ -1815,7 +1816,7 @@ fn instruction_arg<'n>(
     let debug_mode = env.debug_mode;
     node.arg.get_or_try_init(|| {
         env.with_eval_ctx(Some(pos), |ctx| {
-            build_instruction_arg(node.code, &node.raw_arg, ctx, debug_mode)
+            build_instruction_arg(node.code, node.raw_arg(&fl.raw_arg_buf), ctx, debug_mode)
         })
     })
 }
@@ -2451,9 +2452,9 @@ fn exec_instruction(
                     let bound: Vec<BoundArg> =
                         label.params.iter().map(|_| BoundArg::Skip).collect();
                     let frame = CallFrame::new_call(
-                        label.name.clone(),
+                        label.name.as_ref(),
                         id,
-                        label.key.clone(),
+                        label.key.as_ref(),
                         Some(line_id),
                     );
                     enter_frame(env, frame, bound)?;
@@ -2600,7 +2601,8 @@ fn exec_if(
                     ));
                 }
                 let InstructionArg::Int(e) =
-                    instruction_arg(env, cur, pos).map_err(|err| attach_pos(err, Some(pos)))?
+                    instruction_arg(env, program.get_label(label), cur, pos)
+                        .map_err(|err| attach_pos(err, Some(pos)))?
                 else {
                     return Err(missing_link(cur.code));
                 };
@@ -2646,7 +2648,8 @@ fn exec_select_case(
             FunctionCode::CASE => {
                 let case_pos = line_pos(program, label, case_idx).unwrap_or(pos);
                 let InstructionArg::Case(cases) =
-                    instruction_arg(env, case_node, case_pos).map_err(|e| attach_pos(e, Some(case_pos)))?
+                    instruction_arg(env, program.get_label(label), case_node, case_pos)
+                        .map_err(|e| attach_pos(e, Some(case_pos)))?
                 else {
                     continue;
                 };
@@ -2790,7 +2793,8 @@ fn loop_head_cond(env: &mut ExecEnv<'_>, label: LabelId, head: usize) -> Result<
     let program = env.program;
     let head_node = node_at(program, label, head).ok_or_else(|| missing_link(FunctionCode::WHILE))?;
     let pos = pos_of(program, label, head);
-    let InstructionArg::Int(e) = instruction_arg(env, head_node, pos)? else {
+    let InstructionArg::Int(e) = instruction_arg(env, program.get_label(label), head_node, pos)?
+    else {
         return Err(missing_link(head_node.code));
     };
     Ok(ev_int(env, pos, e)? != 0)
@@ -2855,7 +2859,9 @@ fn exec_continue(
                 ));
             }
             let lpos = line_pos(program, label, close).unwrap_or(pos);
-            let InstructionArg::Int(e) = instruction_arg(env, loop_node, lpos)? else {
+            let InstructionArg::Int(e) =
+                instruction_arg(env, program.get_label(label), loop_node, lpos)?
+            else {
                 return Err(missing_link(FunctionCode::LOOP));
             };
             ev_int(env, lpos, e)? != 0
@@ -2973,7 +2979,7 @@ fn slot_from_def(def: &UserDefinedVarDef) -> PrivateSlot {
 /// `FunctionLabelLine.In()`: fresh dynamic privates and per-label runtime state.
 fn reset_frame_for_label(frame: &mut CallFrame, label: &FunctionLabel) {
     frame.privates.clear();
-    for (index, def) in label.private_vars.values().enumerate() {
+    for (index, def) in label.private_vars().values().enumerate() {
         if def.scope == UserDefScope::PrivateDynamic && !def.is_ref && !def.is_const {
             frame.privates.insert(index, slot_from_def(def));
         }
@@ -3040,7 +3046,7 @@ fn run_method(
     bound: Vec<BoundArg>,
     ret_type: ValueType,
 ) -> Result<Value, EmueraError> {
-    let mut frame = CallFrame::new_call(label.name.clone(), id, label.key.clone(), return_line);
+    let mut frame = CallFrame::new_call(label.name.as_ref(), id, label.key.as_ref(), return_line);
     frame.is_method = true;
     enter_frame(exec, frame, bound)?;
     while exec.state.function_count() > exec.state.current_min {
@@ -3116,7 +3122,7 @@ fn push_system_call(
             out
         }
     };
-    let frame = CallFrame::new_call(label.name.clone(), id, label.key.clone(), None);
+    let frame = CallFrame::new_call(label.name.as_ref(), id, label.key.as_ref(), None);
     enter_frame(env, frame, bound)?;
     Ok(true)
 }
@@ -3132,8 +3138,8 @@ fn check_callable(label: &FunctionLabel) -> Result<(), EmueraError> {
     if label.is_error {
         return Err(EmueraError::code(
             label
-                .err_message
-                .clone()
+                .err_message()
+                .map(str::to_owned)
                 .unwrap_or_else(|| format!("関数@{}は読込時にエラーがあります", label.name)),
         ));
     }
@@ -3244,7 +3250,7 @@ fn enter_call_target(
             };
             let bound = bind_converted(env, pos, conv)?;
             let mut frame =
-                CallFrame::new_call(label.name.clone(), id, label.key.clone(), Some(return_address));
+                CallFrame::new_call(label.name.as_ref(), id, label.key.as_ref(), Some(return_address));
             frame.is_jump = is_jump;
             enter_frame(env, frame, bound)?;
             Ok(true)
@@ -3330,7 +3336,8 @@ fn exec_try_call_list(
         }
         let ipos = pos_of(program, label, i);
         let InstructionArg::Call(call_arg) =
-            instruction_arg(env, item, ipos).map_err(|e| attach_pos(e, Some(ipos)))?
+            instruction_arg(env, program.get_label(label), item, ipos)
+                .map_err(|e| attach_pos(e, Some(ipos)))?
         else {
             continue;
         };
@@ -3371,9 +3378,10 @@ fn exec_try_call_list(
 fn find_goto_label(env: &ExecEnv<'_>, label: LabelId, name: &str) -> Option<usize> {
     let fl = env.program.get_label(label);
     let key = env.idents.norm_func(name);
-    fl.goto_labels
+    let goto_labels = fl.goto_labels();
+    goto_labels
         .get(&key)
-        .or_else(|| fl.goto_labels.get(name))
+        .or_else(|| goto_labels.get(name))
         .copied()
 }
 
@@ -3448,7 +3456,8 @@ fn exec_try_goto_list(
         }
         let ipos = pos_of(program, label, i);
         let InstructionArg::Call(call_arg) =
-            instruction_arg(env, item, ipos).map_err(|e| attach_pos(e, Some(ipos)))?
+            instruction_arg(env, program.get_label(label), item, ipos)
+                .map_err(|e| attach_pos(e, Some(ipos)))?
         else {
             continue;
         };
@@ -3592,7 +3601,8 @@ fn data_line_texts(
                 pos.to_owned(),
             ));
         }
-        let arg = instruction_arg(env, node, pos).map_err(|e| attach_pos(e, Some(pos)))?;
+        let arg = instruction_arg(env, program.get_label(label), node, pos)
+            .map_err(|e| attach_pos(e, Some(pos)))?;
         let text = arg_text(env, pos, arg).map_err(|e| attach_pos(e, Some(pos)))?;
         out.push(text);
     }
@@ -3723,7 +3733,7 @@ fn resolve_ref_by_name(env: &ExecEnv<'_>, name: &str, dst: &VariableRef) -> Opti
     let label = env.program.get_label(frame.current_label);
     let resolved = env
         .idents
-        .resolve_variable(name, None, Some(&label.private_vars))
+        .resolve_variable(name, None, Some(label.private_vars()))
         .ok()??;
     let (ty, dims, chara, is_const, target) = match resolved {
         ResolvedVariable::Builtin(code) | ResolvedVariable::Local(code) => {
@@ -4144,7 +4154,7 @@ fn find_private<'p>(
 ) -> Option<(usize, &'p str, &'p UserDefinedVarDef)> {
     // 性能: 変数アクセスのたびに呼ばれるため、まず生の名前で引き (キーは正規化済みで冪等なので
     // 一致すれば同じ変数)、外れた時だけ正規化した名前を作る。キーは定義表から借用する。
-    let defs = &program.get_label(label).private_vars;
+    let defs = program.get_label(label).private_vars();
     // Most functions declare a handful of privates: comparing the few keys (length first) beats
     // hashing the name.
     if defs.len() <= 8 {
@@ -4159,7 +4169,7 @@ fn find_private<'p>(
 
 /// Slot index of the private `name` (a normalized key) in `label`.
 fn private_index(program: &Program, label: LabelId, name: &str) -> Option<usize> {
-    program.get_label(label).private_vars.get_index_of(name)
+    program.get_label(label).private_vars().get_index_of(name)
 }
 
 /// Dynamic private `name` of the frame at `depth` (indexed by that frame's current label).
@@ -4559,7 +4569,7 @@ fn ref_get(
             })
         }
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            let (index, _, def) = program.get_label(*label).private_vars.get_full(name).ok_or_else(|| {
+            let (index, _, def) = program.get_label(*label).private_vars().get_full(name).ok_or_else(|| {
                 EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
             })?;
             match state.static_privates.get(*label, index) {
@@ -4795,7 +4805,7 @@ fn ref_set(
             Ok(())
         }
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            let (index, _, def) = program.get_label(*label).private_vars.get_full(name).ok_or_else(|| {
+            let (index, _, def) = program.get_label(*label).private_vars().get_full(name).ok_or_else(|| {
                 EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
             })?;
             state
@@ -4887,7 +4897,7 @@ fn ref_lengths(
             .map(|d| d.lengths.clone())
             .ok_or_else(|| EmueraError::exe("未登録キャラ変数")),
         ResolvedRefTarget::StaticPrivate { label, name } => {
-            let (index, _, def) = program.get_label(*label).private_vars.get_full(name).ok_or_else(|| {
+            let (index, _, def) = program.get_label(*label).private_vars().get_full(name).ok_or_else(|| {
                 EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
             })?;
             Ok(state.static_privates.get(*label, index).map_or_else(|| def.lengths.clone(), |slot| slot.lengths.clone()))
@@ -4970,14 +4980,19 @@ mod phase7_tests {
         let mut game = game();
         let id = LabelId(0);
         let mut label = FunctionLabel::new(
-            id, "TEST".into(), "TEST".into(), String::new(),
-            ScriptPosition::new("test.erb", 1), 0, false, false,
+            id,
+            "TEST",
+            "TEST",
+            ScriptPosition::new("test.erb", 1),
+            0,
+            false,
+            false,
         );
-        label.lines.push(emuera_script::LogicalLine {
+        label.lines = Box::new([emuera_script::LogicalLine {
             line_no: 2,
-            kind: LineKind::Instruction(InstructionNode::new(FunctionCode::WAIT, "")),
-        });
-        label.private_vars.insert("WATCH_VALUE".into(), UserDefinedVarDef {
+            kind: LineKind::Instruction(InstructionNode::new(FunctionCode::WAIT)),
+        }]);
+        label.private_vars_mut().insert("WATCH_VALUE".into(), UserDefinedVarDef {
             name: "WATCH_VALUE".into(),
             is_str: false,
             is_savedata: false,

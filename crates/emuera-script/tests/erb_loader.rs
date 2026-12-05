@@ -171,8 +171,8 @@ $LOOP
     assert_eq!(bucket.normal_labels, vec![prog.labels[1].id]);
     assert_eq!(bucket.later_labels, vec![prog.labels[0].id]);
     // Both EVENTTRAIN functions get max #LOCALSIZE (12).
-    assert_eq!(prog.labels[0].local_length, Some(12));
-    assert_eq!(prog.labels[1].local_length, Some(12));
+    assert_eq!(prog.labels[0].local_length(), Some(12));
+    assert_eq!(prog.labels[1].local_length(), Some(12));
     assert_eq!(
         h.var_data
             .local_ints
@@ -511,10 +511,10 @@ $TARGET_END
     let sub_id = prog.resolve_non_event("SUB_ROUTINE").unwrap();
     let helper_id = prog.resolve_non_event("HELPER_FUNC").unwrap();
     let expr_id = prog.resolve_non_event("EXPR_FN").unwrap();
-    assert_eq!(prog.labels[0].depth, Some(0));
-    assert_eq!(prog.get_label(sub_id).depth, Some(1));
-    assert_eq!(prog.get_label(helper_id).depth, Some(2));
-    assert_eq!(prog.get_label(expr_id).depth, Some(2));
+    assert_eq!(prog.labels[0].depth(), Some(0));
+    assert_eq!(prog.get_label(sub_id).depth(), Some(1));
+    assert_eq!(prog.get_label(helper_id).depth(), Some(2));
+    assert_eq!(prog.get_label(expr_id).depth(), Some(2));
 
     // Also verify invalid SIF / unclosed IF / bad GOTO / invalid CALLF diagnostics
     let mut h_bad = Harness::new();

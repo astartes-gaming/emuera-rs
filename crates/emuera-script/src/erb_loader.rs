@@ -1,14 +1,16 @@
 use crate::arg_builder::build_instruction_arg;
 use crate::argument::{CallArgValue, FunctionParam, InstructionArg, convert_call_args};
 use crate::ast::{CaseExpr, Expr, StrFormExpr, StrFormPart, VarTarget, VariableRef};
-use crate::erb_parser::{ParsedLine, SharpDirective, parse_line_with_pos_ref, parse_sharp_line};
+use crate::erb_parser::{
+    BorrowedParsedLine, ParsedLabel, SharpDirective, parse_line_borrowed, parse_sharp_line,
+};
 use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::instruction::{FunctionCode, match_close_name};
 use crate::parser::{ArgsEndWith, ParseContext, TermEndWith, parse_arguments, parse_expression};
 use crate::program::{
     FunctionLabel, GotoLabelData, InstructionNode, InvalidLineData, LabelId, LineKind, LogicalLine,
-    Program,
+    Program, empty_private_vars,
 };
 use crate::value::{EvalContext, HeadlessConsoleQuery, Value, ValueType, VarsRef};
 use emuera_core::{
@@ -19,6 +21,7 @@ use emuera_core::{
 };
 use emuera_core::parallel::{WORKER_STACK_SIZE, for_each_ordered, worker_count};
 use emuera_data::{ConstantData, VariableCode, VariableData};
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -351,6 +354,7 @@ impl ErbLoader {
             ))
         };
         let mut first_err: Option<EmueraError> = None;
+        let mut raw_arg_texts: Vec<Option<String>> = Vec::new();
         for_each_ordered(&paths, read_and_pre_parse, |file_order, res| {
             if first_err.is_some() {
                 return;
@@ -367,6 +371,7 @@ impl ErbLoader {
                     diag,
                     opts,
                     &mut program,
+                    &mut raw_arg_texts,
                 ),
                 Err(e) => first_err = Some(e),
             }
@@ -377,6 +382,7 @@ impl ErbLoader {
         }
         finalize_erb_program(
             &mut program,
+            raw_arg_texts,
             config,
             replace,
             constant,
@@ -414,6 +420,7 @@ impl ErbLoader {
             );
             pre_parse_source(reader, config, rename, &snapshot, opts, min_level, analysis_mode)
         };
+        let mut raw_arg_texts: Vec<Option<String>> = Vec::new();
         for_each_ordered(sources, pre_parse, |file_order, pre| {
             apply_parsed_source(
                 pre,
@@ -426,12 +433,14 @@ impl ErbLoader {
                 diag,
                 opts,
                 &mut program,
+                &mut raw_arg_texts,
             );
         });
         drop(snapshot);
 
         finalize_erb_program(
             &mut program,
+            raw_arg_texts,
             config,
             replace,
             constant,
@@ -448,6 +457,7 @@ impl ErbLoader {
 #[allow(clippy::too_many_arguments)]
 fn finalize_erb_program(
     program: &mut Program,
+    raw_arg_texts: Vec<Option<String>>,
     config: &Config,
     replace: &ReplaceConfig,
     constant: &ConstantData,
@@ -461,6 +471,7 @@ fn finalize_erb_program(
     // and register user-defined #FUNCTION/#FUNCTIONS signatures on IdentifierDictionary.
     set_labels_arg(
         program,
+        raw_arg_texts,
         config,
         replace,
         constant,
@@ -512,11 +523,37 @@ fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()
     Ok(())
 }
 
+enum PreParsedLine {
+    Label(ParsedLabel),
+    Sharp(u32, u32),
+    Instruction {
+        code: FunctionCode,
+        raw_start: u32,
+        raw_len: u32,
+    },
+    Invalid {
+        raw_start: u32,
+        raw_len: u32,
+        message: Box<str>,
+    },
+}
+
+fn push_packed_str(buf: &mut String, s: &str) -> (u32, u32) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let start = u32::try_from(buf.len()).expect("raw_arg_buf overflow");
+    let len = u32::try_from(s.len()).expect("raw_arg_buf overflow");
+    buf.push_str(s);
+    (start, len)
+}
+
 /// File-local result of Pass 1: classified lines plus the diagnostics raised while reading them.
 struct PreParsedSource {
     file_name: std::sync::Arc<str>,
+    raw_buf: String,
     /// `(number of warnings raised before this line, line number, parsed line)`.
-    lines: Vec<(usize, i32, ParsedLine)>,
+    lines: Vec<(usize, i32, PreParsedLine)>,
     warnings: Vec<Warning>,
 }
 
@@ -533,6 +570,7 @@ fn pre_parse_source(
 ) -> PreParsedSource {
     let mut diag = DiagnosticSink::new(min_level, analysis_mode);
     let diag = &mut diag;
+    let mut raw_buf = String::new();
     let mut lines = Vec::new();
     let use_rename = config.use_rename_file && !rename.is_empty();
     let rename_ref = if use_rename { Some(rename) } else { None };
@@ -548,18 +586,19 @@ fn pre_parse_source(
         has_rename_dic: use_rename,
     };
     loop {
-        let (line_no, line_str) = match reader.read_enabled_line_numbered(pp.is_skipping(), rename_ref, &lex_opts) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(e) => {
-                let err_pos = e
-                    .position()
-                    .cloned()
-                    .unwrap_or_else(|| ScriptPosition::new(file_name.clone(), reader.line_no()));
-                diag.warn(e.to_string(), Some(err_pos), WarningLevel::Error);
-                continue;
-            }
-        };
+        let (line_no, line_str) =
+            match reader.read_enabled_line_numbered(pp.is_skipping(), rename_ref, &lex_opts) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) => {
+                    let err_pos = e
+                        .position()
+                        .cloned()
+                        .unwrap_or_else(|| ScriptPosition::new(file_name.clone(), reader.line_no()));
+                    diag.warn(e.to_string(), Some(err_pos), WarningLevel::Error);
+                    continue;
+                }
+            };
 
         let pos = PositionRef::new(&file_name, line_no);
 
@@ -570,16 +609,39 @@ fn pre_parse_source(
             continue;
         }
 
-        let parsed = parse_line_with_pos_ref(
+        let item = match parse_line_borrowed(
             &line_str,
             config,
             idents,
             diag,
             Some(pos),
             opts.debug_mode,
-        );
+        ) {
+            BorrowedParsedLine::Null => continue,
+            BorrowedParsedLine::Label(lbl) => PreParsedLine::Label(lbl),
+            BorrowedParsedLine::Sharp(after_sharp) => {
+                let (s, l) = push_packed_str(&mut raw_buf, after_sharp);
+                PreParsedLine::Sharp(s, l)
+            }
+            BorrowedParsedLine::Instruction { code, raw_arg } => {
+                let (raw_start, raw_len) = push_packed_str(&mut raw_buf, raw_arg);
+                PreParsedLine::Instruction {
+                    code,
+                    raw_start,
+                    raw_len,
+                }
+            }
+            BorrowedParsedLine::Invalid { raw, message } => {
+                let (raw_start, raw_len) = push_packed_str(&mut raw_buf, raw);
+                PreParsedLine::Invalid {
+                    raw_start,
+                    raw_len,
+                    message: message.into_boxed_str(),
+                }
+            }
+        };
 
-        lines.push((diag.warnings().len(), line_no, parsed));
+        lines.push((diag.warnings().len(), line_no, item));
     }
 
     if !pp.frames.is_empty() {
@@ -591,8 +653,25 @@ fn pre_parse_source(
     }
     PreParsedSource {
         file_name,
+        raw_buf,
         lines,
         warnings: diag.drain(),
+    }
+}
+
+fn flush_label(
+    program: &mut Program,
+    cur_label: &mut Option<LabelId>,
+    cur_lines: &mut Vec<LogicalLine>,
+    cur_raw_buf: &mut String,
+) {
+    if let Some(id) = cur_label.take() {
+        let fl = program.get_label_mut(id);
+        fl.lines = std::mem::take(cur_lines).into_boxed_slice();
+        fl.raw_arg_buf = std::mem::take(cur_raw_buf).into_boxed_str();
+    } else {
+        cur_lines.clear();
+        cur_raw_buf.clear();
     }
 }
 
@@ -609,8 +688,11 @@ fn apply_parsed_source(
     diag: &mut DiagnosticSink,
     opts: ErbLoadOptions,
     program: &mut Program,
+    raw_arg_texts: &mut Vec<Option<String>>,
 ) {
     let mut cur_label: Option<LabelId> = None;
+    let mut cur_lines: Vec<LogicalLine> = Vec::new();
+    let mut cur_raw_buf = String::new();
     let mut rng = Sfmt19937::from_seed(0);
     let mut console = HeadlessConsoleQuery::default();
     let mut warnings = pre.warnings.into_iter();
@@ -623,17 +705,26 @@ fn apply_parsed_source(
         }
     };
 
-    // Lines following each `@` label, so its `lines` is allocated once instead of growing
-    // (and copying) step by step; a large variant has millions of lines.
+    // Lines & raw bytes following each `@` label, so its slices are allocated once instead of
+    // growing (and copying) step by step; a large variant has millions of lines.
     let mut label_body = vec![0usize; pre.lines.len()];
+    let mut label_raw_bytes = vec![0usize; pre.lines.len()];
     let mut open_label = None;
     for (i, (_, _, parsed)) in pre.lines.iter().enumerate() {
-        if matches!(parsed, ParsedLine::Label(lbl) if !lbl.is_dollar) {
-            open_label = Some(i);
-        } else if let Some(open) = open_label
-            && !matches!(parsed, ParsedLine::Null | ParsedLine::Sharp(_))
-        {
-            label_body[open] += 1;
+        match parsed {
+            PreParsedLine::Label(lbl) if !lbl.is_dollar => open_label = Some(i),
+            PreParsedLine::Sharp(..) => {}
+            PreParsedLine::Instruction { raw_len, .. } => {
+                if let Some(open) = open_label {
+                    label_body[open] += 1;
+                    label_raw_bytes[open] += *raw_len as usize;
+                }
+            }
+            PreParsedLine::Label(_) | PreParsedLine::Invalid { .. } => {
+                if let Some(open) = open_label {
+                    label_body[open] += 1;
+                }
+            }
         }
     }
 
@@ -641,8 +732,7 @@ fn apply_parsed_source(
         replay(diag, warn_mark);
         let pos = PositionRef::new(&pre.file_name, line_no);
         match parsed {
-            ParsedLine::Null => {}
-            ParsedLine::Label(lbl) => {
+            PreParsedLine::Label(lbl) => {
                 if let Some(warn) = lbl.warn_msg {
                     diag.warn(
                         warn,
@@ -655,6 +745,7 @@ fn apply_parsed_source(
                     );
                 }
                 if !lbl.is_dollar {
+                    flush_label(program, &mut cur_label, &mut cur_lines, &mut cur_raw_buf);
                     let key = idents.norm_func(&lbl.name);
                     let is_event = idents.is_event_label_name(&lbl.name);
                     let is_system = idents.is_system_label_name(&lbl.name);
@@ -663,7 +754,6 @@ fn apply_parsed_source(
                         id,
                         lbl.name,
                         key,
-                        lbl.arg_text,
                         pos.to_owned(),
                         file_order,
                         is_event,
@@ -672,8 +762,10 @@ fn apply_parsed_source(
                     if lbl.is_error {
                         fl.is_error = true;
                     }
-                    fl.lines.reserve_exact(label_body[line_idx]);
+                    cur_lines.reserve_exact(label_body[line_idx]);
+                    cur_raw_buf.reserve_exact(label_raw_bytes[line_idx]);
                     program.labels.push(fl);
+                    raw_arg_texts.push((!lbl.arg_text.is_empty()).then_some(lbl.arg_text));
                     cur_label = Some(id);
                 } else {
                     let Some(label_id) = cur_label else {
@@ -686,15 +778,20 @@ fn apply_parsed_source(
                     };
                     let key = idents.norm_func(&lbl.name);
                     let fl = program.get_label_mut(label_id);
-                    let line_idx = fl.lines.len();
-                    let is_duplicate = match fl.add_goto_label(&lbl.name, key.clone(), line_idx) {
+                    let target_line_idx = cur_lines.len();
+                    let is_duplicate = match fl.add_goto_label_with_lines(
+                        &lbl.name,
+                        key.clone(),
+                        target_line_idx,
+                        &cur_lines,
+                    ) {
                         Ok(()) => false,
                         Err(msg) => {
                             diag.warn(msg, Some(pos.to_owned()), WarningLevel::Error);
                             true
                         }
                     };
-                    fl.lines.push(LogicalLine {
+                    cur_lines.push(LogicalLine {
                         line_no: pos.line_no,
                         kind: LineKind::GotoLabel(Box::new(GotoLabelData {
                             name: lbl.name.into_boxed_str(),
@@ -704,7 +801,7 @@ fn apply_parsed_source(
                     });
                 }
             }
-            ParsedLine::Sharp(after_sharp) => {
+            PreParsedLine::Sharp(raw_start, raw_len) => {
                 let Some(label_id) = cur_label else {
                     diag.warn(
                         "@の前に#行が存在します",
@@ -713,6 +810,8 @@ fn apply_parsed_source(
                     );
                     continue;
                 };
+                let after_sharp =
+                    &pre.raw_buf[raw_start as usize..raw_start as usize + raw_len as usize];
                 let parsed_sharp = {
                     let fl = program.get_label(label_id);
                     let mut eval_ctx = EvalContext {
@@ -725,12 +824,12 @@ fn apply_parsed_source(
                         diag,
                         console: &mut console,
                         user_methods: None,
-                        current_function_key: Some(fl.key.clone()),
-                        private_var_defs: Some(&fl.private_vars),
+                        current_function_key: Some(fl.key.to_string()),
+                        private_var_defs: Some(fl.private_vars()),
                         game_dir: None,
                         position: Some(pos),
                     };
-                    parse_sharp_line(&after_sharp, &mut eval_ctx, opts.debug_mode)
+                    parse_sharp_line(after_sharp, &mut eval_ctx, opts.debug_mode)
                 };
                 match parsed_sharp {
                     Ok(dir) => apply_sharp_directive(
@@ -746,7 +845,11 @@ fn apply_parsed_source(
                     }
                 }
             }
-            ParsedLine::Instruction { code, raw_arg } => {
+            PreParsedLine::Instruction {
+                code,
+                raw_start,
+                raw_len,
+            } => {
                 let Some(label_id) = cur_label else {
                     diag.warn(
                         "@の前に文が存在します",
@@ -755,64 +858,78 @@ fn apply_parsed_source(
                     );
                     continue;
                 };
-                let (code, raw_arg) = if matches!(code, FunctionCode::VARI | FunctionCode::VARS) {
-                    // Emuera.NET (VVII) の関数ローカル変数: `#DIM(S) DYNAMIC` として登録し、
-                    // スカラーなら初期値の代入行に置き換える (初期値は実行のたびに評価される)。
-                    let decl = parse_vari(code == FunctionCode::VARS, &raw_arg);
-                    let key = idents.norm_var(&decl.name);
-                    // 同じ関数内の再宣言はエラーにせず、最初に登録した変数を使い回す (Emuera.NET と同じ)。
-                    if !program.get_label(label_id).private_vars.contains_key(&key) {
-                        let parsed = {
-                            let fl = program.get_label(label_id);
-                            let mut eval_ctx = EvalContext {
-                                config,
-                                replace,
-                                constant,
-                                vars: VarsRef::ReadWrite(vars),
-                                rng: &mut rng,
-                                idents,
-                                diag,
-                                console: &mut console,
-                                user_methods: None,
-                                current_function_key: Some(fl.key.clone()),
-                                private_var_defs: Some(&fl.private_vars),
-                                game_dir: None,
-                                position: Some(pos),
+                let raw_slice =
+                    &pre.raw_buf[raw_start as usize..raw_start as usize + raw_len as usize];
+                let (code, final_raw): (FunctionCode, Cow<'_, str>) =
+                    if matches!(code, FunctionCode::VARI | FunctionCode::VARS) {
+                        // Emuera.NET (VVII) の関数ローカル変数: `#DIM(S) DYNAMIC` として登録し、
+                        // スカラーなら初期値の代入行に置き換える (初期値は実行のたびに評価される)。
+                        let decl = parse_vari(code == FunctionCode::VARS, raw_slice);
+                        let key = idents.norm_var(&decl.name);
+                        // 同じ関数内の再宣言はエラーにせず、最初に登録した変数を使い回す (Emuera.NET と同じ)。
+                        if !program.get_label(label_id).private_vars().contains_key(&key) {
+                            let parsed = {
+                                let fl = program.get_label(label_id);
+                                let mut eval_ctx = EvalContext {
+                                    config,
+                                    replace,
+                                    constant,
+                                    vars: VarsRef::ReadWrite(vars),
+                                    rng: &mut rng,
+                                    idents,
+                                    diag,
+                                    console: &mut console,
+                                    user_methods: None,
+                                    current_function_key: Some(fl.key.to_string()),
+                                    private_var_defs: Some(fl.private_vars()),
+                                    game_dir: None,
+                                    position: Some(pos),
+                                };
+                                parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
                             };
-                            parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
-                        };
-                        match parsed {
-                            Ok(dir) => apply_sharp_directive(
-                                program.get_label_mut(label_id),
-                                dir,
-                                diag,
-                                &pos.to_owned(),
-                                idents,
-                                config.check_duplicate_identifier.then_some(constant),
-                            ),
-                            Err(e) => diag.warn(e.to_string(), Some(pos.to_owned()), WarningLevel::Error),
+                            match parsed {
+                                Ok(dir) => apply_sharp_directive(
+                                    program.get_label_mut(label_id),
+                                    dir,
+                                    diag,
+                                    &pos.to_owned(),
+                                    idents,
+                                    config.check_duplicate_identifier.then_some(constant),
+                                ),
+                                Err(e) => diag.warn(
+                                    e.to_string(),
+                                    Some(pos.to_owned()),
+                                    WarningLevel::Error,
+                                ),
+                            }
                         }
-                    }
-                    match decl.assign {
-                        Some(assign) => (FunctionCode::Set, assign),
-                        None => (code, raw_arg),
-                    }
-                } else {
-                    (code, raw_arg)
-                };
-                program.get_label_mut(label_id).lines.push(LogicalLine {
+                        match decl.assign {
+                            Some(assign) => (FunctionCode::Set, Cow::Owned(assign)),
+                            None => (code, Cow::Borrowed(raw_slice)),
+                        }
+                    } else {
+                        (code, Cow::Borrowed(raw_slice))
+                    };
+                let (start, len) = push_packed_str(&mut cur_raw_buf, &final_raw);
+                cur_lines.push(LogicalLine {
                     line_no: pos.line_no,
-                    kind: LineKind::Instruction(InstructionNode::new(code, raw_arg)),
+                    kind: LineKind::Instruction(InstructionNode::with_raw_span(code, start, len)),
                 });
             }
-            ParsedLine::Invalid { raw, message } => {
-                diag.warn(&message, Some(pos.to_owned()), WarningLevel::Error);
-                if let Some(label_id) = cur_label {
-                    program.get_label_mut(label_id).lines.push(LogicalLine {
+            PreParsedLine::Invalid {
+                raw_start,
+                raw_len,
+                message,
+            } => {
+                diag.warn(&*message, Some(pos.to_owned()), WarningLevel::Error);
+                if cur_label.is_some() {
+                    let raw =
+                        &pre.raw_buf[raw_start as usize..raw_start as usize + raw_len as usize];
+                    cur_lines.push(LogicalLine {
                         line_no: pos.line_no,
                         kind: LineKind::Invalid(Box::new(InvalidLineData {
-                            raw: raw.into_boxed_str(),
-                            message: message.into_boxed_str(),
+                            raw: raw.into(),
+                            message,
                         })),
                     });
                 }
@@ -820,6 +937,7 @@ fn apply_parsed_source(
         }
     }
 
+    flush_label(program, &mut cur_label, &mut cur_lines, &mut cur_raw_buf);
     replay(diag, usize::MAX);
 }
 
@@ -969,24 +1087,24 @@ fn apply_sharp_directive(
             });
         }
         SharpDirective::LocalSize(n) => {
-            if fl.local_length.is_some() {
+            if fl.local_length().is_some() {
                 diag.warn(
                     "#LOCALSIZEが二重に定義されています",
                     Some(pos.clone()),
                     WarningLevel::Warn,
                 );
             }
-            fl.local_length = Some(n);
+            fl.set_local_length(Some(n));
         }
         SharpDirective::LocalsSize(n) => {
-            if fl.locals_length.is_some() {
+            if fl.locals_length().is_some() {
                 diag.warn(
                     "#LOCALSSIZEが二重に定義されています",
                     Some(pos.clone()),
                     WarningLevel::Warn,
                 );
             }
-            fl.locals_length = Some(n);
+            fl.set_locals_length(Some(n));
         }
         SharpDirective::Dim(def) | SharpDirective::DimS(def) => {
             if let Err(e) = idents.check_user_private_var_name(&def.name) {
@@ -994,7 +1112,7 @@ fn apply_sharp_directive(
                 return;
             }
             let key = idents.norm_var(&def.name);
-            if fl.private_vars.contains_key(&key) {
+            if fl.private_vars().contains_key(&key) {
                 diag.warn(
                     format!("プライベート変数{}は既に定義されています", def.name),
                     Some(pos.clone()),
@@ -1005,7 +1123,7 @@ fn apply_sharp_directive(
             if let Some(constant) = check_erd_duplicates {
                 warn_erd_identifier_duplicate(&def.name, constant, diag, pos);
             }
-            fl.private_vars.insert(key, def);
+            fl.private_vars_mut().insert(key, def);
         }
     }
 }
@@ -1070,6 +1188,7 @@ fn warn_erd_identifier_duplicate(
 #[allow(clippy::too_many_arguments)]
 fn set_labels_arg(
     program: &mut Program,
+    raw_arg_texts: Vec<Option<String>>,
     config: &Config,
     replace: &ReplaceConfig,
     constant: &ConstantData,
@@ -1088,11 +1207,14 @@ fn set_labels_arg(
         has_rename_dic: false,
     };
 
-    for fl in &mut program.labels {
-        if fl.is_error || fl.raw_arg_text.is_empty() {
+    for (fl, raw_arg_opt) in program.labels.iter_mut().zip(raw_arg_texts) {
+        let Some(raw_arg_text) = raw_arg_opt.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if fl.is_error {
             continue;
         }
-        let mut st = StringStream::new(&fl.raw_arg_text);
+        let mut st = StringStream::new(&raw_arg_text);
         LexicalAnalyzer::skip_white_space(&mut st, &lex_opts);
         if st.eos() || st.current() == ';' {
             continue;
@@ -1138,7 +1260,7 @@ fn set_labels_arg(
                     constant,
                     idents,
                     diag,
-                    allow_private_vars: Some(&fl.private_vars),
+                    allow_private_vars: Some(fl.private_vars()),
                     position: Some(fl.position.clone()),
                 };
                 parse_arguments(&mut wc, ArgsEndWith::RightBracket, false, &mut pctx)
@@ -1151,48 +1273,50 @@ fn set_labels_arg(
                         fl.mark_error(msg);
                         continue;
                     }
-                    let mut eval_ctx = EvalContext {
-                        config,
-                        replace,
-                        constant,
-                        vars: VarsRef::ReadWrite(vars),
-                        rng: &mut rng,
-                        idents,
-                        diag,
-                        console: &mut console,
-                        user_methods: None,
-                        current_function_key: Some(fl.key.clone()),
-                        private_var_defs: Some(&fl.private_vars),
-                        game_dir: None,
-                        position: Some(fl.position.as_ref()),
-                    };
-                    let mut sub_ok = true;
-                    for item in subs {
-                        let Some(e) = item else {
-                            let msg = format!("関数@{}の[]内の引数は省略できません", fl.name);
-                            diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
-                            fl.mark_error(msg);
-                            sub_ok = false;
-                            break;
+                    let mut sub_err: Option<String> = None;
+                    {
+                        let mut eval_ctx = EvalContext {
+                            config,
+                            replace,
+                            constant,
+                            vars: VarsRef::ReadWrite(vars),
+                            rng: &mut rng,
+                            idents,
+                            diag,
+                            console: &mut console,
+                            user_methods: None,
+                            current_function_key: Some(fl.key.to_string()),
+                            private_var_defs: Some(fl.private_vars()),
+                            game_dir: None,
+                            position: Some(fl.position.as_ref()),
                         };
-                        match restructure(e, &mut eval_ctx) {
-                            Ok(Expr::Int(_)) | Ok(Expr::Str(_)) => {}
-                            Ok(_) => {
-                                let msg = format!("関数@{}の[]内の引数は定数のみ指定できます", fl.name);
-                                diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
-                                fl.mark_error(msg);
-                                sub_ok = false;
+                        for item in subs {
+                            let Some(e) = item else {
+                                sub_err = Some(format!(
+                                    "関数@{}の[]内の引数は省略できません",
+                                    fl.name
+                                ));
                                 break;
-                            }
-                            Err(err) => {
-                                diag.warn(err.to_string(), Some(fl.position.clone()), WarningLevel::Error);
-                                fl.mark_error(err.to_string());
-                                sub_ok = false;
-                                break;
+                            };
+                            match restructure(e, &mut eval_ctx) {
+                                Ok(Expr::Int(_)) | Ok(Expr::Str(_)) => {}
+                                Ok(_) => {
+                                    sub_err = Some(format!(
+                                        "関数@{}の[]内の引数は定数のみ指定できます",
+                                        fl.name
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    sub_err = Some(err.to_string());
+                                    break;
+                                }
                             }
                         }
                     }
-                    if !sub_ok {
+                    if let Some(msg) = sub_err {
+                        diag.warn(&msg, Some(fl.position.clone()), WarningLevel::Error);
+                        fl.mark_error(msg);
                         continue;
                     }
                 }
@@ -1258,42 +1382,45 @@ fn set_labels_arg(
                     constant,
                     idents,
                     diag,
-                    allow_private_vars: Some(&fl.private_vars),
+                    allow_private_vars: Some(fl.private_vars()),
                     position: Some(fl.position.clone()),
                 };
                 parse_expression(&mut wc, term_end, &mut pctx)
             };
             let var = match var_expr {
                 Ok(Some(Expr::Var(mut v))) => {
-                    let mut eval_ctx = EvalContext {
-                        config,
-                        replace,
-                        constant,
-                        vars: VarsRef::ReadWrite(vars),
-                        rng: &mut rng,
-                        idents,
-                        diag,
-                        console: &mut console,
-                        user_methods: None,
-                        current_function_key: Some(fl.key.clone()),
-                        private_var_defs: Some(&fl.private_vars),
-                        game_dir: None,
-                        position: Some(fl.position.as_ref()),
-                    };
-                    let mut ok = true;
-                    for a in v.args.iter_mut() {
-                        let taken = std::mem::replace(a, Expr::Null);
-                        match restructure(taken, &mut eval_ctx) {
-                            Ok(folded) => *a = folded,
-                            Err(e) => {
-                                diag.warn(e.to_string(), Some(fl.position.clone()), WarningLevel::Error);
-                                fl.mark_error(e.to_string());
-                                ok = false;
-                                break;
+                    let fold_res: Result<(), EmueraError> = {
+                        let mut eval_ctx = EvalContext {
+                            config,
+                            replace,
+                            constant,
+                            vars: VarsRef::ReadWrite(vars),
+                            rng: &mut rng,
+                            idents,
+                            diag,
+                            console: &mut console,
+                            user_methods: None,
+                            current_function_key: Some(fl.key.to_string()),
+                            private_var_defs: Some(fl.private_vars()),
+                            game_dir: None,
+                            position: Some(fl.position.as_ref()),
+                        };
+                        let mut res = Ok(());
+                        for a in v.args.iter_mut() {
+                            let taken = std::mem::replace(a, Expr::Null);
+                            match restructure(taken, &mut eval_ctx) {
+                                Ok(folded) => *a = folded,
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if !ok {
+                        res
+                    };
+                    if let Err(e) = fold_res {
+                        diag.warn(e.to_string(), Some(fl.position.clone()), WarningLevel::Error);
+                        fl.mark_error(e.to_string());
                         failed = true;
                         break;
                     }
@@ -1424,29 +1551,32 @@ fn set_labels_arg(
                         constant,
                         idents,
                         diag,
-                        allow_private_vars: Some(&fl.private_vars),
+                        allow_private_vars: Some(fl.private_vars()),
                         position: Some(fl.position.clone()),
                     };
                     parse_expression(&mut wc, def_end, &mut pctx)
                 };
                 match def_expr {
                     Ok(Some(e)) => {
-                        let mut eval_ctx = EvalContext {
-                            config,
-                            replace,
-                            constant,
-                            vars: VarsRef::ReadWrite(vars),
-                            rng: &mut rng,
-                            idents,
-                            diag,
-                            console: &mut console,
-                            user_methods: None,
-                            current_function_key: Some(fl.key.clone()),
-                            private_var_defs: Some(&fl.private_vars),
-                            game_dir: None,
-                            position: Some(fl.position.as_ref()),
+                        let folded = {
+                            let mut eval_ctx = EvalContext {
+                                config,
+                                replace,
+                                constant,
+                                vars: VarsRef::ReadWrite(vars),
+                                rng: &mut rng,
+                                idents,
+                                diag,
+                                console: &mut console,
+                                user_methods: None,
+                                current_function_key: Some(fl.key.to_string()),
+                                private_var_defs: Some(fl.private_vars()),
+                                game_dir: None,
+                                position: Some(fl.position.as_ref()),
+                            };
+                            restructure(e, &mut eval_ctx)
                         };
-                        match restructure(e, &mut eval_ctx) {
+                        match folded {
                             Ok(Expr::Int(i)) => {
                                 if var.value_type != ValueType::Int {
                                     let msg = format!(
@@ -1546,25 +1676,19 @@ fn set_labels_arg(
         }
 
         if !failed {
-            fl.params = params;
+            fl.params = params.into_boxed_slice();
             if max_arg_len > 0 {
                 let def_arg = constant.variable_int_array_length[VariableCode::ARG.slot_index()];
                 if max_arg_len > def_arg {
-                    fl.arg_length = Some(max_arg_len);
+                    fl.set_arg_length(Some(max_arg_len));
                 }
             }
             if max_args_len > 0 {
                 let def_args = constant.variable_str_array_length[VariableCode::ARGS.slot_index()];
                 if max_args_len > def_args {
-                    fl.args_length = Some(max_args_len);
+                    fl.set_args_length(Some(max_args_len));
                 }
             }
-        }
-    }
-    // Formal parameters are now parsed; drop raw signature text so it does not linger in RAM.
-    for fl in &mut program.labels {
-        if !fl.raw_arg_text.is_empty() {
-            fl.raw_arg_text = String::new();
         }
     }
 }
@@ -1574,21 +1698,21 @@ fn resize_function_locals(program: &Program, vars: &mut VariableData) {
         if fl.is_error {
             continue;
         }
-        if let Some(len) = fl.local_length {
+        if let Some(len) = fl.local_length() {
             vars.local_ints
-                .insert((VariableCode::LOCAL, fl.key.clone()), vec![0; len]);
+                .insert((VariableCode::LOCAL, fl.key.as_ref()), vec![0; len]);
         }
-        if let Some(len) = fl.locals_length {
+        if let Some(len) = fl.locals_length() {
             vars.local_strs
-                .insert((VariableCode::LOCALS, fl.key.clone()), vec![None; len]);
+                .insert((VariableCode::LOCALS, fl.key.as_ref()), vec![None; len]);
         }
-        if let Some(len) = fl.arg_length {
+        if let Some(len) = fl.arg_length() {
             vars.local_ints
-                .insert((VariableCode::ARG, fl.key.clone()), vec![0; len]);
+                .insert((VariableCode::ARG, fl.key.as_ref()), vec![0; len]);
         }
-        if let Some(len) = fl.args_length {
+        if let Some(len) = fl.args_length() {
             vars.local_strs
-                .insert((VariableCode::ARGS, fl.key.clone()), vec![None; len]);
+                .insert((VariableCode::ARGS, fl.key.as_ref()), vec![None; len]);
         }
     }
 }
@@ -1775,15 +1899,21 @@ fn check_label_args(
     nest_check_label(fl, diag);
 
     // Step B: setArgument
-    let label_key = fl.key.clone();
-    let file = fl.position.filename.clone();
     let mut rng = env.seeded_rng.clone();
     let mut console = HeadlessConsoleQuery::default();
     let FunctionLabel {
         lines,
-        private_vars,
+        raw_arg_buf,
+        cold,
+        key,
+        position,
         ..
     } = fl;
+    let label_key = key.to_string();
+    let private_var_defs = match cold.as_deref() {
+        Some(c) => &c.private_vars,
+        None => empty_private_vars(),
+    };
     for line in lines.iter_mut() {
         let LogicalLine { line_no, kind } = line;
         let line_no = *line_no;
@@ -1807,7 +1937,7 @@ fn check_label_args(
         ) {
             use_call_form = true;
         }
-        let pos_ref = PositionRef::new(&file, line_no);
+        let pos_ref = PositionRef::new(&position.filename, line_no);
         if node.code == FunctionCode::REPEAT && env.idents.is_forbidden_var(VariableCode::COUNT) {
             diag.warn(
                 "COUNTの使用が禁止されているためREPEAT命令は実行時にエラーになります",
@@ -1832,11 +1962,16 @@ fn check_label_args(
                 console: &mut console,
                 user_methods: None,
                 current_function_key: Some(label_key.clone()),
-                private_var_defs: Some(&*private_vars),
+                private_var_defs: Some(private_var_defs),
                 game_dir: None,
                 position: Some(pos_ref),
             };
-            build_instruction_arg(node.code, &node.raw_arg, &mut eval_ctx, opts.debug_mode)
+            build_instruction_arg(
+                node.code,
+                node.raw_arg(raw_arg_buf),
+                &mut eval_ctx,
+                opts.debug_mode,
+            )
         };
         match built {
             Ok(arg) => {
@@ -1856,6 +1991,7 @@ fn check_label_args(
             }
         }
     }
+    fl.compact_raw_arg_buf();
     use_call_form
 }
 
@@ -2192,11 +2328,6 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             } else {
                                 top.in_else_or_catch = true;
                                 top.branches.push(idx);
-                                if let Some(open_node) =
-                                    fl.lines[top.open_idx].as_instruction_mut()
-                                {
-                                    open_node.set_jump_to_line(Some(idx));
-                                }
                             }
                         } else {
                             let msg = "対応するTRYC*のないCATCHです";
@@ -2214,9 +2345,6 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             for b in frame.branches {
                                 if let Some(bn) = fl.lines[b].as_instruction_mut() {
                                     bn.set_jump_to_end(Some(idx));
-                                    if bn.jump_to_line().is_none() {
-                                        bn.set_jump_to_line(Some(idx));
-                                    }
                                 }
                             }
                         } else {
@@ -2364,7 +2492,7 @@ fn set_jump_to_label(
 ) {
     let line_len = program.labels[label_id.0].lines.len();
     let method_ret_type = program.labels[label_id.0].method_return_type;
-    let goto_labels = &program.labels[label_id.0].goto_labels;
+    let goto_labels = program.labels[label_id.0].goto_labels();
     let goto_map = (!goto_labels.is_empty()).then(|| goto_labels.clone());
 
     for line_idx in 0..line_len {
@@ -2612,14 +2740,14 @@ fn compute_call_depth_and_warn(
     let mut queue: VecDeque<LabelId> = VecDeque::new();
     for label in &mut program.labels {
         if !label.is_error && !label.is_overloaded && (label.is_system || label.is_event) {
-            label.depth = Some(0);
+            label.set_depth(Some(0));
             label.is_called = true;
             queue.push_back(label.id);
         }
     }
 
     while let Some(caller_id) = queue.pop_front() {
-        let caller_depth = program.labels[caller_id.0].depth.unwrap_or(0);
+        let caller_depth = program.labels[caller_id.0].depth().unwrap_or(0);
         let mut outgoing: Vec<LabelId> = Vec::new();
         let mut user_call_names: Vec<String> = extra_user_calls
             .get(caller_id.0)
@@ -2653,8 +2781,8 @@ fn compute_call_depth_and_warn(
         for target_id in outgoing {
             let target = &mut program.labels[target_id.0];
             target.is_called = true;
-            if target.depth.is_none() {
-                target.depth = Some(caller_depth + 1);
+            if target.depth().is_none() {
+                target.set_depth(Some(caller_depth + 1));
                 queue.push_back(target_id);
             }
         }

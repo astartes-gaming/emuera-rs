@@ -286,7 +286,7 @@ pub(crate) fn exec_chara_or_array_instruction(
             }
         }
         ADDDEFCHARA => {
-            if env.state.current_frame().is_some_and(|frame| env.program.get_label(frame.top_label).name != "SYSTEM_TITLE") {
+            if env.state.current_frame().is_some_and(|frame| env.program.get_label(frame.top_label).name.as_ref() != "SYSTEM_TITLE") {
                 return Err(EmueraError::code("ADDDEFCHARA requires SYSTEM_TITLE"));
             }
             env.with_eval_ctx(pos, emuera_script::var_eval::add_default_chara);

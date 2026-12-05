@@ -49,6 +49,20 @@ pub enum ParsedLine {
     },
 }
 
+pub(crate) enum BorrowedParsedLine<'a> {
+    Null,
+    Label(ParsedLabel),
+    Sharp(&'a str),
+    Instruction {
+        code: FunctionCode,
+        raw_arg: &'a str,
+    },
+    Invalid {
+        raw: &'a str,
+        message: String,
+    },
+}
+
 fn lex_opts(config: &emuera_core::Config, idents: &IdentifierDictionary, debug_mode: bool) -> LexOptions {
     LexOptions {
         system_allow_full_space: config.system_allow_full_space,
@@ -244,6 +258,29 @@ pub(crate) fn parse_line_with_pos_ref(
     position: Option<PositionRef<'_>>,
     debug_mode: bool,
 ) -> ParsedLine {
+    match parse_line_borrowed(raw, config, idents, diag, position, debug_mode) {
+        BorrowedParsedLine::Null => ParsedLine::Null,
+        BorrowedParsedLine::Label(lbl) => ParsedLine::Label(lbl),
+        BorrowedParsedLine::Sharp(after_sharp) => ParsedLine::Sharp(after_sharp.to_owned()),
+        BorrowedParsedLine::Instruction { code, raw_arg } => ParsedLine::Instruction {
+            code,
+            raw_arg: raw_arg.to_owned(),
+        },
+        BorrowedParsedLine::Invalid { raw, message } => ParsedLine::Invalid {
+            raw: raw.to_owned(),
+            message,
+        },
+    }
+}
+
+pub(crate) fn parse_line_borrowed<'a>(
+    raw: &'a str,
+    config: &emuera_core::Config,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    position: Option<PositionRef<'_>>,
+    debug_mode: bool,
+) -> BorrowedParsedLine<'a> {
     let mut line = raw.trim_start_matches([' ', '\t']);
     while let Some(rest) = line.strip_prefix('　') {
         if !config.system_allow_full_space {
@@ -262,30 +299,29 @@ pub(crate) fn parse_line_with_pos_ref(
     }
 
     match line.chars().next().unwrap_or('\0') {
-        '\0' | '\n' | ';' => return ParsedLine::Null,
+        '\0' | '\n' | ';' => return BorrowedParsedLine::Null,
         '@' | '$' => {
             return match parse_label_line(line, config, idents, debug_mode) {
-                Ok(lbl) => ParsedLine::Label(lbl),
-                Err(e) => ParsedLine::Invalid {
-                    raw: raw.to_string(),
+                Ok(lbl) => BorrowedParsedLine::Label(lbl),
+                Err(e) => BorrowedParsedLine::Invalid {
+                    raw,
                     message: e.to_string(),
                 },
             };
         }
         '#' => {
-            return ParsedLine::Sharp(line[1..].to_owned());
+            return BorrowedParsedLine::Sharp(&line[1..]);
         }
         '+' | '-' => {
-            let rest = line.to_owned();
-            if rest.starts_with("++") || rest.starts_with("--") {
-                return ParsedLine::Instruction {
+            if line.starts_with("++") || line.starts_with("--") {
+                return BorrowedParsedLine::Instruction {
                     code: FunctionCode::Set,
-                    raw_arg: rest,
+                    raw_arg: line,
                 };
             }
-            return ParsedLine::Invalid {
-                raw: raw.to_string(),
-                message: format!("解釈できない行です: {}", rest.trim()),
+            return BorrowedParsedLine::Invalid {
+                raw,
+                message: format!("解釈できない行です: {}", line.trim()),
             };
         }
         _ => {}
@@ -300,9 +336,9 @@ pub(crate) fn parse_line_with_pos_ref(
     let (cmd, rest) = line.split_at(end);
     let sep = rest.chars().next().unwrap_or('\0');
     if cmd.is_empty() || (sep == '　' && !config.system_allow_full_space) {
-        return ParsedLine::Instruction {
+        return BorrowedParsedLine::Instruction {
             code: FunctionCode::Set,
-            raw_arg: line.to_owned(),
+            raw_arg: line,
         };
     }
 
@@ -323,12 +359,14 @@ pub(crate) fn parse_line_with_pos_ref(
             '\0' | '\n' => "",
             ' ' | '\t' | '　' => &rest[sep.len_utf8()..],
             ';' => rest,
-            _ => return ParsedLine::Invalid {
-                raw: raw.to_owned(),
-                message: format!("命令{cmd}の後の文字\"{sep}\"が解釈できません"),
-            },
+            _ => {
+                return BorrowedParsedLine::Invalid {
+                    raw,
+                    message: format!("命令{cmd}の後の文字\"{sep}\"が解釈できません"),
+                };
+            }
         };
-        return ParsedLine::Instruction { code, raw_arg: raw_arg.to_owned() };
+        return BorrowedParsedLine::Instruction { code, raw_arg };
     }
 
     let code = if idents.get_builtin_method(cmd).is_some()
@@ -338,9 +376,9 @@ pub(crate) fn parse_line_with_pos_ref(
     } else {
         FunctionCode::Set
     };
-    ParsedLine::Instruction {
+    BorrowedParsedLine::Instruction {
         code,
-        raw_arg: line.to_owned(),
+        raw_arg: line,
     }
 }
 

@@ -51,7 +51,7 @@ pub use parser::{
 };
 pub use program::{
     EventLabelBucket, FunctionLabel, GotoLabelData, InstructionExtra, InstructionNode,
-    InvalidLineData, LabelId, LazyArg, LineId, LineKind, LogicalLine, Program,
+    InvalidLineData, LabelCold, LabelId, LazyArg, LineId, LineKind, LogicalLine, Program,
 };
 pub use value::{
     ColorMatrix, ConsoleQuery, EvalContext, EvalEnv, EvalEnvRef, GraphicsCall,

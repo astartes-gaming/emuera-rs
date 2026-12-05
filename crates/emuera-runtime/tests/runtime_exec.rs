@@ -2297,3 +2297,61 @@ fn string_assignment_keeps_leading_fullwidth_space() {
     );
     quit(&mut process);
 }
+
+#[test]
+fn tryc_goto_form_and_tryc_call_reach_catch_when_missing() {
+    let (_root, _saves, mut process) = fixture(
+        r#"
+@SYSTEM_TITLE
+CALL TEST_TRYC_FLOW
+QUIT
+
+@TEST_TRYC_FLOW
+TRYCGOTO TARGET_OK
+CATCH
+    THROW unexpected catch 0
+ENDCATCH
+$TARGET_OK
+FLAG:0 = 1
+
+TRYCGOTO NO_SUCH_LBL
+    THROW unexpected fallthrough 1
+CATCH
+    FLAG:1 = 1
+ENDCATCH
+
+TRYCGOTOFORM %"FORM_OK"%
+CATCH
+    THROW unexpected catch 2
+ENDCATCH
+$FORM_OK
+FLAG:2 = 1
+
+TRYCGOTOFORM %"NO_SUCH_" + TOSTR(1)%
+    THROW unexpected fallthrough 3
+CATCH
+    FLAG:3 = 1
+ENDCATCH
+
+TRYCCALL MISSING_SUB
+    THROW unexpected fallthrough 4
+CATCH
+    FLAG:4 = 1
+ENDCATCH
+
+TRYCCALL EXISTING_SUB
+CATCH
+    THROW unexpected catch 5
+ENDCATCH
+RETURN
+
+@EXISTING_SUB
+FLAG:5 = 1
+RETURN
+"#,
+        "",
+        false,
+    );
+    quit(&mut process);
+    assert_eq!(flags(&process, 6), [1, 1, 1, 1, 1, 1]);
+}

@@ -610,6 +610,20 @@ impl FunctionCode {
         )
     }
 
+    pub const fn uses_jump_label(self) -> bool {
+        matches!(
+            self,
+            Self::CALL
+                | Self::JUMP
+                | Self::TRYCALL
+                | Self::TRYJUMP
+                | Self::TRYCCALL
+                | Self::TRYCJUMP
+                | Self::CALLF
+                | Self::FUNC
+        )
+    }
+
     pub fn is_block_opener(self) -> bool {
         matches!(
             self,
