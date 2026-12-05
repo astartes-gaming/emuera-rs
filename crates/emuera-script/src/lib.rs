@@ -40,7 +40,7 @@ pub use header::{HeaderFileLoader, HeaderLoadResult};
 pub use ident::{
     DefinedNameType, IdentifierDictionary, ResolvedVariable, UserMethodParam, UserMethodSignature,
 };
-pub use instruction::{ArgKind, FunctionCode, InstructionFlags, InstructionMeta};
+pub use instruction::{ArgKind, FunctionCode, InstructionFlags, InstructionMeta, PrintKind, PrintProps};
 pub use methods::runtime_bridge::{format_chara_brief, format_chara_profile};
 pub use methods::id::{BUILTIN_METHODS, BuiltinMethodId, BuiltinMethodMeta};
 pub use parser::{
@@ -58,4 +58,4 @@ pub use value::{
     HeadlessConsoleQuery, SpriteSizeLookup, UserCallArg,
     UserMethodInvoker, Value, ValueType, VarsRef,
 };
-pub use var_eval::{set_var_int_at, set_var_str_at};
+pub use var_eval::{set_var_int_at, set_var_str_at, VarIndices, VarLengths};

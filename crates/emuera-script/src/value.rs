@@ -535,7 +535,7 @@ pub trait UserMethodInvoker {
         &self,
         name: &str,
         env: &EvalEnvRef<'_>,
-    ) -> Result<Vec<usize>, EmueraError>;
+    ) -> Result<crate::VarLengths, EmueraError>;
 
     /// `CHKDATA(slot)`.
     fn chk_data(&mut self, _slot: i64, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
@@ -637,7 +637,7 @@ pub struct EvalContext<'a> {
     pub diag: &'a mut DiagnosticSink,
     pub console: &'a mut dyn ConsoleQuery,
     pub user_methods: Option<&'a mut dyn UserMethodInvoker>,
-    pub current_function_key: Option<String>,
+    pub current_function_key: Option<&'a str>,
     pub private_var_defs: Option<&'a crate::program::PrivateVarDefs>,
     pub game_dir: Option<&'a Path>,
     pub position: Option<PositionRef<'a>>,

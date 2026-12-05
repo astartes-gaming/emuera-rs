@@ -25,6 +25,7 @@ use emuera_data::{
     ConstantData, GameBase, UserDefCharaArray, UserDefScope, UserDefinedVarDef, UserDefinedVarStorage,
     VariableCode, VariableData,
 };
+use emuera_script::VarLengths;
 use emuera_script::var_eval::{get_var_int, get_var_value, plus_var_int, set_var_int, set_var_str};
 use emuera_script::{
     CallArgValue, ConvertedCallArgs, EvalContext, EvalEnv, EvalEnvRef, Expr, ErbLoader,
@@ -741,12 +742,11 @@ impl ExecEnv<'_> {
     ) -> R {
         // Private `#DIM` definitions belong to the label currently executing (for event frames the
         // current label differs from the first one).
-        let (current_function_key, def_label) = self
-            .state
-            .current_frame()
-            .map_or((None, None), |fr| {
-                (Some(fr.local_key.clone()), Some(fr.current_label))
-            });
+        let def_label = self.state.current_frame().map(|fr| {
+            debug_assert_eq!(self.program.get_label(fr.current_label).key.as_ref(), fr.local_key.as_str());
+            fr.current_label
+        });
+        let current_function_key = def_label.map(|id| self.program.get_label(id).key.as_ref());
         let private_var_defs = def_label.map(|id| self.program.get_label(id).private_vars());
         let save_base = self.save_dir.unwrap_or(self.game_dir);
         let llm_queries = self.idents.llm_enabled().then(|| {
@@ -1343,8 +1343,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         args: &[Option<UserCallArg>],
         env: &mut EvalEnv<'_>,
     ) -> Result<Value, EmueraError> {
-        let pos = env.position.map(PositionRef::to_owned);
-        let pos_ref = pos.as_ref().map(ScriptPosition::as_ref);
+        let pos_ref = env.position;
         if self.state.method_stack >= MAX_METHOD_STACK {
             return Err(err_at(
                 "関数の呼び出しスタックが溢れました(無限に再帰呼び出しされていませんか？)",
@@ -1496,7 +1495,7 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         &self,
         name: &str,
         env: &EvalEnvRef<'_>,
-    ) -> Result<Vec<usize>, EmueraError> {
+    ) -> Result<VarLengths, EmueraError> {
         let pos = env.position;
         let (frame, label_id, index, key, def) = private_ctx(self.state, self.program, env.idents, name)
             .map_err(|e| attach_pos(e, pos))?;
@@ -1511,9 +1510,9 @@ impl UserMethodInvoker for RuntimeMethodInvoker<'_> {
         if def.scope == UserDefScope::PrivateDynamic
             && let Some(slot) = frame.privates.get(index)
         {
-            return Ok(slot.lengths.clone());
+            return Ok(VarLengths::from_slice(&slot.lengths));
         }
-        Ok(def.lengths.clone())
+        Ok(VarLengths::from_slice(&def.lengths))
     }
 
     fn chk_data(&mut self, slot: i64, env: &mut EvalEnv<'_>) -> Result<i64, EmueraError> {
@@ -4825,7 +4824,7 @@ fn ref_lengths(
     constant: &ConstantData,
     state: &ProcessState,
     program: &Program,
-) -> Result<Vec<usize>, EmueraError> {
+) -> Result<VarLengths, EmueraError> {
     match target {
         ResolvedRefTarget::Builtin { code, .. } => {
             let code = *code;
@@ -4837,45 +4836,45 @@ fn ref_lengths(
                     } else {
                         constant.character_str_array_2d_length[s]
                     };
-                    vec![a, b]
+                    VarLengths::from_2(a, b)
                 } else if code.is_array_1d() {
-                    vec![if code.is_int() {
+                    VarLengths::from_1(if code.is_int() {
                         constant.character_int_array_length[s]
                     } else {
                         constant.character_str_array_length[s]
-                    }]
+                    })
                 } else {
-                    Vec::new()
+                    VarLengths::from_slice(&[])
                 }
             } else if code.is_array_3d() {
                 if code.is_int() {
                     let a = &vars.data_integer_array_3d[s];
-                    vec![a.d0, a.d1, a.d2]
+                    VarLengths::from_3(a.d0, a.d1, a.d2)
                 } else {
                     let a = &vars.data_string_array_3d[s];
-                    vec![a.d0, a.d1, a.d2]
+                    VarLengths::from_3(a.d0, a.d1, a.d2)
                 }
             } else if code.is_array_2d() {
                 if code.is_int() {
                     let a = &vars.data_integer_array_2d[s];
-                    vec![a.d0, a.d1]
+                    VarLengths::from_2(a.d0, a.d1)
                 } else {
                     let a = &vars.data_string_array_2d[s];
-                    vec![a.d0, a.d1]
+                    VarLengths::from_2(a.d0, a.d1)
                 }
             } else if code.is_array_1d() {
-                vec![if code.is_int() {
+                VarLengths::from_1(if code.is_int() {
                     vars.data_integer_array[s].len()
                 } else {
                     vars.data_string_array[s].len()
-                }]
+                })
             } else {
-                Vec::new()
+                VarLengths::from_slice(&[])
             })
         }
         ResolvedRefTarget::Local { code, key } => {
-            let k = (*code, key.clone());
-            Ok(vec![if code.is_int() {
+            let k = (*code, key.as_str());
+            Ok(VarLengths::from_1(if code.is_int() {
                 vars.local_ints
                     .get(&k)
                     .map_or(constant.variable_int_array_length[code.slot_index()], Vec::len)
@@ -4883,27 +4882,27 @@ fn ref_lengths(
                 vars.local_strs
                     .get(&k)
                     .map_or(constant.variable_str_array_length[code.slot_index()], Vec::len)
-            }])
+            }))
         }
         ResolvedRefTarget::UserGlobal { name } => vars
             .user_def_defs
             .iter()
             .find(|d| &d.name == name)
-            .map(|d| d.lengths.clone())
+            .map(|d| VarLengths::from_slice(&d.lengths))
             .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}"))),
         ResolvedRefTarget::UserChara { slot, .. } => vars
             .user_def_chara_defs
             .get(*slot)
-            .map(|d| d.lengths.clone())
+            .map(|d| VarLengths::from_slice(&d.lengths))
             .ok_or_else(|| EmueraError::exe("未登録キャラ変数")),
         ResolvedRefTarget::StaticPrivate { label, name } => {
             let (index, _, def) = program.get_label(*label).private_vars().get_full(name).ok_or_else(|| {
                 EmueraError::code(format!("プライベート変数{name}の定義が見つかりません"))
             })?;
-            Ok(state.static_privates.get(*label, index).map_or_else(|| def.lengths.clone(), |slot| slot.lengths.clone()))
+            Ok(state.static_privates.get(*label, index).map_or_else(|| VarLengths::from_slice(&def.lengths), |slot| VarLengths::from_slice(&slot.lengths)))
         }
         ResolvedRefTarget::UserPrivate { frame_depth, name } => frame_private(state, program, *frame_depth, name)
-            .map(|s| s.lengths.clone())
+            .map(|s| VarLengths::from_slice(&s.lengths))
             .ok_or_else(|| EmueraError::code(format!("参照先の変数{name}は既に解放されています"))),
     }
 }

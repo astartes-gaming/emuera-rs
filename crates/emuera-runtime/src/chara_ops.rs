@@ -7,6 +7,7 @@ use emuera_core::EmueraError;
 use emuera_data::{CsvNameTable, VariableCode};
 use emuera_script::var_eval::{get_var_int_at, get_var_str_at, var_lengths};
 use emuera_script::{
+    VarLengths,
     eval_expr, eval_int, eval_str, set_var_int_at, set_var_str_at, Expr, FunctionCode,
     InstructionArg, ResolvedVariable, SortOrder, Value, ValueType, VarTarget, VariableRef,
 };
@@ -67,15 +68,15 @@ impl Operand {
         Ok(Self { var, indices, private })
     }
 
-    pub(crate) fn lengths(&self, env: &mut ExecEnv<'_>) -> Result<Vec<usize>, EmueraError> {
+    pub(crate) fn lengths(&self, env: &mut ExecEnv<'_>) -> Result<VarLengths, EmueraError> {
         match &self.private {
             Some(ResolvedRefTarget::StaticPrivate { label, name }) => {
-                Ok(env.ensure_static_private_slot(*label, name)?.lengths.clone())
+                Ok(VarLengths::from_slice(&env.ensure_static_private_slot(*label, name)?.lengths))
             }
-            Some(ResolvedRefTarget::UserPrivate { frame_depth, name }) => Ok(env
+            Some(ResolvedRefTarget::UserPrivate { frame_depth, name }) => Ok(VarLengths::from_slice(&env
                 .get_private_slot(*frame_depth, name)
                 .ok_or_else(missing_private)?
-                .lengths.clone()),
+                .lengths)),
             _ => env.with_eval_ctx(position(env), |ctx| var_lengths(&self.var, ctx)),
         }
     }
@@ -549,7 +550,7 @@ fn array(env: &mut ExecEnv<'_>, arg: &InstructionArg) -> Result<(), EmueraError>
             if a.is_empty() || a.len() != b.len() || src.var.is_chara || dst.var.is_chara || src.var.value_type != dst.var.value_type {
                 return Err(EmueraError::code("ARRAYCOPY requires compatible non-character arrays"));
             }
-            let overlap: Vec<_> = a.iter().zip(b).map(|(a, b)| (*a).min(b)).collect();
+            let overlap: Vec<_> = a.iter().zip(b.iter()).map(|(&a, &b)| a.min(b)).collect();
             let mut values = Vec::new();
             for_each_index(&overlap, |idx| {
                 values.push(src.read_at(env, idx)?);

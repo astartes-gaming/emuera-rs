@@ -32,18 +32,117 @@ pub enum CsvIntField {
     Juel,
 }
 
-pub fn eval_var_indices(var: &VariableRef, ctx: &mut EvalContext<'_>) -> Result<Vec<i64>, EmueraError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarIndices {
+    Inline { data: [i64; 4], len: u8 },
+    Heap(Vec<i64>),
+}
+
+impl VarIndices {
+    pub fn to_vec(&self) -> Vec<i64> {
+        self.as_ref().to_vec()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarLengths {
+    Inline { data: [usize; 3], len: u8 },
+    Heap(Vec<usize>),
+}
+
+impl VarLengths {
+    pub const fn from_1(a: usize) -> Self {
+        Self::Inline { data: [a, 0, 0], len: 1 }
+    }
+
+    pub const fn from_2(a: usize, b: usize) -> Self {
+        Self::Inline { data: [a, b, 0], len: 2 }
+    }
+
+    pub const fn from_3(a: usize, b: usize, c: usize) -> Self {
+        Self::Inline { data: [a, b, c], len: 3 }
+    }
+
+    pub fn from_slice(s: &[usize]) -> Self {
+        match *s {
+            [] => Self::Inline { data: [0; 3], len: 0 },
+            [a] => Self::from_1(a),
+            [a, b] => Self::from_2(a, b),
+            [a, b, c] => Self::from_3(a, b, c),
+            _ => Self::Heap(s.to_vec()),
+        }
+    }
+}
+
+impl From<&[usize]> for VarLengths {
+    fn from(s: &[usize]) -> Self {
+        Self::from_slice(s)
+    }
+}
+
+impl From<Vec<usize>> for VarLengths {
+    fn from(lengths: Vec<usize>) -> Self {
+        if lengths.len() <= 3 {
+            Self::from_slice(&lengths)
+        } else {
+            Self::Heap(lengths)
+        }
+    }
+}
+
+impl std::ops::Deref for VarIndices {
+    type Target = [i64];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { data, len } => &data[..usize::from(*len)],
+            Self::Heap(values) => values,
+        }
+    }
+}
+
+impl AsRef<[i64]> for VarIndices {
+    fn as_ref(&self) -> &[i64] {
+        self
+    }
+}
+
+impl std::ops::Deref for VarLengths {
+    type Target = [usize];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { data, len } => &data[..usize::from(*len)],
+            Self::Heap(values) => values,
+        }
+    }
+}
+
+impl AsRef<[usize]> for VarLengths {
+    fn as_ref(&self) -> &[usize] {
+        self
+    }
+}
+
+pub fn eval_var_indices(var: &VariableRef, ctx: &mut EvalContext<'_>) -> Result<VarIndices, EmueraError> {
     if var.is_no_arg {
         return Err(EmueraError::code(format!(
             "変数{}に必要な引数が不足しています",
             var.name()
         )));
     }
+    if var.args.len() <= 4 {
+        let mut data = [0; 4];
+        for (slot, arg) in data.iter_mut().zip(&var.args) {
+            *slot = eval_int(arg, ctx)?;
+        }
+        return Ok(VarIndices::Inline { data, len: var.args.len() as u8 });
+    }
     let mut indices = Vec::with_capacity(var.args.len());
     for arg in &var.args {
         indices.push(eval_int(arg, ctx)?);
     }
-    Ok(indices)
+    Ok(VarIndices::Heap(indices))
 }
 
 pub fn check_single_index(
@@ -82,23 +181,23 @@ pub fn check_single_index(
     Ok(())
 }
 
-pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize>, EmueraError> {
+pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<VarLengths, EmueraError> {
     match &var.target {
         VarTarget::Builtin(code) => builtin_var_lengths(*code, ctx),
         VarTarget::Local { code, sub_key } => {
-            if let Ok(key) = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key) {
+            if let Ok(key) = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key) {
                 if code.is_int() {
                     if let Some(v) = ctx.vars.local_ints.get(&key) {
-                        return Ok(vec![v.len()]);
+                        return Ok(VarLengths::from_1(v.len()));
                     }
                 } else if let Some(v) = ctx.vars.local_strs.get(&key) {
-                    return Ok(vec![v.len()]);
+                    return Ok(VarLengths::from_1(v.len()));
                 }
             }
             if code.is_int() {
-                Ok(vec![ctx.constant.variable_int_array_length[code.slot_index()]])
+                Ok(VarLengths::from_1(ctx.constant.variable_int_array_length[code.slot_index()]))
             } else {
-                Ok(vec![ctx.constant.variable_str_array_length[code.slot_index()]])
+                Ok(VarLengths::from_1(ctx.constant.variable_str_array_length[code.slot_index()]))
             }
         }
         VarTarget::UserGlobal(name) => {
@@ -108,7 +207,7 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
                 .iter()
                 .find(|d| d.name == name.as_ref())
                 .ok_or_else(|| EmueraError::exe(format!("未登録変数: {name}")))?;
-            Ok(def.lengths.clone())
+            Ok(VarLengths::from_slice(&def.lengths))
         }
         VarTarget::UserChara { slot, .. } => {
             let def = ctx
@@ -116,14 +215,14 @@ pub fn var_lengths(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<Vec<usize
                 .user_def_chara_defs
                 .get(*slot as usize)
                 .ok_or_else(|| EmueraError::exe("未登録キャラ変数"))?;
-            Ok(def.lengths.clone())
+            Ok(VarLengths::from_slice(&def.lengths))
         }
         VarTarget::UserPrivate(name) => {
             let (invoker, env) = ctx.split_user_ref();
             if let Some(invoker) = invoker {
                 invoker.private_var_lengths(name, &env)
             } else if let Some(def) = find_private_def(name, ctx) {
-                Ok(def.lengths.clone())
+                Ok(VarLengths::from_slice(&def.lengths))
             } else {
                 Err(EmueraError::NotImpl {
                     message: format!("プライベート変数{name}はこのコンテキストでは参照できません"),
@@ -144,9 +243,9 @@ pub fn var_last_length(var: &VariableRef, ctx: &EvalContext<'_>) -> Result<usize
 pub fn builtin_var_lengths(
     code: VariableCode,
     ctx: &EvalContext<'_>,
-) -> Result<Vec<usize>, EmueraError> {
+) -> Result<VarLengths, EmueraError> {
     if let Some(table) = CsvNameTable::from_var_code(code) {
-        return Ok(vec![ctx.constant.csv_name_list(table).len()]);
+        return Ok(VarLengths::from_1(ctx.constant.csv_name_list(table).len()));
     }
     if code.is_calc() {
         return Err(EmueraError::code(format!(
@@ -161,7 +260,7 @@ pub fn builtin_var_lengths(
             } else {
                 ctx.constant.character_str_array_2d_length[code.slot_index()]
             };
-            return Ok(vec![d0, d1]);
+            return Ok(VarLengths::from_2(d0, d1));
         }
         if code.is_array_1d() {
             let d0 = if code.is_int() {
@@ -169,7 +268,7 @@ pub fn builtin_var_lengths(
             } else {
                 ctx.constant.character_str_array_length[code.slot_index()]
             };
-            return Ok(vec![d0]);
+            return Ok(VarLengths::from_1(d0));
         }
         return Err(EmueraError::code(format!(
             "非配列型のキャラ変数{}の長さを取得しようとしました",
@@ -182,7 +281,7 @@ pub fn builtin_var_lengths(
         } else {
             ctx.constant.variable_str_array_3d_length[code.slot_index()]
         };
-        return Ok(vec![d0, d1, d2]);
+        return Ok(VarLengths::from_3(d0, d1, d2));
     }
     if code.is_array_2d() {
         let (d0, d1) = if code.is_int() {
@@ -190,7 +289,7 @@ pub fn builtin_var_lengths(
         } else {
             ctx.constant.variable_str_array_2d_length[code.slot_index()]
         };
-        return Ok(vec![d0, d1]);
+        return Ok(VarLengths::from_2(d0, d1));
     }
     if code.is_array_1d() {
         let d0 = if code.is_int() {
@@ -198,7 +297,7 @@ pub fn builtin_var_lengths(
         } else {
             ctx.constant.variable_str_array_length[code.slot_index()]
         };
-        return Ok(vec![d0]);
+        return Ok(VarLengths::from_1(d0));
     }
     Err(EmueraError::code(format!(
         "配列型でない変数{}の長さを取得しようとしました",
@@ -265,7 +364,7 @@ pub fn get_var_int_at(
     match &var.target {
         VarTarget::Builtin(code) => get_builtin_int(*code, indices, ctx),
         VarTarget::Local { code, sub_key } => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let row = ctx.vars.local_ints.get(&key);
             let len = row.map_or_else(
                 || ctx.constant.variable_int_array_length[code.slot_index()],
@@ -355,7 +454,7 @@ pub fn get_var_str_at(
     match &var.target {
         VarTarget::Builtin(code) => get_builtin_str(*code, indices, ctx),
         VarTarget::Local { code, sub_key } => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let row = ctx.vars.local_strs.get(&key);
             let len = row.map_or_else(
                 || ctx.constant.variable_str_array_length[code.slot_index()],
@@ -461,7 +560,7 @@ pub fn set_var_int_at(
     match &var.target {
         VarTarget::Builtin(code) => set_builtin_int(*code, value, indices, ctx),
         VarTarget::Local { code, sub_key } => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let default_len = ctx.constant.variable_int_array_length[code.slot_index()];
             let local_ints = &mut ctx.vars.as_mut()?.local_ints;
             set_local(local_ints, &key, default_len, 0i64, indices[0], var.name(), value)?;
@@ -560,7 +659,7 @@ pub fn plus_var_int(
     match &var.target {
         VarTarget::Builtin(code) => set_builtin_int(*code, next, &indices, ctx)?,
         VarTarget::Local { code, sub_key } => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let default_len = ctx.constant.variable_int_array_length[code.slot_index()];
             let local_ints = &mut ctx.vars.as_mut()?.local_ints;
             set_local(local_ints, &key, default_len, 0i64, indices[0], var.name(), next)?;
@@ -636,7 +735,7 @@ pub fn set_var_str_at(
     match &var.target {
         VarTarget::Builtin(code) => set_builtin_str(*code, value, indices, ctx),
         VarTarget::Local { code, sub_key } => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let default_len = ctx.constant.variable_str_array_length[code.slot_index()];
             let local_strs = &mut ctx.vars.as_mut()?.local_strs;
             set_local(local_strs, &key, default_len, None, indices[0], var.name(), Some(value))?;
@@ -735,12 +834,12 @@ fn set_local<T: Clone>(
 fn resolve_local_key<'k>(
     code: VariableCode,
     sub_key: Option<&'k str>,
-    current_function_key: &'k Option<String>,
+    current_function_key: Option<&'k str>,
 ) -> Result<(VariableCode, &'k str), EmueraError> {
     let key = match sub_key {
         Some(k) if !k.is_empty() => k,
         _ => match current_function_key {
-            Some(f) => f.as_str(),
+            Some(f) => f,
             None => {
                 return Err(EmueraError::code(format!(
                     "実行中の関数が存在しないため{}を取得又は変更できませんでした",
@@ -1425,7 +1524,7 @@ pub fn int_row_slice<'a>(var: &VariableRef, prefix: &[i64], ctx: &'a EvalContext
             }
         }
         VarTarget::Local { code, sub_key } if prefix.is_empty() => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key).ok()?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key).ok()?;
             ctx.vars.local_ints.get(&key).map(Vec::as_slice)
         }
         VarTarget::UserGlobal(name) if prefix.is_empty() => match ctx.vars.user_def_storage.get(name.as_ref())? {
@@ -1485,13 +1584,13 @@ pub fn fill_var_row(
             }
         }
         (VarTarget::Local { code, sub_key }, Value::Int(n)) if prefix.is_empty() => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let len = local_int_len(*code, &key, ctx);
             let row = ctx.vars.as_mut()?.local_ints.get_or_insert_with(&key, || vec![0i64; len]);
             fill(row, start, end, *n)
         }
         (VarTarget::Local { code, sub_key }, Value::Str(s)) if prefix.is_empty() => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let len = local_str_len(*code, &key, ctx);
             let row = ctx.vars.as_mut()?.local_strs.get_or_insert_with(&key, || vec![None; len]);
             fill(row, start, end, Some(s.clone()))
@@ -1653,7 +1752,7 @@ fn permute_var_first_dim(
     ctx: &mut EvalContext<'_>,
 ) -> Result<(), EmueraError> {
     let lens = var_lengths(var, ctx)?;
-    match (&var.target, lens.as_slice()) {
+    match (&var.target, lens.as_ref()) {
         (VarTarget::Builtin(code), [_d0]) => {
             let vars = ctx.vars.as_mut()?;
             if code.is_int() {
@@ -1708,7 +1807,7 @@ fn permute_var_first_dim(
             }
         }
         (VarTarget::Local { code, sub_key }, [_d0]) => {
-            let key = resolve_local_key(*code, sub_key.as_deref(), &ctx.current_function_key)?;
+            let key = resolve_local_key(*code, sub_key.as_deref(), ctx.current_function_key)?;
             let vars = ctx.vars.as_mut()?;
             if code.is_int() {
                 if let Some(arr) = vars.local_ints.get_mut(&key) {

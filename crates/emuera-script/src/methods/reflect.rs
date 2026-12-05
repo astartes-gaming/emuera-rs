@@ -327,7 +327,7 @@ fn var_set_ex(
         return Err(EmueraError::code(format!("読み取り専用の変数{}に代入しようとしました", var.name())));
     }
     let lengths = var_lengths(var, ctx)?;
-    let explicit = if var.is_no_arg { Vec::new() } else { eval_var_indices(var, ctx)? };
+    let explicit = if var.is_no_arg { crate::VarIndices::Inline { data: [0; 4], len: 0 } } else { eval_var_indices(var, ctx)? };
     let dims = lengths.len().max(1);
     let chara_prefix = usize::from(var.is_chara);
     // Explicit indices beyond the character index fix leading dimensions; the last one is the fill range.
@@ -497,10 +497,10 @@ pub fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> Result<V
                         unreachable!("checked")
                     };
                     set_var_int(gvar, groups as i64, ctx)?;
-                    let base = if mvar.is_no_arg { Vec::new() } else { eval_var_indices(mvar, ctx)? };
+                    let base = if mvar.is_no_arg { crate::VarIndices::Inline { data: [0; 4], len: 0 } } else { eval_var_indices(mvar, ctx)? };
                     let len = var_lengths(mvar, ctx)?.last().copied().unwrap_or(0);
                     for (i, s) in flat().into_iter().enumerate().take(len) {
-                        let mut idx = base.clone();
+                        let mut idx = base.to_vec();
                         if let Some(last) = idx.last_mut() {
                             *last = i as i64;
                         } else {

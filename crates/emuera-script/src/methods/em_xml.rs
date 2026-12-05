@@ -106,7 +106,7 @@ pub(super) fn eval(id: M, args: &[Option<Expr>], ctx: &mut EvalContext<'_>) -> R
     let string_target = !by_name(id) && target.value_type() == ValueType::Str;
     let reference = if string_target && !getter {
         let Expr::Var(var) = target else { return Err(code("Expected a writable XML string variable")); };
-        Some((var, eval_var_indices(var, ctx)?))
+        Some((var, eval_var_indices(var, ctx)?.to_vec()))
     } else { None };
     let value = if let Some((var, indices)) = &reference {
         get_var_str_at(var, indices, ctx)?

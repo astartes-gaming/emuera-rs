@@ -779,7 +779,7 @@ impl UserMethodInvoker for GfxRecorder {
     ) -> Result<i64, EmueraError> {
         unreachable!()
     }
-    fn private_var_lengths(&self, _: &str, _: &EvalEnvRef<'_>) -> Result<Vec<usize>, EmueraError> {
+    fn private_var_lengths(&self, _: &str, _: &EvalEnvRef<'_>) -> Result<emuera_script::VarLengths, EmueraError> {
         unreachable!()
     }
     fn call_graphics(

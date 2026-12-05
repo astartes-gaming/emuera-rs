@@ -441,7 +441,128 @@ pub struct InstructionMeta {
     pub arg_kind: ArgKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintKind {
+    Normal,
+    Plain,
+    Single,
+    ColumnRight,
+    ColumnLeft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintProps {
+    pub dynamic_form: bool,
+    pub kana: bool,
+    pub default_color: bool,
+    pub kind: PrintKind,
+    pub newline: bool,
+    pub wait: bool,
+}
+
 impl FunctionCode {
+
+    pub const fn print_props(self) -> Option<PrintProps> {
+        use FunctionCode::*;
+        let (dynamic_form, kana, default_color, kind, newline, wait) = match self {
+            PRINT | PRINTV | PRINTS | PRINTFORM => {
+                (false, false, false, PrintKind::Normal, false, false)
+            }
+            PRINTL | PRINTVL | PRINTSL | PRINTFORML => {
+                (false, false, false, PrintKind::Normal, true, false)
+            }
+            PRINTW | PRINTVW | PRINTSW | PRINTFORMW => {
+                (false, false, false, PrintKind::Normal, true, true)
+            }
+            PRINTFORMS => {
+                (true, false, false, PrintKind::Normal, false, false)
+            }
+            PRINTFORMSL => {
+                (true, false, false, PrintKind::Normal, true, false)
+            }
+            PRINTFORMSW => {
+                (true, false, false, PrintKind::Normal, true, true)
+            }
+            PRINTK | PRINTVK | PRINTSK | PRINTFORMK => {
+                (false, true, false, PrintKind::Normal, false, false)
+            }
+            PRINTKL | PRINTVKL | PRINTSKL | PRINTFORMKL => {
+                (false, true, false, PrintKind::Normal, true, false)
+            }
+            PRINTKW | PRINTVKW | PRINTSKW | PRINTFORMKW => {
+                (false, true, false, PrintKind::Normal, true, true)
+            }
+            PRINTFORMSK => {
+                (true, true, false, PrintKind::Normal, false, false)
+            }
+            PRINTFORMSKL => {
+                (true, true, false, PrintKind::Normal, true, false)
+            }
+            PRINTFORMSKW => {
+                (true, true, false, PrintKind::Normal, true, true)
+            }
+            PRINTD | PRINTVD | PRINTSD | PRINTFORMD => {
+                (false, false, true, PrintKind::Normal, false, false)
+            }
+            PRINTDL | PRINTVDL | PRINTSDL | PRINTFORMDL => {
+                (false, false, true, PrintKind::Normal, true, false)
+            }
+            PRINTDW | PRINTVDW | PRINTSDW | PRINTFORMDW => {
+                (false, false, true, PrintKind::Normal, true, true)
+            }
+            PRINTFORMSD => {
+                (true, false, true, PrintKind::Normal, false, false)
+            }
+            PRINTFORMSDL => {
+                (true, false, true, PrintKind::Normal, true, false)
+            }
+            PRINTFORMSDW => {
+                (true, false, true, PrintKind::Normal, true, true)
+            }
+            PRINTSINGLE | PRINTSINGLEV | PRINTSINGLES | PRINTSINGLEFORM => {
+                (false, false, false, PrintKind::Single, false, false)
+            }
+            PRINTSINGLEFORMS => {
+                (true, false, false, PrintKind::Single, false, false)
+            }
+            PRINTSINGLEK | PRINTSINGLEVK | PRINTSINGLESK | PRINTSINGLEFORMK => {
+                (false, true, false, PrintKind::Single, false, false)
+            }
+            PRINTSINGLEFORMSK => {
+                (true, true, false, PrintKind::Single, false, false)
+            }
+            PRINTSINGLED | PRINTSINGLEVD | PRINTSINGLESD | PRINTSINGLEFORMD => {
+                (false, false, true, PrintKind::Single, false, false)
+            }
+            PRINTSINGLEFORMSD => {
+                (true, false, true, PrintKind::Single, false, false)
+            }
+            PRINTC | PRINTFORMC => {
+                (false, false, false, PrintKind::ColumnRight, false, false)
+            }
+            PRINTLC | PRINTFORMLC => {
+                (false, false, false, PrintKind::ColumnLeft, false, false)
+            }
+            PRINTCK | PRINTFORMCK => {
+                (false, true, false, PrintKind::ColumnRight, false, false)
+            }
+            PRINTLCK | PRINTFORMLCK => {
+                (false, true, false, PrintKind::ColumnLeft, false, false)
+            }
+            PRINTCD | PRINTFORMCD => {
+                (false, false, true, PrintKind::ColumnRight, false, false)
+            }
+            PRINTLCD | PRINTFORMLCD => {
+                (false, false, true, PrintKind::ColumnLeft, false, false)
+            }
+            PRINTPLAIN | PRINTPLAINFORM => {
+                (false, false, false, PrintKind::Plain, false, false)
+            }
+            _ => return None,
+        };
+        Some(PrintProps { dynamic_form, kana, default_color, kind, newline, wait })
+    }
+
     pub(crate) const LLM_OPT_IN_CODES: [Self; 10] = [
         Self::LLM_CHAT,
         Self::LLM_STREAM,
@@ -1350,3 +1471,99 @@ pub fn instruction_meta(code: FunctionCode) -> InstructionMeta {
 }
 
 pub use crate::argument::DtColumnOption;
+
+#[cfg(test)]
+mod print_props_tests {
+    use super::*;
+
+    #[test]
+    fn print_props_match_legacy_dispatch() {
+        use FunctionCode::*;
+        let legacy_print_codes = [
+            PRINT, PRINTL, PRINTW, PRINTV, PRINTVL, PRINTVW, PRINTS, PRINTSL, PRINTSW, PRINTFORM,
+            PRINTFORML, PRINTFORMW, PRINTFORMS, PRINTFORMSL, PRINTFORMSW, PRINTK, PRINTKL, PRINTKW,
+            PRINTVK, PRINTVKL, PRINTVKW, PRINTSK, PRINTSKL, PRINTSKW, PRINTFORMK, PRINTFORMKL,
+            PRINTFORMKW, PRINTFORMSK, PRINTFORMSKL, PRINTFORMSKW, PRINTD, PRINTDL, PRINTDW, PRINTVD,
+            PRINTVDL, PRINTVDW, PRINTSD, PRINTSDL, PRINTSDW, PRINTFORMD, PRINTFORMDL, PRINTFORMDW,
+            PRINTFORMSD, PRINTFORMSDL, PRINTFORMSDW, PRINTSINGLE, PRINTSINGLEV, PRINTSINGLES,
+            PRINTSINGLEFORM, PRINTSINGLEFORMS, PRINTSINGLEK, PRINTSINGLEVK, PRINTSINGLESK,
+            PRINTSINGLEFORMK, PRINTSINGLEFORMSK, PRINTSINGLED, PRINTSINGLEVD, PRINTSINGLESD,
+            PRINTSINGLEFORMD, PRINTSINGLEFORMSD, PRINTC, PRINTLC, PRINTFORMC, PRINTFORMLC, PRINTCK,
+            PRINTLCK, PRINTFORMCK, PRINTFORMLCK, PRINTCD, PRINTLCD, PRINTFORMCD, PRINTFORMLCD,
+            PRINTPLAIN, PRINTPLAINFORM,
+        ];
+        let all_codes = [
+            Null, Set, Method, PRINT, PRINTL, PRINTW, PRINTV, PRINTVL, PRINTVW, PRINTS, PRINTSL,
+            PRINTSW, PRINTFORM, PRINTFORML, PRINTFORMW, PRINTFORMS, PRINTFORMSL, PRINTFORMSW,
+            PRINTK, PRINTKL, PRINTKW, PRINTVK, PRINTVKL, PRINTVKW, PRINTSK, PRINTSKL, PRINTSKW,
+            PRINTFORMK, PRINTFORMKL, PRINTFORMKW, PRINTFORMSK, PRINTFORMSKL, PRINTFORMSKW, PRINTD,
+            PRINTDL, PRINTDW, PRINTVD, PRINTVDL, PRINTVDW, PRINTSD, PRINTSDL, PRINTSDW, PRINTFORMD,
+            PRINTFORMDL, PRINTFORMDW, PRINTFORMSD, PRINTFORMSDL, PRINTFORMSDW, PRINTSINGLE,
+            PRINTSINGLEV, PRINTSINGLES, PRINTSINGLEFORM, PRINTSINGLEFORMS, PRINTSINGLEK,
+            PRINTSINGLEVK, PRINTSINGLESK, PRINTSINGLEFORMK, PRINTSINGLEFORMSK, PRINTSINGLED,
+            PRINTSINGLEVD, PRINTSINGLESD, PRINTSINGLEFORMD, PRINTSINGLEFORMSD, PRINTC, PRINTLC,
+            PRINTFORMC, PRINTFORMLC, PRINTCK, PRINTLCK, PRINTFORMCK, PRINTFORMLCK, PRINTCD,
+            PRINTLCD, PRINTFORMCD, PRINTFORMLCD, PRINTDATA, PRINTDATAL, PRINTDATAW, PRINTDATAK,
+            PRINTDATAKL, PRINTDATAKW, PRINTDATAD, PRINTDATADL, PRINTDATADW, PRINTBUTTON,
+            PRINTBUTTONC, PRINTBUTTONLC, PRINTPLAIN, PRINTPLAINFORM, PRINT_ABL, PRINT_TALENT,
+            PRINT_MARK, PRINT_EXP, PRINT_PALAM, PRINT_ITEM, PRINT_SHOPITEM, DRAWLINE, BAR, BARL,
+            TIMES, WAIT, INPUT, INPUTS, TINPUT, TINPUTS, TONEINPUT, TONEINPUTS, TWAIT, WAITANYKEY,
+            FORCEWAIT, ONEINPUT, ONEINPUTS, CLEARLINE, REUSELASTLINE, AWAIT, UPCHECK, CUPCHECK,
+            ADDCHARA, ADDSPCHARA, ADDDEFCHARA, ADDVOIDCHARA, DELCHARA, PUTFORM, QUIT, OUTPUTLOG,
+            BEGIN, SAVEGAME, LOADGAME, SAVEDATA, LOADDATA, DELDATA, SAVEGLOBAL, LOADGLOBAL,
+            RESETDATA, RESETGLOBAL, SIF, IF, ELSE, ELSEIF, ENDIF, SELECTCASE, CASE, CASEELSE,
+            ENDSELECT, REPEAT, REND, FOR, NEXT, WHILE, WEND, DO, LOOP, CONTINUE, BREAK, RETURN,
+            RETURNFORM, RETURNF, STRLEN, STRLENFORM, STRLENU, STRLENFORMU, SWAPCHARA, COPYCHARA,
+            ADDCOPYCHARA, SPLIT, SETCOLOR, SETCOLORBYNAME, RESETCOLOR, SETBGCOLOR, SETBGCOLORBYNAME,
+            RESETBGCOLOR, FONTBOLD, FONTITALIC, FONTREGULAR, SORTCHARA, FONTSTYLE, ALIGNMENT,
+            CUSTOMDRAWLINE, DRAWLINEFORM, CLEARTEXTBOX, SETFONT, SWAP, RANDOMIZE, DUMPRAND,
+            INITRAND, REDRAW, CALLTRAIN, STOPCALLTRAIN, DOTRAIN, DATA, DATAFORM, ENDDATA, DATALIST,
+            ENDLIST, STRDATA, SETBIT, CLEARBIT, INVERTBIT, DELALLCHARA, PICKUPCHARA, VARSET,
+            CVARSET, RESET_STAIN, FORCEKANA, SKIPDISP, NOSKIP, ENDNOSKIP, ARRAYSHIFT, ARRAYREMOVE,
+            ARRAYSORT, ARRAYCOPY, ARRAYSORTLOCALE, MATCHALL, JUMP, CALL, TRYJUMP, TRYCALL, JUMPFORM,
+            CALLFORM, TRYJUMPFORM, TRYCALLFORM, TRYCJUMP, TRYCCALL, TRYCJUMPFORM, TRYCCALLFORM,
+            CALLEVENT, CALLF, CALLFORMF, RESTART, QUIT_AND_RESTART, FORCE_QUIT,
+            FORCE_QUIT_AND_RESTART, FORCE_BEGIN, TRYCALLF, TRYCALLFORMF, VARI, VARS, UPDATECHECK,
+            CALLSHARP, PLAYSOUND, STOPSOUND, PLAYBGM, STOPBGM, SETSOUNDVOLUME, SETBGMVOLUME,
+            BITMAP_CACHE_ENABLE, GOTO, TRYGOTO, GOTOFORM, TRYGOTOFORM, TRYCGOTO, TRYCGOTOFORM,
+            CATCH, ENDCATCH, TRYCALLLIST, TRYJUMPLIST, TRYGOTOLIST, FUNC, ENDFUNC, DEBUGPRINT,
+            DEBUGPRINTL, DEBUGPRINTFORM, DEBUGPRINTFORML, DEBUGCLEAR, ASSERT, THROW, SAVEVAR,
+            LOADVAR, SAVECHARA, LOADCHARA, REF, REFBYNAME, HTML_PRINT, HTML_TAGSPLIT, PRINT_IMG,
+            PRINT_RECT, PRINT_SPACE, TOOLTIP_SETCOLOR, TOOLTIP_SETDELAY, TOOLTIP_SETDURATION,
+            INPUTMOUSEKEY, VARSIZE, GETTIME, POWER, PRINTCPERLINE, SAVENOS, ENCODETOUNI, LLM_CHAT,
+            LLM_STREAM, LLM_JSON, LLM_CANCEL, LLM_MEM_ADD, LLM_MEM_SEARCH, LLM_HISTORY_ADD,
+            LLM_HISTORY_CLEAR, LLM_HISTORY_POP, LLM_IMAGE, DT_COLUMN_OPTIONS, PRINTN, PRINTVN,
+            PRINTSN, PRINTFORMN, PRINTFORMSN, INPUTANY, BINPUT, BINPUTS, ONEBINPUT, ONEBINPUTS,
+            SKIPLOG, HTML_PRINT_ISLAND, HTML_PRINT_ISLAND_CLEAR, TOOLTIP_SETFONT,
+            TOOLTIP_SETFONTSIZE, TOOLTIP_CUSTOM, TOOLTIP_FORMAT, TOOLTIP_IMG, SETBGIMAGE,
+            REMOVEBGIMAGE, CLEARBGIMAGE,
+        ];
+        for code in all_codes {
+            let expected = legacy_print_codes.contains(&code).then(|| {
+                let name = code.canonical_name();
+                let style = name.trim_end_matches(['L', 'W']).chars().last();
+                let column = name.trim_end_matches(['K', 'D']);
+                let kind = if name.starts_with("PRINTPLAIN") {
+                    PrintKind::Plain
+                } else if name.starts_with("PRINTSINGLE") {
+                    PrintKind::Single
+                } else if column.ends_with("LC") {
+                    PrintKind::ColumnLeft
+                } else if column.ends_with('C') {
+                    PrintKind::ColumnRight
+                } else {
+                    PrintKind::Normal
+                };
+                PrintProps {
+                    dynamic_form: name.contains("FORMS"),
+                    kana: style == Some('K'),
+                    default_color: style == Some('D'),
+                    kind,
+                    newline: name.ends_with(['L', 'W']) && !name.starts_with("PRINTSINGLE"),
+                    wait: name.ends_with('W'),
+                }
+            });
+            assert_eq!(code.print_props(), expected, "{code:?}");
+        }
+    }
+}

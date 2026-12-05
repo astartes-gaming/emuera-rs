@@ -1,3 +1,4 @@
+use crate::VarLengths;
 use crate::ast::{Expr, VariableRef};
 use crate::eval::{eval_int, eval_str};
 use crate::ident::{IdentifierDictionary, ResolvedVariable};
@@ -323,7 +324,7 @@ pub fn eval(
     }
 }
 
-fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usize>, EmueraError> {
+fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<VarLengths, EmueraError> {
     if let Some(resolved) = ctx
         .idents
         .resolve_variable(var_name, None, ctx.private_var_defs)?
@@ -332,13 +333,13 @@ fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usiz
             ResolvedVariable::Builtin(code) => var_eval::builtin_var_lengths(code, ctx),
             ResolvedVariable::Local(code) => {
                 if code.is_int() {
-                    Ok(vec![ctx.constant.variable_int_array_length[code.slot_index()]])
+                    Ok(VarLengths::from_1(ctx.constant.variable_int_array_length[code.slot_index()]))
                 } else {
-                    Ok(vec![ctx.constant.variable_str_array_length[code.slot_index()]])
+                    Ok(VarLengths::from_1(ctx.constant.variable_str_array_length[code.slot_index()]))
                 }
             }
             ResolvedVariable::UserGlobal(def) | ResolvedVariable::UserChara { def, .. } => {
-                Ok(def.lengths)
+                Ok(def.lengths.into())
             }
             // A `#DIM(S) REF x, 0` parameter is declared with placeholder sizes; the bound
             // array's real lengths live in the invoker's frame.
@@ -346,7 +347,7 @@ fn resolve_var_lengths(var_name: &str, ctx: &EvalContext<'_>) -> Result<Vec<usiz
                 let (invoker, env) = ctx.split_user_ref();
                 Ok(invoker
                     .and_then(|inv| inv.private_var_lengths(var_name, &env).ok())
-                    .unwrap_or(def.lengths))
+                    .unwrap_or_else(|| def.lengths.into()))
             }
         };
     }

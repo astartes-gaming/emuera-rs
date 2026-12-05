@@ -3,13 +3,14 @@
 use crate::chara_ops::{self, Operand};
 use crate::console::InputType;
 use crate::{AsyncLlmKind, AsyncLlmRequest, AsyncLlmStatus, CompactJsonSchema};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::process::{ExecEnv, StepResult};
 use crate::state::PendingScriptInput;
 use emuera_core::{EmueraError, OperatorCode, PositionRef, Sfmt19937};
 use emuera_data::{CharacterPrintKind, CsvNameTable, VariableCode};
 use emuera_script::{
-    eval_expr, eval_int, eval_str_form, FunctionCode, InstructionArg, PrintVItem, Program, Value,
+    eval_expr, eval_int, eval_str_form, Expr, FunctionCode, InstructionArg, PrintKind, PrintVItem, Program, Value,
 };
 
 /// Position of the line being executed, borrowed from the program (not from `env`), so it can
@@ -68,55 +69,40 @@ pub(crate) fn exec_non_flow_instruction(
     arg: &InstructionArg,
 ) -> Result<StepResult, EmueraError> {
     use FunctionCode::*;
+    if let Some(props) = code.print_props() {
+        if env.state.skip_print() {
+            return Ok(StepResult::Continue);
+        }
+        let s = print_text(env, arg, props.dynamic_form)?;
+        env.console.emit_set_use_user_style(true);
+        let s = if props.kana {
+            convert_kana(s, env.state.force_kana)
+        } else {
+            s
+        };
+        env.console.emit_set_use_set_color_style(!props.default_color);
+        match props.kind {
+            PrintKind::Plain => env.console.emit_print_plain(&s),
+            PrintKind::Single => env.console.emit_print_single_line(&s),
+            PrintKind::ColumnRight => env.console.emit_print_c(&s, true, env.config),
+            PrintKind::ColumnLeft => env.console.emit_print_c(&s, false, env.config),
+            PrintKind::Normal => env.console.emit_print(&s),
+        }
+        env.console.emit_set_use_user_style(true);
+        env.console.emit_set_use_set_color_style(true);
+        if props.newline {
+            env.console.emit_new_line();
+        }
+        if props.wait {
+            let req = env.new_request(InputType::EnterKey);
+            return env.request_script_input(req, PendingScriptInput::Wait);
+        }
+        return Ok(StepResult::Continue);
+    }
     let pos = position(env);
     match code {
         LLM_CHAT | LLM_STREAM | LLM_JSON | LLM_CANCEL | LLM_MEM_ADD | LLM_MEM_SEARCH | LLM_HISTORY_ADD | LLM_HISTORY_CLEAR | LLM_HISTORY_POP | LLM_IMAGE => {
             return exec_llm(env, code, arg);
-        }
-        PRINT | PRINTL | PRINTW | PRINTV | PRINTVL | PRINTVW | PRINTS | PRINTSL | PRINTSW
-        | PRINTFORM | PRINTFORML | PRINTFORMW | PRINTFORMS | PRINTFORMSL | PRINTFORMSW
-        | PRINTK | PRINTKL | PRINTKW | PRINTVK | PRINTVKL | PRINTVKW | PRINTSK | PRINTSKL
-        | PRINTSKW | PRINTFORMK | PRINTFORMKL | PRINTFORMKW | PRINTFORMSK | PRINTFORMSKL
-        | PRINTFORMSKW | PRINTD | PRINTDL | PRINTDW | PRINTVD | PRINTVDL | PRINTVDW
-        | PRINTSD | PRINTSDL | PRINTSDW | PRINTFORMD | PRINTFORMDL | PRINTFORMDW
-        | PRINTFORMSD | PRINTFORMSDL | PRINTFORMSDW | PRINTSINGLE | PRINTSINGLEV
-        | PRINTSINGLES | PRINTSINGLEFORM | PRINTSINGLEFORMS | PRINTSINGLEK | PRINTSINGLEVK
-        | PRINTSINGLESK | PRINTSINGLEFORMK | PRINTSINGLEFORMSK | PRINTSINGLED | PRINTSINGLEVD
-        | PRINTSINGLESD | PRINTSINGLEFORMD | PRINTSINGLEFORMSD | PRINTC | PRINTLC
-        | PRINTFORMC | PRINTFORMLC | PRINTCK | PRINTLCK | PRINTFORMCK | PRINTFORMLCK
-        | PRINTCD | PRINTLCD | PRINTFORMCD | PRINTFORMLCD | PRINTPLAIN | PRINTPLAINFORM => {
-            if env.state.skip_print() {
-                return Ok(StepResult::Continue);
-            }
-            let name = code.canonical_name();
-            let s = print_text(env, arg, name.contains("FORMS"))?;
-            let style = name.trim_end_matches(['L', 'W']).chars().last();
-            env.console.emit_set_use_user_style(true);
-            let s = if style == Some('K') {
-                convert_kana(s, env.state.force_kana)
-            } else {
-                s
-            };
-            env.console.emit_set_use_set_color_style(style != Some('D'));
-            if matches!(code, PRINTPLAIN | PRINTPLAINFORM) {
-                env.console.emit_print_plain(&s);
-            } else if name.starts_with("PRINTSINGLE") {
-                env.console.emit_print_single_line(&s);
-            } else if name.trim_end_matches(['K', 'D']).ends_with('C') {
-                let left = name.trim_end_matches(['K', 'D']).ends_with("LC");
-                env.console.emit_print_c(&s, !left, env.config);
-            } else {
-                env.console.emit_print(&s);
-            }
-            env.console.emit_set_use_user_style(true);
-            env.console.emit_set_use_set_color_style(true);
-            if name.ends_with(['L', 'W']) && !name.starts_with("PRINTSINGLE") {
-                env.console.emit_new_line();
-            }
-            if name.ends_with('W') {
-                let req = env.new_request(InputType::EnterKey);
-                return env.request_script_input(req, PendingScriptInput::Wait);
-            }
         }
         PRINTN | PRINTVN | PRINTSN | PRINTFORMN | PRINTFORMSN => {
             if env.state.skip_print() {
@@ -442,7 +428,7 @@ pub(crate) fn exec_non_flow_instruction(
             let var = chara_ops::named_var(env, &name)?;
             let sizes = Operand::resolve(env, &var)?.lengths(env)?;
             let mut values = Vec::with_capacity(3);
-            for size in sizes {
+            for &size in sizes.iter() {
                 values.push(size as i64);
             }
             env.vars.set_result_x(&values);
@@ -506,6 +492,7 @@ pub(crate) fn exec_non_flow_instruction(
         CALLSHARP => {
             return Err(EmueraError::code("CALLSHARP(.NETプラグイン呼び出し)はemuera-rsでは使用できません"));
         }
+        _ => unreachable!("unhandled non-flow instruction {code:?}"),
     }
     Ok(StepResult::Continue)
 }
@@ -946,26 +933,33 @@ fn literal(value: Value) -> emuera_script::Expr {
     }
 }
 
-fn convert_kana(text: String, mode: i64) -> String {
-    let text = if mode == 3 { emuera_core::to_full_width(&text) } else { text };
+fn convert_kana(text: Cow<'_, str>, mode: i64) -> Cow<'_, str> {
+    let text = if mode == 3 { Cow::Owned(emuera_core::to_full_width(&text)) } else { text };
     match mode {
-        1 => text.chars().map(|ch| match ch {
+        1 => Cow::Owned(text.chars().map(|ch| match ch {
             '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309E}' => char::from_u32(ch as u32 + 0x60).unwrap_or(ch),
             _ => ch,
-        }).collect(),
-        2 | 3 => text.chars().map(|ch| match ch {
+        }).collect()),
+        2 | 3 => Cow::Owned(text.chars().map(|ch| match ch {
             '\u{30A1}'..='\u{30F6}' | '\u{30FD}'..='\u{30FE}' => char::from_u32(ch as u32 - 0x60).unwrap_or(ch),
             _ => ch,
-        }).collect(),
+        }).collect()),
         _ => text,
     }
 }
 
-fn print_text(env: &mut ExecEnv<'_>, arg: &InstructionArg, dynamic_form: bool) -> Result<String, EmueraError> {
-    let source = text(env, arg)?;
+fn print_text<'a>(
+    env: &mut ExecEnv<'_>,
+    arg: &'a InstructionArg,
+    dynamic_form: bool,
+) -> Result<Cow<'a, str>, EmueraError> {
     if !dynamic_form {
-        return Ok(source);
+        return match arg {
+            InstructionArg::RawStr(s) | InstructionArg::Str(Expr::Str(s)) => Ok(Cow::Borrowed(s)),
+            _ => text(env, arg).map(Cow::Owned),
+        };
     }
+    let source = text(env, arg)?;
     env.with_eval_ctx(position(env), |ctx| {
         let mut escaped = String::new();
         let mut chars = source.chars().peekable();
@@ -986,7 +980,7 @@ fn print_text(env: &mut ExecEnv<'_>, arg: &InstructionArg, dynamic_form: bool) -
             allow_private_vars: ctx.private_var_defs,
             position: ctx.position.map(PositionRef::to_owned),
         })?;
-        eval_str_form(&form, ctx)
+        eval_str_form(&form, ctx).map(Cow::Owned)
     })
 }
 

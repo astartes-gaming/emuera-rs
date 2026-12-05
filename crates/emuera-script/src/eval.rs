@@ -109,26 +109,22 @@ pub(crate) fn eval_user_call(
     args: &[Option<Expr>],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EmueraError> {
-    let ref_flags: Vec<bool> = ctx
-        .idents
-        .get_user_method_sig(name)
-        .map(|sig| sig.params.iter().map(|p| p.is_ref).collect())
-        .unwrap_or_default();
+    let idents = ctx.idents;
+    let sig_params = idents.get_user_method_sig(name).map(|sig| sig.params.as_slice());
     let mut eval_args = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
         match a {
-            Some(Expr::Var(v)) if ref_flags.get(i).copied().unwrap_or(false) => {
+            Some(Expr::Var(v)) if sig_params.and_then(|p| p.get(i)).is_some_and(|p| p.is_ref) => {
                 eval_args.push(Some(UserCallArg::Ref((**v).clone())));
             }
             Some(e) => eval_args.push(Some(UserCallArg::Val(eval_expr(e, ctx)?))),
             None => eval_args.push(None),
         }
     }
-    let pos = ctx.position.map(PositionRef::to_owned);
     let Some((invoker, mut env)) = ctx.split_user() else {
         return Err(EmueraError::NotImpl {
             message: format!("ユーザー定義式中関数{name}()はこのコンテキストでは呼び出せません"),
-            position: pos,
+            position: ctx.position.map(PositionRef::to_owned),
         });
     };
     invoker.call_user_method(name, &eval_args, &mut env)
