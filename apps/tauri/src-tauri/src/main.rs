@@ -4,4 +4,16 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() { emuera_tauri::run(); }
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+fn reclaim_mimalloc() {
+    // SAFETY: `mi_collect` is unconditionally exported by the linked mimalloc global allocator.
+    unsafe { mi_collect(true) };
+}
+
+fn main() {
+    emuera_core::set_memory_reclaim_hook(reclaim_mimalloc);
+    emuera_tauri::run();
+}

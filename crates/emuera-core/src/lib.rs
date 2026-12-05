@@ -29,6 +29,7 @@ pub use lexer::{
     MacroProvider, OperatorCode, StrEndWith, StrFormWord, SubWord, Word, WordCollection,
     WordEntry,
 };
+pub use parallel::{reclaim_memory, set_memory_reclaim_hook};
 pub use rename::RenameMap;
 pub use rng::Sfmt19937;
 pub use stream::{

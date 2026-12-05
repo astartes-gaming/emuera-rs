@@ -171,7 +171,17 @@ fn new_empty_game() -> LoadedGame {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+fn reclaim_mimalloc() {
+    // SAFETY: `mi_collect` is unconditionally exported by the linked mimalloc global allocator.
+    unsafe { mi_collect(true) };
+}
+
 fn main() -> ExitCode {
+    emuera_core::set_memory_reclaim_hook(reclaim_mimalloc);
     // 数千行を行連結した1つの式は式木が深く、メインスレッドの既定 1MB では溢れるので大きいスタックで動かす。
     std::thread::Builder::new()
         .name("emuera-main".into())

@@ -1,8 +1,22 @@
 //! Small order-preserving parallel helpers for loading (no thread pool dependency).
 
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 const MAX_LOAD_WORKERS: usize = 8;
+
+static MEMORY_RECLAIM_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a process-wide allocator reclamation callback (e.g. `mi_collect(true)`).
+pub fn set_memory_reclaim_hook(hook: fn()) {
+    let _ = MEMORY_RECLAIM_HOOK.set(hook);
+}
+
+/// Hints the global allocator to purge freed/abandoned arena pages back to the OS.
+pub fn reclaim_memory() {
+    if let Some(hook) = MEMORY_RECLAIM_HOOK.get() {
+        hook();
+    }
+}
 
 /// Stack of worker threads: like the loading thread itself (CLI / GUI session, 256 MB), since a
 /// `{ ... }` block of thousands of joined lines parses into a very deep expression tree.
@@ -160,5 +174,17 @@ mod tests {
             },
         );
         assert_eq!(out, items);
+    }
+
+    #[test]
+    fn memory_reclaim_hook_invokes_registered_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        fn mark() {
+            CALLED.store(true, Ordering::SeqCst);
+        }
+        set_memory_reclaim_hook(mark);
+        reclaim_memory();
+        assert!(CALLED.load(Ordering::SeqCst));
     }
 }

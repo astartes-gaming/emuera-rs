@@ -423,7 +423,10 @@ impl AppSession {
             previous.unload_all_contents();
             // 大きなバリアントでは数百万行分の解放に 1 秒近くかかるので、読み込みを待たせないよう別スレッドで捨てる。
             let program = previous.take_program();
-            std::thread::spawn(move || drop(program));
+            std::thread::spawn(move || {
+                drop(program);
+                emuera_core::reclaim_memory();
+            });
         }
         // Emuera.NET 配置 (exe の隣の Data/ に csv・erb) ではデータフォルダを基準にする。
         let game_dir = emuera_core::resolve_game_dir(&game_dir);

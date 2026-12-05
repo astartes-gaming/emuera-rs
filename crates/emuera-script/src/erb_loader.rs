@@ -482,6 +482,7 @@ fn finalize_erb_program(
     );
     program.sort_labels(idents, config, diag);
     resize_function_locals(program, vars);
+    emuera_core::reclaim_memory();
 
     // Pass 3: Nest check, argument AST reduction/type-check, intra/inter-function jump linking,
     // BFS reachability depth, and uncalled/not-found warnings.
@@ -495,6 +496,7 @@ fn finalize_erb_program(
         diag,
         opts,
     );
+    emuera_core::reclaim_memory();
 }
 
 fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), EmueraError> {
