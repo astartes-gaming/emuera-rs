@@ -705,6 +705,23 @@ pub fn ci_join(dir: &Path, name: &str) -> PathBuf {
         .map_or(direct, |entry| entry.path())
 }
 
+/// `base.join(rel)` with each component resolved by [`ci_join`], so a script's
+/// `csv\\Chara0.csv` finds `CSV/CHARA0.CSV` on a case-sensitive file system.
+pub fn ci_path(base: &Path, rel: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(name) => match name.to_str() {
+                Some(name) => out = ci_join(&out, name),
+                None => out.push(name),
+            },
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn find_ci_file(dir: &Path, target: &str) -> Option<PathBuf> {
     let direct = dir.join(target);
     if direct.is_file() {
