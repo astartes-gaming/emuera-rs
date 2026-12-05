@@ -177,22 +177,23 @@ pub fn parse_label_line(
     idents: &IdentifierDictionary,
     debug_mode: bool,
 ) -> Result<ParsedLabel, EmueraError> {
-    let mut st = StringStream::new(line);
     let opts = lex_opts(config, idents, debug_mode);
-    let marker = st.current();
+    let marker = line.chars().next().unwrap_or('\0');
     let is_dollar = marker == '$';
-    st.shift_next();
-    LexicalAnalyzer::skip_white_space(&mut st, &opts);
-
-    let name = read_label_identifier(&mut st, &opts);
+    let rest = emuera_core::stream::skip_line_white_space(
+        line.get(marker.len_utf8()..).unwrap_or(""), &opts,
+    );
+    let end = rest.find(|c| matches!(c, '(' | '[' | ',' | ';' | ':' | ' ' | '\t' | '\n' | '\0')
+        || (c == '　' && opts.system_allow_full_space)).unwrap_or(rest.len());
+    let name = rest[..end].to_owned();
     let (warn_msg, is_error) = idents.check_user_label_name(&name, is_dollar);
     if is_error && let Some(msg) = warn_msg {
         return Err(EmueraError::code(msg));
     }
 
-    LexicalAnalyzer::skip_white_space(&mut st, &opts);
+    let rest = emuera_core::stream::skip_line_white_space(&rest[end..], &opts);
     if is_dollar {
-        if !st.eos() && st.current() != ';' {
+        if !rest.is_empty() && !rest.starts_with(';') {
             return Err(EmueraError::code(format!(
                 "ラベル\"${name}\"の後に余分な文字が存在します"
             )));
@@ -206,7 +207,7 @@ pub fn parse_label_line(
         });
     }
 
-    let rest = st.substring_from_current().trim_end().to_string();
+    let rest = rest.trim_end().to_string();
     Ok(ParsedLabel {
         is_dollar: false,
         name,
@@ -214,23 +215,6 @@ pub fn parse_label_line(
         warn_msg,
         is_error: false,
     })
-}
-
-fn read_label_identifier(st: &mut StringStream, opts: &LexOptions) -> String {
-    let mut out = String::new();
-    while !st.eos() {
-        let c = st.current();
-        if matches!(
-            c,
-            '(' | '[' | ',' | ';' | ':' | ' ' | '\t' | '\n' | '\0'
-        ) || (c == '　' && opts.system_allow_full_space)
-        {
-            break;
-        }
-        out.push(c);
-        st.shift_next();
-    }
-    out
 }
 
 /// Parses a single ERB source line into a structural `ParsedLine` (`LogicalLineParser.ParseLine`).
@@ -242,42 +226,45 @@ pub fn parse_line(
     position: Option<&ScriptPosition>,
     debug_mode: bool,
 ) -> ParsedLine {
-    let mut st = StringStream::new(raw);
-    loop {
-        match st.current() {
-            ' ' | '\t' => st.shift_next(),
-            '　' => {
-                if !config.system_allow_full_space {
-                    diag.warn(
-                        "行頭に予期しない全角スペースを発見しました(SystemAllowFullSpaceオプションで許可できます)",
-                        position.cloned(),
-                        WarningLevel::Warn,
-                    );
-                    break;
-                }
-                st.shift_next();
-            }
-            _ => break,
+    parse_line_with_pos_ref(
+        raw,
+        config,
+        idents,
+        diag,
+        position.map(ScriptPosition::as_ref),
+        debug_mode,
+    )
+}
+
+pub(crate) fn parse_line_with_pos_ref(
+    raw: &str,
+    config: &emuera_core::Config,
+    idents: &IdentifierDictionary,
+    diag: &mut DiagnosticSink,
+    position: Option<PositionRef<'_>>,
+    debug_mode: bool,
+) -> ParsedLine {
+    let mut line = raw.trim_start_matches([' ', '\t']);
+    while let Some(rest) = line.strip_prefix('　') {
+        if !config.system_allow_full_space {
+            diag.warn(
+                "行頭に予期しない全角スペースを発見しました(SystemAllowFullSpaceオプションで許可できます)",
+                position.map(PositionRef::to_owned),
+                WarningLevel::Warn,
+            );
+            break;
         }
+        line = rest.trim_start_matches([' ', '\t']);
     }
 
-    if st.current_equal_to(";#;") && debug_mode {
-        st.jump(3);
-        while matches!(st.current(), ' ' | '\t') {
-            st.shift_next();
-        }
-    } else if st.current_equal_to(";!;") || st.current_equal_to(";^;") {
-        st.jump(3);
-        while matches!(st.current(), ' ' | '\t') {
-            st.shift_next();
-        }
+    if line.starts_with(";!;") || line.starts_with(";^;") || (debug_mode && line.starts_with(";#;")) {
+        line = line[3..].trim_start_matches([' ', '\t']);
     }
 
-    match st.current() {
+    match line.chars().next().unwrap_or('\0') {
         '\0' | '\n' | ';' => return ParsedLine::Null,
         '@' | '$' => {
-            let sub = st.substring_from_current();
-            return match parse_label_line(&sub, config, idents, debug_mode) {
+            return match parse_label_line(line, config, idents, debug_mode) {
                 Ok(lbl) => ParsedLine::Label(lbl),
                 Err(e) => ParsedLine::Invalid {
                     raw: raw.to_string(),
@@ -286,11 +273,10 @@ pub fn parse_line(
             };
         }
         '#' => {
-            st.shift_next();
-            return ParsedLine::Sharp(st.substring_from_current());
+            return ParsedLine::Sharp(line[1..].to_owned());
         }
         '+' | '-' => {
-            let rest = st.substring_from_current();
+            let rest = line.to_owned();
             if rest.starts_with("++") || rest.starts_with("--") {
                 return ParsedLine::Instruction {
                     code: FunctionCode::Set,
@@ -305,87 +291,81 @@ pub fn parse_line(
         _ => {}
     }
 
-    let line_start = st.position();
-    let opts = lex_opts(config, idents, debug_mode);
-    let Ok(cmd) = LexicalAnalyzer::read_first_identifier(&mut st, &opts) else {
-        // Fallback: might be an expression/variable assignment starting strangely
+    let end = line
+        .find([
+            ' ', '\t', '+', '-', '*', '/', '%', '=', '!', '<', '>', '|', '&', '^', '~', '?',
+            '#', ')', '}', ']', ',', ':', '(', '{', '[', '$', '\\', '\'', '"', '@', '.', ';', '　',
+        ])
+        .unwrap_or(line.len());
+    let (cmd, rest) = line.split_at(end);
+    let sep = rest.chars().next().unwrap_or('\0');
+    if cmd.is_empty() || (sep == '　' && !config.system_allow_full_space) {
         return ParsedLine::Instruction {
             code: FunctionCode::Set,
-            raw_arg: st.substring(line_start, st.len().saturating_sub(line_start)),
-        };
-    };
-
-    if cmd.is_empty() {
-        return ParsedLine::Invalid {
-            raw: raw.to_string(),
-            message: format!("解釈できない文字\"{}\"から始まる行です", st.current()),
+            raw_arg: line.to_owned(),
         };
     }
 
-    let cmd_upper = cmd.to_ascii_uppercase();
-    if let Some(code) = FunctionCode::lookup(&cmd_upper)
+    let mut upper = [0; 64];
+    let code = if cmd.bytes().all(|b| !b.is_ascii_lowercase()) {
+        FunctionCode::lookup(cmd)
+    } else if let Some(buffer) = upper.get_mut(..cmd.len()) {
+        buffer.copy_from_slice(cmd.as_bytes());
+        buffer.make_ascii_uppercase();
+        FunctionCode::lookup(std::str::from_utf8(buffer).expect("ASCII case conversion preserves UTF-8"))
+    } else {
+        FunctionCode::lookup(&cmd.to_ascii_uppercase())
+    };
+    if let Some(code) = code
         && (!code.is_llm_opt_in() || idents.llm_enabled())
     {
-        let sep = st.current();
-        match sep {
-            '\0' | '\n' => {
-                return ParsedLine::Instruction {
-                    code,
-                    raw_arg: String::new(),
-                };
-            }
-            ' ' | '\t' => {
-                st.shift_next();
-                return ParsedLine::Instruction {
-                    code,
-                    raw_arg: st.substring_from_current(),
-                };
-            }
-            '　' => {
-                if config.system_allow_full_space {
-                    st.shift_next();
-                    return ParsedLine::Instruction {
-                        code,
-                        raw_arg: st.substring_from_current(),
-                    };
-                }
-                return ParsedLine::Invalid {
-                    raw: raw.to_string(),
-                    message: format!(
-                        "命令{cmd}の直後に全角スペースがあります(SystemAllowFullSpaceオプションで許可できます)"
-                    ),
-                };
-            }
-            ';' => {
-                return ParsedLine::Instruction {
-                    code,
-                    raw_arg: st.substring_from_current(),
-                };
-            }
-            _ => {
-                // e.g. a variable or label starting differently? Not a valid instruction separator.
-                return ParsedLine::Invalid {
-                    raw: raw.to_string(),
-                    message: format!("命令{cmd}の後の文字\"{sep}\"が解釈できません"),
-                };
-            }
-        }
+        let raw_arg = match sep {
+            '\0' | '\n' => "",
+            ' ' | '\t' | '　' => &rest[sep.len_utf8()..],
+            ';' => rest,
+            _ => return ParsedLine::Invalid {
+                raw: raw.to_owned(),
+                message: format!("命令{cmd}の後の文字\"{sep}\"が解釈できません"),
+            },
+        };
+        return ParsedLine::Instruction { code, raw_arg: raw_arg.to_owned() };
     }
 
-    if idents.get_builtin_method(&cmd).is_some() {
-        let sep = st.current();
-        if matches!(sep, '(' | ' ' | '\t' | '\0' | '\n' | ';')
-            || (sep == '　' && config.system_allow_full_space)
-        {
-            return ParsedLine::Instruction {
-                code: FunctionCode::Method,
-                raw_arg: st.substring(line_start, st.len().saturating_sub(line_start)),
-            };
-        }
-    }
-
+    let code = if idents.get_builtin_method(cmd).is_some()
+        && matches!(sep, '(' | ' ' | '\t' | '\0' | '\n' | ';' | '　')
+    {
+        FunctionCode::Method
+    } else {
+        FunctionCode::Set
+    };
     ParsedLine::Instruction {
-        code: FunctionCode::Set,
-        raw_arg: st.substring(line_start, st.len().saturating_sub(line_start)),
+        code,
+        raw_arg: line.to_owned(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parse_line_preserves_prefix_separators_and_full_space_fallback() {
+    let config = emuera_core::Config { system_allow_full_space: false, ..Default::default() };
+    let idents = IdentifierDictionary::new(&config, &emuera_data::ConstantData::new());
+    let mut diag = DiagnosticSink::new(0, false);
+    let pos = ScriptPosition::new("sample.erb", 3);
+    for (raw, expected_code, expected_arg) in [
+        ("print;comment", FunctionCode::PRINT, ";comment"),
+        ("++A", FunctionCode::Set, "++A"),
+        ("--A", FunctionCode::Set, "--A"),
+        ("PRINT　A", FunctionCode::Set, "PRINT　A"),
+        (" 　PRINT A", FunctionCode::Set, "　PRINT A"),
+    ] {
+        assert!(matches!(
+            parse_line(raw, &config, &idents, &mut diag, Some(&pos), false),
+            ParsedLine::Instruction { code, raw_arg } if code == expected_code && raw_arg == expected_arg
+        ));
+    }
+    assert!(matches!(parse_line(";!; ;^; PRINT A", &config, &idents, &mut diag, None, false), ParsedLine::Null));
+    assert_eq!(diag.warnings().len(), 1);
+    assert_eq!(diag.warnings()[0].position.as_ref(), Some(&pos));
+    assert_eq!(diag.warnings()[0].message,
+        "行頭に予期しない全角スペースを発見しました(SystemAllowFullSpaceオプションで許可できます)");
 }

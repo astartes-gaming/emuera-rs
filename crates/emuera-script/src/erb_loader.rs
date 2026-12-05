@@ -1,7 +1,7 @@
 use crate::arg_builder::build_instruction_arg;
 use crate::argument::{CallArgValue, FunctionParam, InstructionArg, convert_call_args};
 use crate::ast::{CaseExpr, Expr, StrFormExpr, StrFormPart, VarTarget, VariableRef};
-use crate::erb_parser::{ParsedLine, SharpDirective, parse_line, parse_sharp_line};
+use crate::erb_parser::{ParsedLine, SharpDirective, parse_line_with_pos_ref, parse_sharp_line};
 use crate::eval::restructure;
 use crate::ident::IdentifierDictionary;
 use crate::instruction::{FunctionCode, match_close_name};
@@ -73,9 +73,13 @@ impl PPState {
         idents: &IdentifierDictionary,
         debug_mode: bool,
         diag: &mut DiagnosticSink,
-        pos: &ScriptPosition,
+        pos: PositionRef<'_>,
     ) -> bool {
-        let stripped = strip_line_comment_respecting_quotes(raw_line.trim(), debug_mode);
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with('[') && !trimmed.starts_with(';') {
+            return false;
+        }
+        let stripped = strip_line_comment_respecting_quotes(trimmed, debug_mode);
         let s = stripped.trim();
         if !s.starts_with('[') || !s.ends_with(']') {
             return false;
@@ -103,7 +107,7 @@ impl PPState {
             "SKIPEND" => {
                 diag.warn(
                     "対応する[SKIPSTART]のない[SKIPEND]です",
-                    Some(pos.clone()),
+                    Some(pos.to_owned()),
                     WarningLevel::Error,
                 );
                 true
@@ -144,7 +148,7 @@ impl PPState {
                         if *in_else {
                             diag.warn(
                                 "[ELSE]の後に[ELSEIF]があります",
-                                Some(pos.clone()),
+                                Some(pos.to_owned()),
                                 WarningLevel::Error,
                             );
                             *branch_active = false;
@@ -159,7 +163,7 @@ impl PPState {
                     _ => {
                         diag.warn(
                             "対応する[IF]のない[ELSEIF]です",
-                            Some(pos.clone()),
+                            Some(pos.to_owned()),
                             WarningLevel::Error,
                         );
                     }
@@ -176,7 +180,7 @@ impl PPState {
                         if *in_else {
                             diag.warn(
                                 "[ELSE]が重複しています",
-                                Some(pos.clone()),
+                                Some(pos.to_owned()),
                                 WarningLevel::Error,
                             );
                             *branch_active = false;
@@ -189,7 +193,7 @@ impl PPState {
                     _ => {
                         diag.warn(
                             "対応する[IF]のない[ELSE]です",
-                            Some(pos.clone()),
+                            Some(pos.to_owned()),
                             WarningLevel::Error,
                         );
                     }
@@ -202,7 +206,7 @@ impl PPState {
                     _ => {
                         diag.warn(
                             "対応する[IF]のない[ENDIF]です",
-                            Some(pos.clone()),
+                            Some(pos.to_owned()),
                             WarningLevel::Error,
                         );
                     }
@@ -218,13 +222,13 @@ fn eval_pp_macro_cond(
     cond: &str,
     idents: &IdentifierDictionary,
     diag: &mut DiagnosticSink,
-    pos: &ScriptPosition,
+    pos: PositionRef<'_>,
 ) -> bool {
     let token = cond.trim();
     if token.is_empty() {
         diag.warn(
             "[IF]に条件式がありません",
-            Some(pos.clone()),
+            Some(pos.to_owned()),
             WarningLevel::Error,
         );
         return false;
@@ -235,7 +239,7 @@ fn eval_pp_macro_cond(
     if m.has_arguments() {
         diag.warn(
             format!("引数付きマクロ\"{token}\"は[IF]に使用できません"),
-            Some(pos.clone()),
+            Some(pos.to_owned()),
             WarningLevel::Error,
         );
         return false;
@@ -251,37 +255,40 @@ fn eval_pp_macro_cond(
     true
 }
 
-fn strip_line_comment_respecting_quotes(line: &str, debug_mode: bool) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
+fn strip_line_comment_respecting_quotes(line: &str, debug_mode: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let mut chars = line.char_indices();
+    let mut out = None;
+    let mut start = 0;
+    let mut end = line.len();
     let mut in_double = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && in_double && i + 1 < chars.len() {
-            out.push(c);
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if c == '"' {
-            in_double = !in_double;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == ';' && !in_double {
-            let rest: String = chars[i..].iter().collect();
-            if (debug_mode && rest.starts_with(";#;")) || rest.starts_with(";!;") || rest.starts_with(";^;") {
-                i += 3;
-                continue;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if in_double => { chars.next(); }
+            '"' => in_double = !in_double,
+            ';' if !in_double => {
+                let rest = &line[i..];
+                if rest.starts_with(";!;") || rest.starts_with(";^;")
+                    || (debug_mode && rest.starts_with(";#;"))
+                {
+                    out.get_or_insert_with(String::new).push_str(&line[start..i]);
+                    chars.next();
+                    chars.next();
+                    start = i + 3;
+                } else {
+                    end = i;
+                    break;
+                }
             }
-            break;
+            _ => {}
         }
-        out.push(c);
-        i += 1;
     }
-    out
+    if let Some(mut out) = out {
+        out.push_str(&line[start..end]);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(&line[..end])
+    }
 }
 
 pub struct ErbLoader;
@@ -330,12 +337,11 @@ impl ErbLoader {
                 .unwrap_or(p)
                 .to_string_lossy()
                 .replace('/', "\\");
-            let src = ErbSourceFile {
-                filename: rel,
-                content,
-            };
+            let reader = EraStreamReader::from_owned(
+                content, rel, config.use_rename_file && !rename.is_empty(),
+            );
             Ok(pre_parse_source(
-                &src,
+                reader,
                 config,
                 rename,
                 &snapshot,
@@ -403,7 +409,10 @@ impl ErbLoader {
         let (min_level, analysis_mode) = (diag.min_level, diag.analysis_mode);
         let snapshot = idents.clone();
         let pre_parse = |src: &ErbSourceFile| {
-            pre_parse_source(src, config, rename, &snapshot, opts, min_level, analysis_mode)
+            let reader = EraStreamReader::from_str(
+                &src.content, &src.filename, config.use_rename_file && !rename.is_empty(),
+            );
+            pre_parse_source(reader, config, rename, &snapshot, opts, min_level, analysis_mode)
         };
         for_each_ordered(sources, pre_parse, |file_order, pre| {
             apply_parsed_source(
@@ -505,15 +514,16 @@ fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()
 
 /// File-local result of Pass 1: classified lines plus the diagnostics raised while reading them.
 struct PreParsedSource {
-    /// `(number of warnings raised before this line, position, parsed line)`.
-    lines: Vec<(usize, ScriptPosition, ParsedLine)>,
+    file_name: std::sync::Arc<str>,
+    /// `(number of warnings raised before this line, line number, parsed line)`.
+    lines: Vec<(usize, i32, ParsedLine)>,
     warnings: Vec<Warning>,
 }
 
 /// Thread-safe half of Pass 1 for one file: line reading (`_Rename`, `{...}` continuation),
 /// the `[IF]`/`[SKIPSTART]` preprocessor and line classification. Only reads `idents`.
 fn pre_parse_source(
-    src: &ErbSourceFile,
+    mut reader: EraStreamReader,
     config: &Config,
     rename: &RenameMap,
     idents: &IdentifierDictionary,
@@ -526,21 +536,20 @@ fn pre_parse_source(
     let mut lines = Vec::new();
     let use_rename = config.use_rename_file && !rename.is_empty();
     let rename_ref = if use_rename { Some(rename) } else { None };
-    let mut reader = EraStreamReader::from_str(&src.content, &src.filename, use_rename);
-    let file_name: std::sync::Arc<str> = src.filename.as_str().into();
+    let file_name: std::sync::Arc<str> = reader.filename().into();
     reader.set_replace_continuation_br(config.replace_continuation_br.clone());
     let mut pp = PPState::default();
 
+    let lex_opts = LexOptions {
+        system_allow_full_space: config.system_allow_full_space,
+        system_ignore_triple_symbol: config.system_ignore_triple_symbol,
+        debug_mode: opts.debug_mode,
+        use_macro: idents.use_macro(),
+        has_rename_dic: use_rename,
+    };
     loop {
-        let lex_opts = LexOptions {
-            system_allow_full_space: config.system_allow_full_space,
-            system_ignore_triple_symbol: config.system_ignore_triple_symbol,
-            debug_mode: opts.debug_mode,
-            use_macro: idents.use_macro(),
-            has_rename_dic: use_rename,
-        };
-        let st = match reader.read_enabled_line(pp.is_skipping(), rename_ref, &lex_opts) {
-            Ok(Some(st)) => st,
+        let (line_no, line_str) = match reader.read_enabled_line_numbered(pp.is_skipping(), rename_ref, &lex_opts) {
+            Ok(Some(line)) => line,
             Ok(None) => break,
             Err(e) => {
                 let err_pos = e
@@ -552,26 +561,25 @@ fn pre_parse_source(
             }
         };
 
-        let pos = ScriptPosition::new(file_name.clone(), reader.line_no());
-        let line_str = st.substring(0, st.len());
+        let pos = PositionRef::new(&file_name, line_no);
 
-        if pp.try_consume(&line_str, idents, opts.debug_mode, diag, &pos) {
+        if pp.try_consume(&line_str, idents, opts.debug_mode, diag, pos) {
             continue;
         }
         if pp.is_skipping() {
             continue;
         }
 
-        let parsed = parse_line(
+        let parsed = parse_line_with_pos_ref(
             &line_str,
             config,
             idents,
             diag,
-            Some(&pos),
+            Some(pos),
             opts.debug_mode,
         );
 
-        lines.push((diag.warnings().len(), pos, parsed));
+        lines.push((diag.warnings().len(), line_no, parsed));
     }
 
     if !pp.frames.is_empty() {
@@ -582,6 +590,7 @@ fn pre_parse_source(
         );
     }
     PreParsedSource {
+        file_name,
         lines,
         warnings: diag.drain(),
     }
@@ -621,20 +630,23 @@ fn apply_parsed_source(
     for (i, (_, _, parsed)) in pre.lines.iter().enumerate() {
         if matches!(parsed, ParsedLine::Label(lbl) if !lbl.is_dollar) {
             open_label = Some(i);
-        } else if let Some(open) = open_label {
+        } else if let Some(open) = open_label
+            && !matches!(parsed, ParsedLine::Null | ParsedLine::Sharp(_))
+        {
             label_body[open] += 1;
         }
     }
 
-    for (line_idx, (warn_mark, pos, parsed)) in pre.lines.into_iter().enumerate() {
+    for (line_idx, (warn_mark, line_no, parsed)) in pre.lines.into_iter().enumerate() {
         replay(diag, warn_mark);
+        let pos = PositionRef::new(&pre.file_name, line_no);
         match parsed {
             ParsedLine::Null => {}
             ParsedLine::Label(lbl) => {
                 if let Some(warn) = lbl.warn_msg {
                     diag.warn(
                         warn,
-                        Some(pos.clone()),
+                        Some(pos.to_owned()),
                         if lbl.is_error {
                             WarningLevel::Error
                         } else {
@@ -652,7 +664,7 @@ fn apply_parsed_source(
                         lbl.name,
                         key,
                         lbl.arg_text,
-                        pos,
+                        pos.to_owned(),
                         file_order,
                         is_event,
                         is_system,
@@ -667,7 +679,7 @@ fn apply_parsed_source(
                     let Some(label_id) = cur_label else {
                         diag.warn(
                             "@の前に$ラベルが存在します",
-                            Some(pos),
+                            Some(pos.to_owned()),
                             WarningLevel::Error,
                         );
                         continue;
@@ -678,7 +690,7 @@ fn apply_parsed_source(
                     let is_duplicate = match fl.add_goto_label(&lbl.name, key.clone(), line_idx) {
                         Ok(()) => false,
                         Err(msg) => {
-                            diag.warn(msg, Some(pos.clone()), WarningLevel::Error);
+                            diag.warn(msg, Some(pos.to_owned()), WarningLevel::Error);
                             true
                         }
                     };
@@ -696,7 +708,7 @@ fn apply_parsed_source(
                 let Some(label_id) = cur_label else {
                     diag.warn(
                         "@の前に#行が存在します",
-                        Some(pos),
+                        Some(pos.to_owned()),
                         WarningLevel::Error,
                     );
                     continue;
@@ -716,7 +728,7 @@ fn apply_parsed_source(
                         current_function_key: Some(fl.key.clone()),
                         private_var_defs: Some(&fl.private_vars),
                         game_dir: None,
-                        position: Some(pos.as_ref()),
+                        position: Some(pos),
                     };
                     parse_sharp_line(&after_sharp, &mut eval_ctx, opts.debug_mode)
                 };
@@ -725,12 +737,12 @@ fn apply_parsed_source(
                         program.get_label_mut(label_id),
                         dir,
                         diag,
-                        &pos,
+                        &pos.to_owned(),
                         idents,
                         config.check_duplicate_identifier.then_some(constant),
                     ),
                     Err(e) => {
-                        diag.warn(e.to_string(), Some(pos), WarningLevel::Error);
+                        diag.warn(e.to_string(), Some(pos.to_owned()), WarningLevel::Error);
                     }
                 }
             }
@@ -738,7 +750,7 @@ fn apply_parsed_source(
                 let Some(label_id) = cur_label else {
                     diag.warn(
                         "@の前に文が存在します",
-                        Some(pos),
+                        Some(pos.to_owned()),
                         WarningLevel::Error,
                     );
                     continue;
@@ -765,7 +777,7 @@ fn apply_parsed_source(
                                 current_function_key: Some(fl.key.clone()),
                                 private_var_defs: Some(&fl.private_vars),
                                 game_dir: None,
-                                position: Some(pos.as_ref()),
+                                position: Some(pos),
                             };
                             parse_sharp_line(&decl.dim, &mut eval_ctx, opts.debug_mode)
                         };
@@ -774,11 +786,11 @@ fn apply_parsed_source(
                                 program.get_label_mut(label_id),
                                 dir,
                                 diag,
-                                &pos,
+                                &pos.to_owned(),
                                 idents,
                                 config.check_duplicate_identifier.then_some(constant),
                             ),
-                            Err(e) => diag.warn(e.to_string(), Some(pos.clone()), WarningLevel::Error),
+                            Err(e) => diag.warn(e.to_string(), Some(pos.to_owned()), WarningLevel::Error),
                         }
                     }
                     match decl.assign {
@@ -794,7 +806,7 @@ fn apply_parsed_source(
                 });
             }
             ParsedLine::Invalid { raw, message } => {
-                diag.warn(&message, Some(pos.clone()), WarningLevel::Error);
+                diag.warn(&message, Some(pos.to_owned()), WarningLevel::Error);
                 if let Some(label_id) = cur_label {
                     program.get_label_mut(label_id).lines.push(LogicalLine {
                         line_no: pos.line_no,
@@ -1855,12 +1867,13 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
 
     let line_len = fl.lines.len();
     for idx in 0..line_len {
-        let pos = ScriptPosition::new(file.clone(), fl.lines[idx].line_no);
+        let line_no = fl.lines[idx].line_no;
+        let pos = || ScriptPosition::new(file.clone(), line_no);
         match &fl.lines[idx].kind {
             LineKind::GotoLabel { .. } => {
                 if let Some(sif_idx) = pending_sif.take() {
                     let msg = "SIF文の次の行に$ラベルを置くことはできません";
-                    diag.warn(msg, Some(pos.clone()), WarningLevel::Error);
+                    diag.warn(msg, Some(pos()), WarningLevel::Error);
                     if let Some(node) = fl.lines[sif_idx].as_instruction_mut() {
                         node.mark_error(msg);
                     }
@@ -1874,7 +1887,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                         "{}の中に$ラベルを置くことはできません",
                         top.code.canonical_name()
                     );
-                    diag.warn(&msg, Some(pos), WarningLevel::Error);
+                    diag.warn(&msg, Some(pos()), WarningLevel::Error);
                 }
                 continue;
             }
@@ -1895,7 +1908,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                         "#FUNCTION指定された関数の中で命令{}は使用できません",
                         code.canonical_name()
                     );
-                    diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                    diag.warn(&msg, Some(pos()), WarningLevel::Error);
                     if let Some(n) = fl.lines[idx].as_instruction_mut() {
                         n.mark_error(msg);
                     }
@@ -1908,7 +1921,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             "SIF文の次の行に命令{}を置くことはできません",
                             code.canonical_name()
                         );
-                        diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                        diag.warn(&msg, Some(pos()), WarningLevel::Error);
                         if let Some(n) = fl.lines[idx].as_instruction_mut() {
                             n.mark_error(msg);
                         }
@@ -1937,7 +1950,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             "{}とENDDATAの間にはDATA/DATAFORM/DATALIST以外の命令を置けません",
                             top.code.canonical_name()
                         );
-                        diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                        diag.warn(&msg, Some(pos()), WarningLevel::Error);
                         if let Some(n) = fl.lines[idx].as_instruction_mut() {
                             n.mark_error(msg);
                         }
@@ -1950,7 +1963,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                         )
                     {
                         let msg = "DATALISTとENDLISTの間にはDATA/DATAFORM以外の命令を置けません";
-                        diag.warn(msg, Some(pos.clone()), WarningLevel::Error);
+                        diag.warn(msg, Some(pos()), WarningLevel::Error);
                         if let Some(n) = fl.lines[idx].as_instruction_mut() {
                             n.mark_error(msg);
                         }
@@ -1963,7 +1976,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             "{}とENDFUNCの間にはFUNC以外の命令を置けません",
                             top.code.canonical_name()
                         );
-                        diag.warn(&msg, Some(pos.clone()), WarningLevel::Error);
+                        diag.warn(&msg, Some(pos()), WarningLevel::Error);
                         if let Some(n) = fl.lines[idx].as_instruction_mut() {
                             n.mark_error(msg);
                         }
@@ -1990,7 +2003,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             if top.in_else_or_catch {
                                 let msg =
                                     format!("ELSEの後に{}が置かれています", code.canonical_name());
-                                diag.warn(&msg, Some(pos), WarningLevel::Error);
+                                diag.warn(&msg, Some(pos()), WarningLevel::Error);
                                 if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                     n.mark_error(msg);
                                 }
@@ -2008,7 +2021,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = format!("対応するIFのない{}です", code.canonical_name());
-                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            diag.warn(&msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2032,7 +2045,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するIFのないENDIFです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2047,7 +2060,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                     "CASEELSEの後に{}が置かれています",
                                     code.canonical_name()
                                 );
-                                diag.warn(&msg, Some(pos), WarningLevel::Error);
+                                diag.warn(&msg, Some(pos()), WarningLevel::Error);
                                 if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                     n.mark_error(msg);
                                 }
@@ -2071,7 +2084,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                         } else {
                             let msg =
                                 format!("対応するSELECTCASEのない{}です", code.canonical_name());
-                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            diag.warn(&msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2098,7 +2111,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するSELECTCASEのないENDSELECTです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2146,7 +2159,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                 expected.canonical_name(),
                                 code.canonical_name()
                             );
-                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            diag.warn(&msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2160,7 +2173,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                 "ループ外で{}が使用されています",
                                 code.canonical_name()
                             );
-                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            diag.warn(&msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2172,7 +2185,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                         {
                             if top.in_else_or_catch {
                                 let msg = "CATCHが重複しています";
-                                diag.warn(msg, Some(pos), WarningLevel::Error);
+                                diag.warn(msg, Some(pos()), WarningLevel::Error);
                                 if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                     n.mark_error(msg);
                                 }
@@ -2187,7 +2200,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するTRYC*のないCATCHです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2208,7 +2221,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するTRYC*のないENDCATCHです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2226,7 +2239,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するNOSKIPのないENDNOSKIPです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2244,7 +2257,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するDATALISTのないENDLISTです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2262,7 +2275,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するPRINTDATA/STRDATAのないENDDATAです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2280,7 +2293,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                             }
                         } else {
                             let msg = "対応するTRY*LISTのないENDFUNCです";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2295,7 +2308,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                                 "PRINTDATA/STRDATA/DATALISTの外で{}が使用されています",
                                 code.canonical_name()
                             );
-                            diag.warn(&msg, Some(pos), WarningLevel::Error);
+                            diag.warn(&msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2305,7 +2318,7 @@ fn nest_check_label(fl: &mut FunctionLabel, diag: &mut DiagnosticSink) {
                         let in_list = stack.last().is_some_and(|f| f.code.is_try_list());
                         if !in_list {
                             let msg = "TRY*LISTの外でFUNCが使用されています";
-                            diag.warn(msg, Some(pos), WarningLevel::Error);
+                            diag.warn(msg, Some(pos()), WarningLevel::Error);
                             if let Some(n) = fl.lines[idx].as_instruction_mut() {
                                 n.mark_error(msg);
                             }
@@ -2351,7 +2364,8 @@ fn set_jump_to_label(
 ) {
     let line_len = program.labels[label_id.0].lines.len();
     let method_ret_type = program.labels[label_id.0].method_return_type;
-    let goto_map = program.labels[label_id.0].goto_labels.clone();
+    let goto_labels = &program.labels[label_id.0].goto_labels;
+    let goto_map = (!goto_labels.is_empty()).then(|| goto_labels.clone());
 
     for line_idx in 0..line_len {
         let (pos, code, arg_opt) = {
@@ -2381,7 +2395,7 @@ fn set_jump_to_label(
                     && let Expr::Str(target_name) = *label
                 {
                     let target_key = idents.norm_func(&target_name);
-                    if let Some(&target_idx) = goto_map.get(&target_key) {
+                    if let Some(&target_idx) = goto_map.as_ref().and_then(|labels| labels.get(&target_key)) {
                         let target_ok = !program.labels[label_id.0]
                             .lines
                             .get(target_idx)
@@ -3033,4 +3047,24 @@ fn collect_arg_user_calls(arg: &InstructionArg, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn preprocessor_active_skip_end_and_quoted_comments() {
+    let config = Config::default();
+    let idents = IdentifierDictionary::new(&config, &ConstantData::new());
+    let mut diag = DiagnosticSink::new(0, false);
+    let pos = ScriptPosition::new("sample.erb", 1);
+    let mut state = PPState::default();
+    assert!(state.try_consume("[SKIPSTART]", &idents, false, &mut diag, pos.as_ref()));
+    assert!(state.is_skipping());
+    assert!(state.try_consume(" ;!;[SKIPEND]; ignored", &idents, false, &mut diag, pos.as_ref()));
+    assert!(!state.is_skipping());
+
+    let quoted = r#"[IF "日\語\";!;"]"#;
+    assert!(matches!(strip_line_comment_respecting_quotes(quoted, false), std::borrow::Cow::Borrowed(_)));
+    let line = format!("{quoted};^;;#;; comment");
+    assert_eq!(strip_line_comment_respecting_quotes(&line, true), quoted);
+    assert_eq!(strip_line_comment_respecting_quotes(";#;[ENDIF]", false), "");
 }

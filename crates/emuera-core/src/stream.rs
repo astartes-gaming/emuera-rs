@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use crate::config::UseLanguage;
 use crate::encoding::decode_era_bytes;
 use crate::error::{EmueraError, ScriptPosition};
@@ -8,13 +9,17 @@ use std::path::{Path, PathBuf};
 
 /// Split text on `\r\n`, `\n`, or standalone `\r`, matching .NET `StreamReader.ReadLine`.
 pub fn split_era_lines(text: &str) -> Vec<String> {
+    era_line_ranges(text).into_iter().map(|(s, e)| text[s..e].to_owned()).collect()
+}
+
+fn era_line_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut lines = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\r' {
-            lines.push(text[start..i].to_string());
+            lines.push((start, i));
             if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                 i += 2;
             } else {
@@ -22,7 +27,7 @@ pub fn split_era_lines(text: &str) -> Vec<String> {
             }
             start = i;
         } else if bytes[i] == b'\n' {
-            lines.push(text[start..i].to_string());
+            lines.push((start, i));
             i += 1;
             start = i;
         } else {
@@ -30,7 +35,7 @@ pub fn split_era_lines(text: &str) -> Vec<String> {
         }
     }
     if start < bytes.len() {
-        lines.push(text[start..].to_string());
+        lines.push((start, bytes.len()));
     }
     lines
 }
@@ -111,16 +116,12 @@ impl StringStream {
 
     /// Relative character offset of `needle` from current pointer, or `None`.
     pub fn find_str(&self, needle: &str) -> Option<usize> {
-        let needle_chars: Vec<char> = needle.chars().collect();
-        if needle_chars.is_empty() {
+        if needle.is_empty() {
             return Some(0);
         }
-        if self.pointer + needle_chars.len() > self.chars.len() {
-            return None;
-        }
-        self.chars[self.pointer..]
-            .windows(needle_chars.len())
-            .position(|w| w == needle_chars.as_slice())
+        self.chars.get(self.pointer..)?
+            .windows(needle.chars().count())
+            .position(|window| window.iter().copied().eq(needle.chars()))
     }
 
     pub fn find_char(&self, c: char) -> Option<usize> {
@@ -131,22 +132,15 @@ impl StringStream {
     }
 
     pub fn current_equal_to(&self, other: &str) -> bool {
-        let other_chars: Vec<char> = other.chars().collect();
-        if self.pointer + other_chars.len() > self.chars.len() {
-            return false;
-        }
-        self.chars[self.pointer..self.pointer + other_chars.len()] == other_chars[..]
+        self.chars.get(self.pointer..).is_some_and(|rest| {
+            rest.iter().copied().take(other.chars().count()).eq(other.chars())
+        })
     }
 
     pub fn current_equal_to_ignore_case(&self, other: &str) -> bool {
-        let other_chars: Vec<char> = other.chars().collect();
-        if self.pointer + other_chars.len() > self.chars.len() {
-            return false;
-        }
-        self.chars[self.pointer..self.pointer + other_chars.len()]
-            .iter()
-            .zip(other_chars.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        let count = other.chars().count();
+        self.chars.get(self.pointer..).and_then(|rest| rest.get(..count))
+            .is_some_and(|prefix| prefix.iter().zip(other.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b)))
     }
 
     pub fn triple_symbol(&self) -> bool {
@@ -164,7 +158,8 @@ impl StringStream {
 pub struct EraStreamReader {
     filename: String,
     use_rename: bool,
-    lines: Vec<String>,
+    content: String,
+    line_ranges: Vec<(usize, usize)>,
     cursor: usize,
     cur_no: i32,
     next_no: i32,
@@ -188,14 +183,19 @@ impl EraStreamReader {
                     .unwrap_or("")
                     .to_string()
             });
-        Ok(Self::from_str(&text, filename, use_rename))
+        Ok(Self::from_owned(text, filename, use_rename))
     }
 
     pub fn from_str(content: &str, filename: impl Into<String>, use_rename: bool) -> Self {
+        Self::from_owned(content.to_owned(), filename, use_rename)
+    }
+
+    pub fn from_owned(content: String, filename: impl Into<String>, use_rename: bool) -> Self {
         Self {
             filename: filename.into(),
             use_rename,
-            lines: split_era_lines(content),
+            line_ranges: era_line_ranges(&content),
+            content,
             cursor: 0,
             cur_no: 0,
             next_no: 0,
@@ -216,14 +216,10 @@ impl EraStreamReader {
     }
 
     pub fn read_line(&mut self) -> Option<String> {
-        if self.cursor >= self.lines.len() {
-            return None;
-        }
+        let (start, end) = self.read_line_span()?;
         self.next_no += 1;
         self.cur_no = self.next_no;
-        let line = self.lines[self.cursor].clone();
-        self.cursor += 1;
-        Some(line)
+        Some(self.content[start..end].to_owned())
     }
 
     pub fn read_enabled_line(
@@ -232,62 +228,93 @@ impl EraStreamReader {
         rename: Option<&RenameMap>,
         lex_opts: &LexOptions,
     ) -> Result<Option<StringStream>, EmueraError> {
+        Ok(self.read_enabled_line_str(disabled, rename, lex_opts)?.map(|line| {
+            let mut st = StringStream::new(&line);
+            LexicalAnalyzer::skip_white_space(&mut st, lex_opts);
+            st
+        }))
+    }
+
+    pub fn read_enabled_line_str(
+        &mut self,
+        disabled: bool,
+        rename: Option<&RenameMap>,
+        lex_opts: &LexOptions,
+    ) -> Result<Option<Cow<'_, str>>, EmueraError> {
+        Ok(self.read_enabled_line_numbered(disabled, rename, lex_opts)?.map(|(_, line)| line))
+    }
+
+    /// Returns the opening physical line number along with the borrowed or joined line.
+    pub fn read_enabled_line_numbered(
+        &mut self,
+        disabled: bool,
+        rename: Option<&RenameMap>,
+        lex_opts: &LexOptions,
+    ) -> Result<Option<(i32, Cow<'_, str>)>, EmueraError> {
+        enum ReadyLine {
+            Span(usize, usize),
+            Owned(String),
+        }
+        let rename = rename.filter(|_| self.use_rename);
         self.cur_no = self.next_no;
-        loop {
-            let Some(mut line) = self.read_line_raw() else {
+        let ready = loop {
+            let Some((start, end)) = self.read_line_span() else {
                 return Ok(None);
             };
             self.cur_no += 1;
             self.next_no += 1;
-            if line.is_empty() {
+            if start == end {
                 continue;
             }
-            if self.use_rename
-                && let Some(map) = rename
-            {
-                line = map.apply(&line);
-            }
-            let mut st = StringStream::new(&line);
-            LexicalAnalyzer::skip_white_space(&mut st, lex_opts);
-            if st.eos() {
+            let raw = &self.content[start..end];
+            let line = rename.map_or(Cow::Borrowed(raw), |map| map.apply_cow(raw));
+            let Some(first) = skip_line_white_space(&line, lex_opts).chars().next() else {
                 continue;
-            }
+            };
             // Private mod v13: ignore `{` / `}` inside [SKIPSTART]..[SKIPEND] (disabled = true).
             if !disabled {
-                if st.current() == '}' {
+                if first == '}' {
                     return Err(EmueraError::code_at(
                         "予期しない行連結終端記号'}'が見つかりました",
                         ScriptPosition::new(self.filename.clone(), self.cur_no),
                     ));
                 }
-                if st.current() == '{' {
+                if first == '{' {
                     if line.trim() != "{" {
                         return Err(EmueraError::code_at(
                             "行連結始端記号'{'の行に'{'以外の文字を含めることはできません",
                             ScriptPosition::new(self.filename.clone(), self.cur_no),
                         ));
                     }
-                    break;
+                    break ReadyLine::Owned(self.read_continuation(rename)?);
                 }
             }
-            return Ok(Some(st));
-        }
+            break match line {
+                Cow::Borrowed(_) => ReadyLine::Span(start, end),
+                Cow::Owned(line) => ReadyLine::Owned(line),
+            };
+        };
+        let line = match ready {
+            ReadyLine::Span(start, end) => Cow::Borrowed(&self.content[start..end]),
+            ReadyLine::Owned(line) => Cow::Owned(line),
+        };
+        Ok(Some((self.cur_no, line)))
+    }
+
+    fn read_continuation(&mut self, rename: Option<&RenameMap>) -> Result<String, EmueraError> {
 
         // Line continuation block `{ ... }` keeping `cur_no` on the opening `{` line.
         let mut buf = String::new();
         loop {
-            let Some(mut line) = self.read_line_raw() else {
+            let Some((start, end)) = self.read_line_span() else {
                 return Err(EmueraError::code_at(
                     "行連結始端記号'{'が使われましたが終端記号'}'が見つかりません",
                     ScriptPosition::new(self.filename.clone(), self.cur_no),
                 ));
             };
             self.next_no += 1;
-            if self.use_rename
-                && let Some(map) = rename
-            {
-                line = map.apply(&line);
-            }
+            let raw = &self.content[start..end];
+            let line = rename.map_or(Cow::Borrowed(raw), |map| map.apply_cow(raw));
             let test = line.trim_start();
             if let Some(first) = test.chars().next() {
                 if first == '}' {
@@ -300,7 +327,7 @@ impl EraStreamReader {
                     break;
                 }
                 // Private mod v3: only a standalone `{` on its line is a nested opener, avoiding `{VAR}` false positives.
-                if first == '{' && test.chars().count() == 1 {
+                if test == "{" {
                     return Err(EmueraError::code_at(
                         "予期しない行連結始端記号'{'が見つかりました",
                         ScriptPosition::new(self.filename.clone(), self.next_no),
@@ -310,18 +337,33 @@ impl EraStreamReader {
             buf.push_str(&line);
             buf.push_str(&self.replace_continuation_br);
         }
-        let mut st = StringStream::new(&buf);
-        LexicalAnalyzer::skip_white_space(&mut st, lex_opts);
-        Ok(Some(st))
+        Ok(buf)
     }
 
-    fn read_line_raw(&mut self) -> Option<String> {
-        if self.cursor >= self.lines.len() {
-            return None;
-        }
-        let line = self.lines[self.cursor].clone();
+    fn read_line_span(&mut self) -> Option<(usize, usize)> {
+        let span = *self.line_ranges.get(self.cursor)?;
         self.cursor += 1;
-        Some(line)
+        Some(span)
+    }
+}
+
+/// Skip the same leading whitespace and active comment prefixes as the lexer.
+pub fn skip_line_white_space<'a>(mut line: &'a str, opts: &LexOptions) -> &'a str {
+    loop {
+        match line.chars().next() {
+            Some(' ' | '\t') => line = &line[1..],
+            Some('　') if opts.system_allow_full_space => line = &line['　'.len_utf8()..],
+            Some(';') => {
+                if line.starts_with(";!;") || line.starts_with(";^;")
+                    || (opts.debug_mode && line.starts_with(";#;"))
+                {
+                    line = &line[3..];
+                } else {
+                    return &line[line.len()..];
+                }
+            }
+            _ => return line,
+        }
     }
 }
 
@@ -589,5 +631,53 @@ mod tests {
         assert_eq!(rels, vec!["sub\\Chara0.CSV", "Chara1.csv", "Chara2.csv"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn enabled_line_str_matches_stream() {
+    let opts = LexOptions::default();
+    for separator in ["", ",", " "] {
+        for (source, disabled) in [
+            ("\r\n ;comment\r  ;^; PRINT 日本語\n", false),
+            (";!;{", false),
+            ("{\r\n{VAR}\r日本語\n}\n", false),
+            ("{\n {\n}", false),
+            ("{\n} trailing", false),
+            ("{\n日本語", false),
+            ("{\n}\n", true),
+        ] {
+            let mut borrowed = EraStreamReader::from_str(source, "test.erb", false);
+            borrowed.set_replace_continuation_br(separator);
+            let mut legacy = borrowed.clone();
+            loop {
+                let line = borrowed.read_enabled_line_str(disabled, None, &opts)
+                    .map(|line| line.map(Cow::into_owned)).map_err(|e| e.to_string());
+                let stream = legacy.read_enabled_line(disabled, None, &opts)
+                    .map(|line| line.map(|st| st.row_string())).map_err(|e| e.to_string());
+                assert_eq!(line, stream, "{source:?}");
+                assert_eq!(borrowed.line_no(), legacy.line_no());
+                match (source, &line) {
+                    (";!;{", Err(message)) => assert!(message.contains(
+                        "行連結始端記号'{'の行に'{'以外の文字を含めることはできません"
+                    )),
+                    ("{\n {\n}", Err(message)) => assert!(message.contains(
+                        "予期しない行連結始端記号'{'が見つかりました"
+                    )),
+                    (";!;{" | "{\n {\n}", _) => panic!("expected a continuation error"),
+                    ("{\r\n{VAR}\r日本語\n}\n", Ok(Some(line))) => {
+                        assert_eq!(line, &format!("{{VAR}}{separator}日本語{separator}"));
+                    }
+                    ("{\n}\n", Ok(Some(line))) => {
+                        assert_eq!(line, if borrowed.line_no() == 1 { "{" } else { "}" });
+                    }
+                    _ => {}
+                }
+                if !matches!(line, Ok(Some(_))) {
+                    break;
+                }
+            }
+        }
     }
 }

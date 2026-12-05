@@ -2,6 +2,8 @@
 
 use std::sync::{Condvar, Mutex};
 
+const MAX_LOAD_WORKERS: usize = 8;
+
 /// Stack of worker threads: like the loading thread itself (CLI / GUI session, 256 MB), since a
 /// `{ ... }` block of thousands of joined lines parses into a very deep expression tree.
 /// Only reserved address space; pages are committed as the stack actually grows.
@@ -23,14 +25,14 @@ pub fn for_each_ordered<T: Sync, R: Send>(
     produce: impl Fn(&T) -> R + Sync,
     mut consume: impl FnMut(usize, R),
 ) {
-    let workers = worker_count(items.len(), usize::MAX);
+    let workers = worker_count(items.len(), MAX_LOAD_WORKERS);
     if workers <= 1 {
         for (i, item) in items.iter().enumerate() {
             consume(i, produce(item));
         }
         return;
     }
-    let window = (workers * 4).max(16);
+    let window = (workers * 2).max(8);
     struct WindowState {
         next: usize,
         consumed: usize,

@@ -80,17 +80,25 @@ impl RenameMap {
     /// `[[...]]`, so the candidates are the `[[` .. `]]` spans of the current text. Entries are still
     /// applied in insertion order, so a replacement that produces a later entry's key chains as before.
     pub fn apply(&self, line: &str) -> String {
+        self.apply_cow(line).into_owned()
+    }
+
+    pub fn apply_cow<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
         if self.entries.is_empty() || !line.contains("[[") || !line.contains("]]") {
-            return line.to_string();
+            return Cow::Borrowed(line);
         }
-        let mut out = line.to_string();
-        let mut after: Option<usize> = None;
-        while let Some(idx) = self.first_entry_in(&out, after) {
+        let Some(mut idx) = self.first_entry_in(line, None) else {
+            return Cow::Borrowed(line);
+        };
+        let (key, value) = &self.entries[idx];
+        let mut out = line.replace(key.as_str(), value.as_str());
+        while let Some(next) = self.first_entry_in(&out, Some(idx)) {
+            idx = next;
             let (key, value) = &self.entries[idx];
             out = out.replace(key.as_str(), value.as_str());
-            after = Some(idx);
         }
-        out
+        Cow::Owned(out)
     }
 
     /// Smallest entry index (greater than `after`) whose key occurs in `s`.
@@ -141,4 +149,14 @@ mod tests {
         assert_eq!(map.apply("[[[X]]]] [[Y]] [[X]]"), "[1]] [[Y]] 1");
         assert_eq!(map.apply("no brackets"), "no brackets");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn apply_cow_borrows_on_miss_and_chains_on_match() {
+    use std::borrow::Cow;
+    let map = RenameMap::from_text("[[B]],A\n結果,B\n");
+    assert!(matches!(map.apply_cow("[[UNKNOWN]]"), Cow::Borrowed("[[UNKNOWN]]")));
+    assert!(matches!(map.apply_cow("plain"), Cow::Borrowed("plain")));
+    assert!(matches!(map.apply_cow("[[A]]"), Cow::Owned(value) if value == "結果"));
 }
