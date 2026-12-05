@@ -651,6 +651,7 @@ fn enabled_line_str_matches_stream() {
             let mut borrowed = EraStreamReader::from_str(source, "test.erb", false);
             borrowed.set_replace_continuation_br(separator);
             let mut legacy = borrowed.clone();
+            let mut seen = Vec::new();
             loop {
                 let line = borrowed.read_enabled_line_str(disabled, None, &opts)
                     .map(|line| line.map(Cow::into_owned)).map_err(|e| e.to_string());
@@ -658,25 +659,44 @@ fn enabled_line_str_matches_stream() {
                     .map(|line| line.map(|st| st.row_string())).map_err(|e| e.to_string());
                 assert_eq!(line, stream, "{source:?}");
                 assert_eq!(borrowed.line_no(), legacy.line_no());
-                match (source, &line) {
-                    (";!;{", Err(message)) => assert!(message.contains(
-                        "行連結始端記号'{'の行に'{'以外の文字を含めることはできません"
-                    )),
-                    ("{\n {\n}", Err(message)) => assert!(message.contains(
-                        "予期しない行連結始端記号'{'が見つかりました"
-                    )),
-                    (";!;{" | "{\n {\n}", _) => panic!("expected a continuation error"),
-                    ("{\r\n{VAR}\r日本語\n}\n", Ok(Some(line))) => {
-                        assert_eq!(line, &format!("{{VAR}}{separator}日本語{separator}"));
+                match &line {
+                    Ok(Some(text)) => seen.push((borrowed.line_no(), text.clone())),
+                    Ok(None) => break,
+                    Err(message) => {
+                        match source {
+                            ";!;{" => assert!(message.contains(
+                                "行連結始端記号'{'の行に'{'以外の文字を含めることはできません"
+                            )),
+                            "{\n {\n}" => assert!(message.contains(
+                                "予期しない行連結始端記号'{'が見つかりました"
+                            )),
+                            "{\n} trailing" => assert!(message.contains(
+                                "行連結終端記号'}'の行に'}'以外の文字を含めることはできません"
+                            )),
+                            "{\n日本語" => assert!(message.contains(
+                                "行連結始端記号'{'が使われましたが終端記号'}'が見つかりません"
+                            )),
+                            other => panic!("unexpected error on {other:?}: {message}"),
+                        }
+                        seen.clear();
+                        break;
                     }
-                    ("{\n}\n", Ok(Some(line))) => {
-                        assert_eq!(line, if borrowed.line_no() == 1 { "{" } else { "}" });
-                    }
-                    _ => {}
                 }
-                if !matches!(line, Ok(Some(_))) {
-                    break;
+            }
+            match (source, disabled) {
+                ("\r\n ;comment\r  ;^; PRINT 日本語\n", false) => {
+                    assert_eq!(seen, vec![(3, "  ;^; PRINT 日本語".to_owned())]);
                 }
+                ("{\r\n{VAR}\r日本語\n}\n", false) => {
+                    assert_eq!(seen, vec![(1, format!("{{VAR}}{separator}日本語{separator}"))]);
+                }
+                ("{\n}\n", true) => {
+                    assert_eq!(seen, vec![(1, "{".to_owned()), (2, "}".to_owned())]);
+                }
+                (";!;{" | "{\n {\n}" | "{\n} trailing" | "{\n日本語", false) => {
+                    assert!(seen.is_empty(), "expected continuation error for {source:?}");
+                }
+                other => panic!("unhandled test case {other:?}"),
             }
         }
     }

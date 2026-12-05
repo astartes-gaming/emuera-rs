@@ -94,7 +94,7 @@ impl<V> CompactIndexMap<V> {
         Self { entries: Box::new([]) }
     }
 
-    pub fn from_sorted_dedup(entries: Vec<(u32, V)>) -> Self {
+    fn from_sorted_dedup(entries: Vec<(u32, V)>) -> Self {
         Self { entries: entries.into_boxed_slice() }
     }
 
