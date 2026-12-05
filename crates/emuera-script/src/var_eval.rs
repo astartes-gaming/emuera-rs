@@ -4,11 +4,10 @@ use crate::value::{EvalContext, Value};
 use emuera_core::{EmueraError, PositionRef};
 use emuera_data::game_base::EMUERA_INTERNAL_VERSION;
 use emuera_data::{
-    CharacterData, CsvNameTable, LocalStore, UserDefCharaArray, UserDefinedVarStorage,
-    VariableCode,
+    CharacterData, CompactIndexMap, CsvNameTable, LocalStore, UserDefCharaArray,
+    UserDefinedVarStorage, VariableCode,
 };
 use crate::regex_util::{self, Regex};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvStrField {
@@ -582,14 +581,14 @@ pub fn set_var_int_at(
                 UserDefinedVarStorage::Int2D(a) => {
                     let i0 = check_bound(indices[0], a.d0, name, 1)?;
                     let i1 = check_bound(indices[1], a.d1, name, 2)?;
-                    *a.get_mut(i0, i1).unwrap() = value;
+                    a.set(i0, i1, value);
                     Ok(())
                 }
                 UserDefinedVarStorage::Int3D(a) => {
                     let i0 = check_bound(indices[0], a.d0, name, 1)?;
                     let i1 = check_bound(indices[1], a.d1, name, 2)?;
                     let i2 = check_bound(indices[2], a.d2, name, 3)?;
-                    *a.get_mut(i0, i1, i2).unwrap() = value;
+                    a.set(i0, i1, i2, value);
                     Ok(())
                 }
                 _ => Err(EmueraError::code(format!(
@@ -609,7 +608,7 @@ pub fn set_var_int_at(
                 Some(UserDefCharaArray::Int2D(a)) => {
                     let i1 = check_bound(indices[1], a.d0, name, 2)?;
                     let i2 = check_bound(indices[2], a.d1, name, 3)?;
-                    *a.get_mut(i1, i2).unwrap() = value;
+                    a.set(i1, i2, value);
                     Ok(())
                 }
                 _ => Err(EmueraError::code(format!(
@@ -669,15 +668,15 @@ pub fn plus_var_int(
             match storage {
                 UserDefinedVarStorage::Int1D(v) => v[indices[0] as usize] = next,
                 UserDefinedVarStorage::Int2D(a) => {
-                    *a.get_mut(indices[0] as usize, indices[1] as usize).unwrap() = next;
+                    a.set(indices[0] as usize, indices[1] as usize, next);
                 }
                 UserDefinedVarStorage::Int3D(a) => {
-                    *a.get_mut(
+                    a.set(
                         indices[0] as usize,
                         indices[1] as usize,
                         indices[2] as usize,
-                    )
-                    .unwrap() = next;
+                        next,
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -687,7 +686,7 @@ pub fn plus_var_int(
             match ch.user_def_vars.get_mut(*slot as usize).unwrap() {
                 UserDefCharaArray::Int1D(v) => v[indices[1] as usize] = next,
                 UserDefCharaArray::Int2D(a) => {
-                    *a.get_mut(indices[1] as usize, indices[2] as usize).unwrap() = next;
+                    a.set(indices[1] as usize, indices[2] as usize, next);
                 }
                 _ => unreachable!(),
             }
@@ -757,14 +756,14 @@ pub fn set_var_str_at(
                 UserDefinedVarStorage::Str2D(a) => {
                     let i0 = check_bound(indices[0], a.d0, name, 1)?;
                     let i1 = check_bound(indices[1], a.d1, name, 2)?;
-                    *a.get_mut(i0, i1).unwrap() = Some(value);
+                    a.set(i0, i1, Some(value));
                     Ok(())
                 }
                 UserDefinedVarStorage::Str3D(a) => {
                     let i0 = check_bound(indices[0], a.d0, name, 1)?;
                     let i1 = check_bound(indices[1], a.d1, name, 2)?;
                     let i2 = check_bound(indices[2], a.d2, name, 3)?;
-                    *a.get_mut(i0, i1, i2).unwrap() = Some(value);
+                    a.set(i0, i1, i2, Some(value));
                     Ok(())
                 }
                 _ => Err(EmueraError::code(format!(
@@ -784,7 +783,7 @@ pub fn set_var_str_at(
                 Some(UserDefCharaArray::Str2D(a)) => {
                     let i1 = check_bound(indices[1], a.d0, name, 2)?;
                     let i2 = check_bound(indices[2], a.d1, name, 3)?;
-                    *a.get_mut(i1, i2).unwrap() = Some(value);
+                    a.set(i1, i2, Some(value));
                     Ok(())
                 }
                 _ => Err(EmueraError::code(format!(
@@ -1084,7 +1083,7 @@ fn set_builtin_int(
             let a = &mut ch.data_integer_array_2d[code.slot_index()];
             let i1 = check_bound(indices[1], a.d0, name, 2)?;
             let i2 = check_bound(indices[2], a.d1, name, 3)?;
-            *a.get_mut(i1, i2).unwrap() = value;
+            a.set(i1, i2, value);
         } else if code.is_array_1d() {
             let a = &mut ch.data_integer_array[code.slot_index()];
             let i1 = check_bound(indices[1], a.len(), name, 2)?;
@@ -1100,12 +1099,12 @@ fn set_builtin_int(
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
         let i2 = check_bound(indices[2], a.d2, name, 3)?;
-        *a.get_mut(i0, i1, i2).unwrap() = value;
+        a.set(i0, i1, i2, value);
     } else if code.is_array_2d() {
         let a = &mut vars.data_integer_array_2d[code.slot_index()];
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
-        *a.get_mut(i0, i1).unwrap() = value;
+        a.set(i0, i1, value);
     } else if code.is_array_1d() {
         let a = &mut vars.data_integer_array[code.slot_index()];
         let i0 = check_bound(indices[0], a.len(), name, 1)?;
@@ -1131,7 +1130,7 @@ fn set_builtin_str(
             let a = &mut ch.data_string_array_2d[code.slot_index()];
             let i1 = check_bound(indices[1], a.d0, name, 2)?;
             let i2 = check_bound(indices[2], a.d1, name, 3)?;
-            *a.get_mut(i1, i2).unwrap() = Some(value);
+            a.set(i1, i2, Some(value));
         } else if code.is_array_1d() {
             let a = &mut ch.data_string_array[code.slot_index()];
             let i1 = check_bound(indices[1], a.len(), name, 2)?;
@@ -1147,12 +1146,12 @@ fn set_builtin_str(
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
         let i2 = check_bound(indices[2], a.d2, name, 3)?;
-        *a.get_mut(i0, i1, i2).unwrap() = Some(value);
+        a.set(i0, i1, i2, Some(value));
     } else if code.is_array_2d() {
         let a = &mut vars.data_string_array_2d[code.slot_index()];
         let i0 = check_bound(indices[0], a.d0, name, 1)?;
         let i1 = check_bound(indices[1], a.d1, name, 2)?;
-        *a.get_mut(i0, i1).unwrap() = Some(value);
+        a.set(i0, i1, Some(value));
     } else if code.is_array_1d() {
         let a = &mut vars.data_string_array[code.slot_index()];
         let i0 = check_bound(indices[0], a.len(), name, 1)?;
@@ -1237,10 +1236,10 @@ pub fn csv_str(
         .get_character_template_use_sp(no, sp, ctx.config.compati_sp_chara)
         .ok_or_else(|| EmueraError::code("定義していないキャラクタを参照しようとしました"))?;
     Ok(match field {
-        CsvStrField::CallName => tmpl.callname.clone().unwrap_or_default(),
-        CsvStrField::Name => tmpl.name.clone().unwrap_or_default(),
-        CsvStrField::NickName => tmpl.nickname.clone().unwrap_or_default(),
-        CsvStrField::MasterName => tmpl.mastername.clone().unwrap_or_default(),
+        CsvStrField::CallName => tmpl.callname.as_deref().unwrap_or("").to_owned(),
+        CsvStrField::Name => tmpl.name.as_deref().unwrap_or("").to_owned(),
+        CsvStrField::NickName => tmpl.nickname.as_deref().unwrap_or("").to_owned(),
+        CsvStrField::MasterName => tmpl.mastername.as_deref().unwrap_or("").to_owned(),
         CsvStrField::CStr => {
             let cstr_len = ctx.constant.character_str_array_length[VariableCode::CSTR.slot_index()];
             if arg2 < 0 || (arg2 as usize) >= cstr_len {
@@ -1248,8 +1247,9 @@ pub fn csv_str(
             }
             tmpl.cstr
                 .get(&(arg2 as usize))
-                .cloned()
-                .unwrap_or_default()
+                .map(|s| s.as_ref())
+                .unwrap_or("")
+                .to_owned()
         }
     })
 }
@@ -1265,7 +1265,7 @@ pub fn csv_int(
         .constant
         .get_character_template_use_sp(no, sp, ctx.config.compati_sp_chara)
         .ok_or_else(|| EmueraError::code("定義していないキャラクタを参照しようとしました"))?;
-    let (var_code, map): (VariableCode, &HashMap<usize, i64>) = match field {
+    let (var_code, map): (VariableCode, &CompactIndexMap<i64>) = match field {
         CsvIntField::Base => (VariableCode::BASE, &tmpl.maxbase),
         CsvIntField::Mark => (VariableCode::MARK, &tmpl.mark),
         CsvIntField::Abl => (VariableCode::ABL, &tmpl.abl),
@@ -1769,41 +1769,20 @@ fn permute_var_first_dim(
                 }
             }
         }
-        (VarTarget::Builtin(code), [_d0, d1]) => {
+        (VarTarget::Builtin(code), [_d0, _d1]) => {
             let vars = ctx.vars.as_mut()?;
             if code.is_int() {
-                let arr = &mut vars.data_integer_array_2d[code.slot_index()];
-                let orig = arr.data.clone();
-                for (dst, &src) in perm.iter().enumerate() {
-                    arr.data[dst * d1..(dst + 1) * d1]
-                        .copy_from_slice(&orig[src * d1..(src + 1) * d1]);
-                }
+                vars.data_integer_array_2d[code.slot_index()].permute_first_dim(perm);
             } else {
-                let arr = &mut vars.data_string_array_2d[code.slot_index()];
-                let orig = arr.data.clone();
-                for (dst, &src) in perm.iter().enumerate() {
-                    arr.data[dst * d1..(dst + 1) * d1]
-                        .clone_from_slice(&orig[src * d1..(src + 1) * d1]);
-                }
+                vars.data_string_array_2d[code.slot_index()].permute_first_dim(perm);
             }
         }
-        (VarTarget::Builtin(code), [_d0, d1, d2]) => {
-            let stride = d1 * d2;
+        (VarTarget::Builtin(code), [_d0, _d1, _d2]) => {
             let vars = ctx.vars.as_mut()?;
             if code.is_int() {
-                let arr = &mut vars.data_integer_array_3d[code.slot_index()];
-                let orig = arr.data.clone();
-                for (dst, &src) in perm.iter().enumerate() {
-                    arr.data[dst * stride..(dst + 1) * stride]
-                        .copy_from_slice(&orig[src * stride..(src + 1) * stride]);
-                }
+                vars.data_integer_array_3d[code.slot_index()].permute_first_dim(perm);
             } else {
-                let arr = &mut vars.data_string_array_3d[code.slot_index()];
-                let orig = arr.data.clone();
-                for (dst, &src) in perm.iter().enumerate() {
-                    arr.data[dst * stride..(dst + 1) * stride]
-                        .clone_from_slice(&orig[src * stride..(src + 1) * stride]);
-                }
+                vars.data_string_array_3d[code.slot_index()].permute_first_dim(perm);
             }
         }
         (VarTarget::Local { code, sub_key }, [_d0]) => {
@@ -1832,42 +1811,16 @@ fn permute_var_first_dim(
                         v[dst] = orig[src];
                     }
                 }
-                UserDefinedVarStorage::Int2D(a) => {
-                    let orig = a.data.clone();
-                    for (dst, &src) in perm.iter().enumerate() {
-                        a.data[dst * a.d1..(dst + 1) * a.d1]
-                            .copy_from_slice(&orig[src * a.d1..(src + 1) * a.d1]);
-                    }
-                }
-                UserDefinedVarStorage::Int3D(a) => {
-                    let stride = a.d1 * a.d2;
-                    let orig = a.data.clone();
-                    for (dst, &src) in perm.iter().enumerate() {
-                        a.data[dst * stride..(dst + 1) * stride]
-                            .copy_from_slice(&orig[src * stride..(src + 1) * stride]);
-                    }
-                }
+                UserDefinedVarStorage::Int2D(a) => a.permute_first_dim(perm),
+                UserDefinedVarStorage::Int3D(a) => a.permute_first_dim(perm),
                 UserDefinedVarStorage::Str1D(v) => {
                     let orig = v.clone();
                     for (dst, &src) in perm.iter().enumerate() {
                         v[dst] = orig[src].clone();
                     }
                 }
-                UserDefinedVarStorage::Str2D(a) => {
-                    let orig = a.data.clone();
-                    for (dst, &src) in perm.iter().enumerate() {
-                        a.data[dst * a.d1..(dst + 1) * a.d1]
-                            .clone_from_slice(&orig[src * a.d1..(src + 1) * a.d1]);
-                    }
-                }
-                UserDefinedVarStorage::Str3D(a) => {
-                    let stride = a.d1 * a.d2;
-                    let orig = a.data.clone();
-                    for (dst, &src) in perm.iter().enumerate() {
-                        a.data[dst * stride..(dst + 1) * stride]
-                            .clone_from_slice(&orig[src * stride..(src + 1) * stride]);
-                    }
-                }
+                UserDefinedVarStorage::Str2D(a) => a.permute_first_dim(perm),
+                UserDefinedVarStorage::Str3D(a) => a.permute_first_dim(perm),
             }
         }
         (VarTarget::UserPrivate(_), [_, ..]) => permute_first_dim_generic(var, perm, &lens, ctx)?,

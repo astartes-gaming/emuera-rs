@@ -4,6 +4,7 @@ use crate::var_code::{
     COUNT_INTEGER_ARRAY_2D, COUNT_INTEGER_ARRAY_3D, COUNT_STRING_ARRAY, COUNT_STRING_ARRAY_2D,
     COUNT_STRING_ARRAY_3D, VariableCode,
 };
+use emuera_core::stream::skip_line_white_space;
 use emuera_core::{
     Config, DiagnosticSink, EmueraError, EraStreamReader, LexOptions, LexicalAnalyzer,
     ScriptPosition, StringStream, WarningLevel, discover_files,
@@ -82,25 +83,155 @@ impl CsvNameTable {
     }
 }
 
+/// Compact sorted `(index, value)` map for sparse character CSV tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactIndexMap<V> {
+    entries: Box<[(u32, V)]>,
+}
+
+impl<V> CompactIndexMap<V> {
+    pub fn new() -> Self {
+        Self { entries: Box::new([]) }
+    }
+
+    pub fn from_sorted_dedup(entries: Vec<(u32, V)>) -> Self {
+        Self { entries: entries.into_boxed_slice() }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, key: &usize) -> Option<&V> {
+        let k = u32::try_from(*key).ok()?;
+        let idx = self.entries.binary_search_by_key(&k, |&(ek, _)| ek).ok()?;
+        Some(&self.entries[idx].1)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &V)> {
+        self.entries.iter().map(|(k, v)| (*k as usize, v))
+    }
+}
+
+#[derive(Debug, Default)]
+struct IndexMapBuilder<V>(Vec<(u32, V)>);
+
+impl<V> IndexMapBuilder<V> {
+    fn insert(&mut self, idx: usize, val: V) -> bool {
+        let key = u32::try_from(idx).expect("CSV index fits in u32");
+        if self.0.last().is_none_or(|&(last, _)| key > last) {
+            self.0.push((key, val));
+            return false;
+        }
+        match self.0.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(pos) => {
+                self.0[pos].1 = val;
+                true
+            }
+            Err(pos) => {
+                self.0.insert(pos, (key, val));
+                false
+            }
+        }
+    }
+
+    fn finish(self) -> CompactIndexMap<V> {
+        CompactIndexMap::from_sorted_dedup(self.0)
+    }
+}
+
+#[derive(Debug)]
+struct CharacterTemplateBuilder {
+    no: i64,
+    csv_no: i64,
+    name: Option<Box<str>>,
+    callname: Option<Box<str>>,
+    nickname: Option<Box<str>>,
+    mastername: Option<Box<str>>,
+    maxbase: IndexMapBuilder<i64>,
+    mark: IndexMapBuilder<i64>,
+    exp: IndexMapBuilder<i64>,
+    abl: IndexMapBuilder<i64>,
+    talent: IndexMapBuilder<i64>,
+    relation: IndexMapBuilder<i64>,
+    cflag: IndexMapBuilder<i64>,
+    equip: IndexMapBuilder<i64>,
+    juel: IndexMapBuilder<i64>,
+    cstr: IndexMapBuilder<Box<str>>,
+}
+
+impl CharacterTemplateBuilder {
+    fn new(no: i64) -> Self {
+        Self {
+            no,
+            csv_no: 0,
+            name: None,
+            callname: None,
+            nickname: None,
+            mastername: None,
+            maxbase: IndexMapBuilder(Vec::new()),
+            mark: IndexMapBuilder(Vec::new()),
+            exp: IndexMapBuilder(Vec::new()),
+            abl: IndexMapBuilder(Vec::new()),
+            talent: IndexMapBuilder(Vec::new()),
+            relation: IndexMapBuilder(Vec::new()),
+            cflag: IndexMapBuilder(Vec::new()),
+            equip: IndexMapBuilder(Vec::new()),
+            juel: IndexMapBuilder(Vec::new()),
+            cstr: IndexMapBuilder(Vec::new()),
+        }
+    }
+
+    fn build(self) -> CharacterTemplate {
+        CharacterTemplate {
+            no: self.no,
+            csv_no: self.csv_no,
+            is_sp_chara: false,
+            name: self.name,
+            callname: self.callname,
+            nickname: self.nickname,
+            mastername: self.mastername,
+            maxbase: self.maxbase.finish(),
+            mark: self.mark.finish(),
+            exp: self.exp.finish(),
+            abl: self.abl.finish(),
+            talent: self.talent.finish(),
+            relation: self.relation.finish(),
+            cflag: self.cflag.finish(),
+            equip: self.equip.finish(),
+            juel: self.juel.finish(),
+            cstr: self.cstr.finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterTemplate {
     pub no: i64,
     pub csv_no: i64,
     pub is_sp_chara: bool,
-    pub name: Option<String>,
-    pub callname: Option<String>,
-    pub nickname: Option<String>,
-    pub mastername: Option<String>,
-    pub maxbase: HashMap<usize, i64>,
-    pub mark: HashMap<usize, i64>,
-    pub exp: HashMap<usize, i64>,
-    pub abl: HashMap<usize, i64>,
-    pub talent: HashMap<usize, i64>,
-    pub relation: HashMap<usize, i64>,
-    pub cflag: HashMap<usize, i64>,
-    pub equip: HashMap<usize, i64>,
-    pub juel: HashMap<usize, i64>,
-    pub cstr: HashMap<usize, String>,
+    pub name: Option<Box<str>>,
+    pub callname: Option<Box<str>>,
+    pub nickname: Option<Box<str>>,
+    pub mastername: Option<Box<str>>,
+    pub maxbase: CompactIndexMap<i64>,
+    pub mark: CompactIndexMap<i64>,
+    pub exp: CompactIndexMap<i64>,
+    pub abl: CompactIndexMap<i64>,
+    pub talent: CompactIndexMap<i64>,
+    pub relation: CompactIndexMap<i64>,
+    pub cflag: CompactIndexMap<i64>,
+    pub equip: CompactIndexMap<i64>,
+    pub juel: CompactIndexMap<i64>,
+    pub cstr: CompactIndexMap<Box<str>>,
 }
 
 impl CharacterTemplate {
@@ -113,16 +244,16 @@ impl CharacterTemplate {
             callname: None,
             nickname: None,
             mastername: None,
-            maxbase: HashMap::new(),
-            mark: HashMap::new(),
-            exp: HashMap::new(),
-            abl: HashMap::new(),
-            talent: HashMap::new(),
-            relation: HashMap::new(),
-            cflag: HashMap::new(),
-            equip: HashMap::new(),
-            juel: HashMap::new(),
-            cstr: HashMap::new(),
+            maxbase: CompactIndexMap::new(),
+            mark: CompactIndexMap::new(),
+            exp: CompactIndexMap::new(),
+            abl: CompactIndexMap::new(),
+            talent: CompactIndexMap::new(),
+            relation: CompactIndexMap::new(),
+            cflag: CompactIndexMap::new(),
+            equip: CompactIndexMap::new(),
+            juel: CompactIndexMap::new(),
+            cstr: CompactIndexMap::new(),
         }
     }
 
@@ -439,25 +570,13 @@ impl ConstantData {
         data.load_var_ext(csv_dir, config, diag)?;
 
         for tmpl in &data.character_templates {
-            if let Some(n) = &tmpl.name
-                && !n.is_empty()
-            {
-                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
-            }
-            if let Some(n) = &tmpl.callname
-                && !n.is_empty()
-            {
-                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
-            }
-            if let Some(n) = &tmpl.nickname
-                && !n.is_empty()
-            {
-                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
-            }
-            if let Some(n) = &tmpl.mastername
-                && !n.is_empty()
-            {
-                data.relation_dic.entry(n.clone()).or_insert(tmpl.no);
+            for name_opt in [&tmpl.name, &tmpl.callname, &tmpl.nickname, &tmpl.mastername] {
+                if let Some(n) = name_opt.as_deref()
+                    && !n.is_empty()
+                    && !data.relation_dic.contains_key(n)
+                {
+                    data.relation_dic.insert(n.to_owned(), tmpl.no);
+                }
             }
         }
 
@@ -1270,49 +1389,59 @@ impl ConstantData {
             system_allow_full_space: config.system_allow_full_space,
             ..LexOptions::default()
         };
-        let mut tmpl: Option<CharacterTemplate> = None;
+        let mut tmpl: Option<CharacterTemplateBuilder> = None;
 
-        while let Some(st) = reader.read_enabled_line(false, None, &lex_opts)? {
-            let pos = ScriptPosition::new(reader.filename(), reader.line_no());
-            let line = st.substring_from_current();
-            let tokens: Vec<&str> = line.split(',').collect();
-            if tokens.len() < 2 {
-                diag.warn("\",\"が必要です", Some(pos), WarningLevel::Warn);
+        while let Some((line_no, raw_line)) = reader.read_enabled_line_numbered(false, None, &lex_opts)? {
+            let line = skip_line_white_space(&raw_line, &lex_opts);
+            let mut parts = line.split(',');
+            let t0 = parts.next().unwrap_or("");
+            let Some(t1) = parts.next() else {
+                diag.warn(
+                    "\",\"が必要です",
+                    Some(ScriptPosition::new(csv_name, line_no)),
+                    WarningLevel::Warn,
+                );
                 continue;
-            }
-            if tokens[0].is_empty() {
-                diag.warn("\",\"で始まっています", Some(pos), WarningLevel::Warn);
+            };
+            let t2 = parts.next();
+            if t0.is_empty() {
+                diag.warn(
+                    "\",\"で始まっています",
+                    Some(ScriptPosition::new(csv_name, line_no)),
+                    WarningLevel::Warn,
+                );
                 continue;
             }
             let is_no = if config.ic_variable {
-                tokens[0].eq_ignore_ascii_case("NO") || tokens[0] == "番号"
+                t0.eq_ignore_ascii_case("NO") || t0 == "番号"
             } else {
-                tokens[0] == "NO" || tokens[0] == "番号"
+                t0 == "NO" || t0 == "番号"
             };
             if is_no {
                 if tmpl.is_some() {
-                    diag.warn("番号が二重に定義されました", Some(pos), WarningLevel::Warn);
+                    diag.warn(
+                        "番号が二重に定義されました",
+                        Some(ScriptPosition::new(csv_name, line_no)),
+                        WarningLevel::Warn,
+                    );
                     continue;
                 }
-                let Ok(index) = tokens[1].trim_end().trim_start().parse::<i64>() else {
+                let Ok(index) = t1.trim_end().trim_start().parse::<i64>() else {
                     diag.warn(
-                        format!("{}を整数値に変換できません", tokens[1]),
-                        Some(pos),
+                        format!("{t1}を整数値に変換できません"),
+                        Some(ScriptPosition::new(csv_name, line_no)),
                         WarningLevel::Warn,
                     );
                     continue;
                 };
-                let mut t = CharacterTemplate::new(index);
-                let upper = reader.filename().to_ascii_uppercase();
-                if let Some(idx) = upper.find("CHARA") {
-                    let digits: String = upper[idx + 5..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    t.csv_no = if digits.is_empty() {
+                let mut t = CharacterTemplateBuilder::new(index);
+                if let Some(idx) = csv_name.as_bytes().windows(5).position(|w| w.eq_ignore_ascii_case(b"CHARA")) {
+                    let rest = &csv_name[idx + 5..];
+                    let end = rest.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(rest.len());
+                    t.csv_no = if end == 0 {
                         0
                     } else {
-                        digits.parse().unwrap_or(0)
+                        rest[..end].parse().unwrap_or(0)
                     };
                 }
                 tmpl = Some(t);
@@ -1321,131 +1450,139 @@ impl ConstantData {
             let Some(ref mut t) = tmpl else {
                 diag.warn(
                     "番号が定義される前に他のデータが始まりました",
-                    Some(pos),
+                    Some(ScriptPosition::new(csv_name, line_no)),
                     WarningLevel::Warn,
                 );
                 continue;
             };
-            self.apply_character_template_line(t, &tokens, &pos, diag);
+            self.apply_character_template_line(t, t0, t1, t2, csv_name, line_no, diag);
         }
 
         if let Some(t) = tmpl {
-            self.character_templates.push(t);
+            self.character_templates.push(t.build());
             self.template_index = TemplateIndexCache::default();
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_character_template_line(
         &self,
-        chara: &mut CharacterTemplate,
-        tokens: &[&str],
-        position: &ScriptPosition,
+        chara: &mut CharacterTemplateBuilder,
+        t0: &str,
+        t1: &str,
+        t2: Option<&str>,
+        csv_name: &str,
+        line_no: i32,
         diag: &mut DiagnosticSink,
     ) {
-        let varname = tokens[0].to_ascii_uppercase();
         enum Target<'a> {
             Int {
-                map: &'a mut HashMap<usize, i64>,
+                map: &'a mut IndexMapBuilder<i64>,
                 length: usize,
                 names: Option<&'a HashMap<String, usize>>,
                 err_pos: &'static str,
             },
             Str {
-                map: &'a mut HashMap<usize, String>,
+                map: &'a mut IndexMapBuilder<Box<str>>,
                 length: usize,
                 names: Option<&'a HashMap<String, usize>>,
                 err_pos: &'static str,
             },
         }
 
-        let target = match varname.as_str() {
-            "NAME" | "名前" => {
-                chara.name = Some(tokens[1].to_string());
-                return;
-            }
-            "CALLNAME" | "呼び名" => {
-                chara.callname = Some(tokens[1].to_string());
-                return;
-            }
-            "NICKNAME" | "あだ名" => {
-                chara.nickname = Some(tokens[1].to_string());
-                return;
-            }
-            "MASTERNAME" | "主人の呼び方" => {
-                chara.mastername = Some(tokens[1].to_string());
-                return;
-            }
-            // Private mod v16: ISASSI / 助手 in Chara*.csv is silently ignored.
-            "ISASSI" | "助手" => return,
-            "MARK" | "刻印" => Target::Int {
+        let target = if t0.eq_ignore_ascii_case("NAME") || t0 == "名前" {
+            chara.name = Some(Box::from(t1));
+            return;
+        } else if t0.eq_ignore_ascii_case("CALLNAME") || t0 == "呼び名" {
+            chara.callname = Some(Box::from(t1));
+            return;
+        } else if t0.eq_ignore_ascii_case("NICKNAME") || t0 == "あだ名" {
+            chara.nickname = Some(Box::from(t1));
+            return;
+        } else if t0.eq_ignore_ascii_case("MASTERNAME") || t0 == "主人の呼び方" {
+            chara.mastername = Some(Box::from(t1));
+            return;
+        // Private mod v16: ISASSI / 助手 in Chara*.csv is silently ignored.
+        } else if t0.eq_ignore_ascii_case("ISASSI") || t0 == "助手" {
+            return;
+        } else if t0.eq_ignore_ascii_case("MARK") || t0 == "刻印" {
+            Target::Int {
                 map: &mut chara.mark,
                 length: self.character_int_array_length[VariableCode::MARK.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Mark as usize]),
                 err_pos: "mark.csv",
-            },
-            "EXP" | "経験" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("EXP") || t0 == "経験" {
+            Target::Int {
                 map: &mut chara.exp,
                 length: self.character_int_array_length[VariableCode::EXP.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Exp as usize]),
                 err_pos: "exp.csv",
-            },
-            "ABL" | "能力" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("ABL") || t0 == "能力" {
+            Target::Int {
                 map: &mut chara.abl,
                 length: self.character_int_array_length[VariableCode::ABL.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Abl as usize]),
                 err_pos: "abl.csv",
-            },
-            "BASE" | "基礎" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("BASE") || t0 == "基礎" {
+            Target::Int {
                 map: &mut chara.maxbase,
                 length: self.character_int_array_length[VariableCode::MAXBASE.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Base as usize]),
                 err_pos: "base.csv",
-            },
-            "TALENT" | "素質" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("TALENT") || t0 == "素質" {
+            Target::Int {
                 map: &mut chara.talent,
                 length: self.character_int_array_length[VariableCode::TALENT.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Talent as usize]),
                 err_pos: "talent.csv",
-            },
-            "RELATION" | "相性" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("RELATION") || t0 == "相性" {
+            Target::Int {
                 map: &mut chara.relation,
                 length: self.character_int_array_length[VariableCode::RELATION.slot_index()],
                 names: None,
                 err_pos: "",
-            },
-            "CFLAG" | "フラグ" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("CFLAG") || t0 == "フラグ" {
+            Target::Int {
                 map: &mut chara.cflag,
                 length: self.character_int_array_length[VariableCode::CFLAG.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Cflag as usize]),
                 err_pos: "cflag.csv",
-            },
-            "EQUIP" | "装着物" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("EQUIP") || t0 == "装着物" {
+            Target::Int {
                 map: &mut chara.equip,
                 length: self.character_int_array_length[VariableCode::EQUIP.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Equip as usize]),
                 err_pos: "equip.csv",
-            },
-            "JUEL" | "珠" => Target::Int {
+            }
+        } else if t0.eq_ignore_ascii_case("JUEL") || t0 == "珠" {
+            Target::Int {
                 map: &mut chara.juel,
                 length: self.character_int_array_length[VariableCode::JUEL.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Palam as usize]),
                 err_pos: "palam.csv",
-            },
-            "CSTR" => Target::Str {
+            }
+        } else if t0.eq_ignore_ascii_case("CSTR") {
+            Target::Str {
                 map: &mut chara.cstr,
                 length: self.character_str_array_length[VariableCode::CSTR.slot_index()],
                 names: Some(&self.name_to_int_dics[CsvNameTable::Cstr as usize]),
                 err_pos: "cstr.csv",
-            },
-            _ => {
-                diag.warn(
-                    format!("\"{}\"は解釈できない識別子です", tokens[0]),
-                    Some(position.clone()),
-                    WarningLevel::Warn,
-                );
-                return;
             }
+        } else {
+            diag.warn(
+                format!("\"{t0}\"は解釈できない識別子です"),
+                Some(ScriptPosition::new(csv_name, line_no)),
+                WarningLevel::Warn,
+            );
+            return;
         };
 
         let (length, names, err_pos) = match &target {
@@ -1465,38 +1602,38 @@ impl ConstantData {
 
         if length == 0 {
             diag.warn(
-                format!("{varname}は禁止設定された変数です"),
-                Some(position.clone()),
+                format!("{}は禁止設定された変数です", t0.to_ascii_uppercase()),
+                Some(ScriptPosition::new(csv_name, line_no)),
                 WarningLevel::Error,
             );
             return;
         }
 
-        let p1_opt = try_csv_int64(tokens[1].trim_end());
+        let p1_opt = try_csv_int64(t1.trim_end());
         let mut index: Option<usize> = None;
         if let Some(p1) = p1_opt {
             if p1 < 0 || (p1 as usize) >= length {
                 diag.warn(
                     format!("{p1}は配列の範囲外です"),
-                    Some(position.clone()),
+                    Some(ScriptPosition::new(csv_name, line_no)),
                     WarningLevel::Warn,
                 );
                 return;
             }
             index = Some(p1 as usize);
         } else if let Some(name_dic) = names {
-            let Some(&resolved) = name_dic.get(tokens[1]) else {
+            let Some(&resolved) = name_dic.get(t1) else {
                 diag.warn(
-                    format!("{err_pos}の中に\"{}\"の定義がありません", tokens[1]),
-                    Some(position.clone()),
+                    format!("{err_pos}の中に\"{t1}\"の定義がありません"),
+                    Some(ScriptPosition::new(csv_name, line_no)),
                     WarningLevel::Warn,
                 );
                 return;
             };
             if resolved >= length {
                 diag.warn(
-                    format!("\"{}\"は配列の範囲外です", tokens[1]),
-                    Some(position.clone()),
+                    format!("\"{t1}\"は配列の範囲外です"),
+                    Some(ScriptPosition::new(csv_name, line_no)),
                     WarningLevel::Warn,
                 );
                 return;
@@ -1505,16 +1642,16 @@ impl ConstantData {
         }
 
         let Some(idx) = index else {
-            if tokens[1].is_empty() {
+            if t1.is_empty() {
                 diag.warn(
                     "二つ目の識別子がありません",
-                    Some(position.clone()),
+                    Some(ScriptPosition::new(csv_name, line_no)),
                     WarningLevel::Warn,
                 );
             } else {
                 diag.warn(
-                    format!("\"{}\"は解釈できない識別子です", tokens[1]),
-                    Some(position.clone()),
+                    format!("\"{t1}\"は解釈できない識別子です"),
+                    Some(ScriptPosition::new(csv_name, line_no)),
                     WarningLevel::Warn,
                 );
             }
@@ -1523,35 +1660,39 @@ impl ConstantData {
 
         match target {
             Target::Str { map, .. } => {
-                let val = if tokens.len() < 3 {
+                let val = if let Some(v) = t2 {
+                    v
+                } else {
                     diag.warn(
                         "三つ目の識別子がありません",
-                        Some(position.clone()),
+                        Some(ScriptPosition::new(csv_name, line_no)),
                         WarningLevel::Warn,
                     );
-                    String::new()
-                } else {
-                    tokens[2].to_string()
+                    ""
                 };
-                if map.contains_key(&idx) {
+                if map.insert(idx, Box::from(val)) {
                     diag.warn(
-                        format!("{varname}の{idx}番目の要素は既に定義されています(上書きします)"),
-                        Some(position.clone()),
+                        format!(
+                            "{}の{idx}番目の要素は既に定義されています(上書きします)",
+                            t0.to_ascii_uppercase()
+                        ),
+                        Some(ScriptPosition::new(csv_name, line_no)),
                         WarningLevel::Warn,
                     );
                 }
-                map.insert(idx, val);
             }
             Target::Int { map, .. } => {
-                let p2 = tokens.get(2).and_then(|s| try_csv_int64(s)).unwrap_or(1);
-                if map.contains_key(&idx) {
+                let p2 = t2.and_then(try_csv_int64).unwrap_or(1);
+                if map.insert(idx, p2) {
                     diag.warn(
-                        format!("{varname}の{idx}番目の要素は既に定義されています(上書きします)"),
-                        Some(position.clone()),
+                        format!(
+                            "{}の{idx}番目の要素は既に定義されています(上書きします)",
+                            t0.to_ascii_uppercase()
+                        ),
+                        Some(ScriptPosition::new(csv_name, line_no)),
                         WarningLevel::Warn,
                     );
                 }
-                map.insert(idx, p2);
             }
         }
     }
@@ -1883,5 +2024,40 @@ pub struct TemplateIndexCache(std::sync::OnceLock<HashMap<i64, Vec<usize>>>);
 impl Clone for TemplateIndexCache {
     fn clone(&self) -> Self {
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod compact_template_tests {
+    use super::*;
+
+    #[test]
+    fn character_template_size_and_compact_map() {
+        assert!(
+            std::mem::size_of::<CharacterTemplate>() <= 256,
+            "CharacterTemplate size {} exceeded 256 bytes",
+            std::mem::size_of::<CharacterTemplate>()
+        );
+
+        let empty = CompactIndexMap::<i64>::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.get(&0), None);
+        assert_eq!(empty.iter().count(), 0);
+
+        let mut builder = IndexMapBuilder::default();
+        assert!(!builder.insert(0, 10));
+        assert!(!builder.insert(5, 50));
+        assert!(!builder.insert(2, 20)); // out-of-order insert
+        assert!(builder.insert(5, 99)); // duplicate overwrite (last-wins)
+        assert!(builder.insert(0, 11)); // overwrite first element
+
+        let map = builder.finish();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&0), Some(&11));
+        assert_eq!(map.get(&2), Some(&20));
+        assert_eq!(map.get(&5), Some(&99));
+        assert_eq!(map.get(&3), None);
+        let collected: Vec<(usize, i64)> = map.iter().map(|(k, &v)| (k, v)).collect();
+        assert_eq!(collected, vec![(0, 11), (2, 20), (5, 99)]);
     }
 }

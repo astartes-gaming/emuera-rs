@@ -28,8 +28,8 @@ use emuera_data::var_code::{
     COUNT_SAVE_STRING, COUNT_SAVE_STRING_ARRAY,
 };
 use emuera_data::{
-    CharacterData, ConstantData, GameBase, UserDefCharaArray, UserDefinedVarDef,
-    UserDefinedVarStorage, VariableCode, VariableData, ext_save_codes,
+    Array2D, Array3D, CharacterData, ConstantData, GameBase, UserDefCharaArray, UserDefinedVarDef,
+    UserDefinedVarStorage, VariableCode, VariableData, ZeroDefault, ext_save_codes,
 };
 use emuera_script::{IdentifierDictionary, ResolvedVariable};
 use serde::{Deserialize, Serialize};
@@ -245,11 +245,11 @@ enum LoadTarget<'a> {
     Int(&'a mut i64),
     Str(&'a mut Option<String>),
     I1(&'a mut [i64]),
-    I2(usize, usize, &'a mut [i64]),
-    I3(usize, usize, usize, &'a mut [i64]),
+    I2(&'a mut Array2D<i64>),
+    I3(&'a mut Array3D<i64>),
     S1(&'a mut [Option<String>]),
-    S2(usize, usize, &'a mut [Option<String>]),
-    S3(usize, usize, usize, &'a mut [Option<String>]),
+    S2(&'a mut Array2D<Option<String>>),
+    S3(&'a mut Array3D<Option<String>>),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -354,6 +354,10 @@ impl BinWriter {
     fn arr2<T: Elem>(&mut self, d0: usize, d1: usize, a: &[T]) {
         self.i32(d0 as i32);
         self.i32(d1 as i32);
+        if a.is_empty() {
+            self.u8(EB_EOD);
+            return;
+        }
         let mut zero = 0i64;
         let mut all_zero = 0i64;
         for x in 0..d0 {
@@ -389,6 +393,10 @@ impl BinWriter {
         self.i32(d0 as i32);
         self.i32(d1 as i32);
         self.i32(d2 as i32);
+        if a.is_empty() {
+            self.u8(EB_EOD);
+            return;
+        }
         let mut zero = 0i64;
         let mut all_zero = 0i64;
         let mut all_zero_2d = 0i64;
@@ -635,20 +643,24 @@ impl<'a> BinReader<'a> {
         }
     }
 
-    fn read_arr2<T: Elem>(&mut self, mut dst: Option<(usize, usize, &mut [T])>) -> Result<(), EmueraError> {
+    fn read_arr2<T: Elem + ZeroDefault>(&mut self, mut dst: Option<&mut Array2D<T>>) -> Result<(), EmueraError> {
         let d0 = self.dim()?;
         let d1 = self.dim()?;
-        if let Some((t0, t1, t)) = &mut dst {
-            if *t0 < d0 || *t1 < d1 {
-                let clear0 = (*t0).min(d0);
-                let clear1 = (*t1).min(d1);
+        if let Some(arr) = dst.as_deref_mut()
+            && arr.is_allocated()
+        {
+            if arr.d0 < d0 || arr.d1 < d1 {
+                let clear0 = arr.d0.min(d0);
+                let clear1 = arr.d1.min(d1);
+                let t1 = arr.d1;
+                let slice = arr.ensure_data_mut();
                 for x in 0..clear0 {
                     for y in 0..clear1 {
-                        t[x * *t1 + y] = T::default();
+                        slice[x * t1 + y] = T::default();
                     }
                 }
             } else {
-                t.fill(T::default());
+                arr.clear_to_default();
             }
         }
         let mut x = 0;
@@ -667,11 +679,8 @@ impl<'a> BinReader<'a> {
                         return Err(file_err("バイナリデータの異常"));
                     }
                     let value = T::get(self, b)?;
-                    if let Some((t0, t1, t)) = &mut dst
-                        && x < *t0
-                        && y < *t1
-                    {
-                        t[x * *t1 + y] = value;
+                    if let Some(arr) = dst.as_deref_mut() {
+                        arr.set(x, y, value);
                     }
                     y += 1;
                 }
@@ -679,24 +688,29 @@ impl<'a> BinReader<'a> {
         }
     }
 
-    fn read_arr3<T: Elem>(&mut self, mut dst: Option<(usize, usize, usize, &mut [T])>) -> Result<(), EmueraError> {
+    fn read_arr3<T: Elem + ZeroDefault>(&mut self, mut dst: Option<&mut Array3D<T>>) -> Result<(), EmueraError> {
         let d0 = self.dim()?;
         let d1 = self.dim()?;
         let d2 = self.dim()?;
-        if let Some((t0, t1, t2, t)) = &mut dst {
-            if *t0 < d0 || *t1 < d1 || *t2 < d2 {
-                let clear0 = (*t0).min(d0);
-                let clear1 = (*t1).min(d1);
-                let clear2 = (*t2).min(d2);
+        if let Some(arr) = dst.as_deref_mut()
+            && arr.is_allocated()
+        {
+            if arr.d0 < d0 || arr.d1 < d1 || arr.d2 < d2 {
+                let clear0 = arr.d0.min(d0);
+                let clear1 = arr.d1.min(d1);
+                let clear2 = arr.d2.min(d2);
+                let t1 = arr.d1;
+                let t2 = arr.d2;
+                let slice = arr.ensure_data_mut();
                 for x in 0..clear0 {
                     for y in 0..clear1 {
                         for z in 0..clear2 {
-                            t[(x * *t1 + y) * *t2 + z] = T::default();
+                            slice[(x * t1 + y) * t2 + z] = T::default();
                         }
                     }
                 }
             } else {
-                t.fill(T::default());
+                arr.clear_to_default();
             }
         }
         let mut x = 0;
@@ -722,12 +736,8 @@ impl<'a> BinReader<'a> {
                         return Err(file_err("バイナリデータの異常"));
                     }
                     let value = T::get(self, b)?;
-                    if let Some((t0, t1, t2, t)) = &mut dst
-                        && x < *t0
-                        && y < *t1
-                        && z < *t2
-                    {
-                        t[(x * *t1 + y) * *t2 + z] = value;
+                    if let Some(arr) = dst.as_deref_mut() {
+                        arr.set(x, y, z, value);
                     }
                     z += 1;
                 }
@@ -756,11 +766,11 @@ impl<'a> BinReader<'a> {
                 _ => None,
             })?,
             T_INT_ARRAY_2D => self.read_arr2(match target {
-                Some(LoadTarget::I2(t0, t1, t)) => Some((t0, t1, t)),
+                Some(LoadTarget::I2(t)) => Some(t),
                 _ => None,
             })?,
             T_INT_ARRAY_3D => self.read_arr3(match target {
-                Some(LoadTarget::I3(t0, t1, t2, t)) => Some((t0, t1, t2, t)),
+                Some(LoadTarget::I3(t)) => Some(t),
                 _ => None,
             })?,
             T_STR_ARRAY => self.read_arr1(match target {
@@ -768,11 +778,11 @@ impl<'a> BinReader<'a> {
                 _ => None,
             })?,
             T_STR_ARRAY_2D => self.read_arr2(match target {
-                Some(LoadTarget::S2(t0, t1, t)) => Some((t0, t1, t)),
+                Some(LoadTarget::S2(t)) => Some(t),
                 _ => None,
             })?,
             T_STR_ARRAY_3D => self.read_arr3(match target {
-                Some(LoadTarget::S3(t0, t1, t2, t)) => Some((t0, t1, t2, t)),
+                Some(LoadTarget::S3(t)) => Some(t),
                 _ => None,
             })?,
             _ => return Err(file_err("データ異常")),
@@ -799,19 +809,19 @@ fn builtin_save_val(vars: &VariableData, code: VariableCode) -> Option<SaveVal<'
         (true, 2) => vars
             .data_integer_array_2d
             .get(slot)
-            .map(|a| SaveVal::I2(a.d0, a.d1, &a.data)),
+            .map(|a| SaveVal::I2(a.d0, a.d1, a.as_raw_slice())),
         (false, 2) => vars
             .data_string_array_2d
             .get(slot)
-            .map(|a| SaveVal::S2(a.d0, a.d1, &a.data)),
+            .map(|a| SaveVal::S2(a.d0, a.d1, a.as_raw_slice())),
         (true, 3) => vars
             .data_integer_array_3d
             .get(slot)
-            .map(|a| SaveVal::I3(a.d0, a.d1, a.d2, &a.data)),
+            .map(|a| SaveVal::I3(a.d0, a.d1, a.d2, a.as_raw_slice())),
         (false, 3) => vars
             .data_string_array_3d
             .get(slot)
-            .map(|a| SaveVal::S3(a.d0, a.d1, a.d2, &a.data)),
+            .map(|a| SaveVal::S3(a.d0, a.d1, a.d2, a.as_raw_slice())),
         _ => None,
     }
 }
@@ -829,22 +839,10 @@ fn builtin_target(vars: &mut VariableData, code: VariableCode) -> Option<LoadTar
             .data_string_array
             .get_mut(slot)
             .map(|a| LoadTarget::S1(a.as_mut_slice())),
-        (true, 2) => vars
-            .data_integer_array_2d
-            .get_mut(slot)
-            .map(|a| LoadTarget::I2(a.d0, a.d1, a.data.as_mut_slice())),
-        (false, 2) => vars
-            .data_string_array_2d
-            .get_mut(slot)
-            .map(|a| LoadTarget::S2(a.d0, a.d1, a.data.as_mut_slice())),
-        (true, 3) => vars
-            .data_integer_array_3d
-            .get_mut(slot)
-            .map(|a| LoadTarget::I3(a.d0, a.d1, a.d2, a.data.as_mut_slice())),
-        (false, 3) => vars
-            .data_string_array_3d
-            .get_mut(slot)
-            .map(|a| LoadTarget::S3(a.d0, a.d1, a.d2, a.data.as_mut_slice())),
+        (true, 2) => vars.data_integer_array_2d.get_mut(slot).map(LoadTarget::I2),
+        (false, 2) => vars.data_string_array_2d.get_mut(slot).map(LoadTarget::S2),
+        (true, 3) => vars.data_integer_array_3d.get_mut(slot).map(LoadTarget::I3),
+        (false, 3) => vars.data_string_array_3d.get_mut(slot).map(LoadTarget::S3),
         _ => None,
     }
 }
@@ -859,11 +857,11 @@ fn chara_save_val(ch: &CharacterData, code: VariableCode) -> Option<SaveVal<'_>>
         (true, 2) => ch
             .data_integer_array_2d
             .get(slot)
-            .map(|a| SaveVal::I2(a.d0, a.d1, &a.data)),
+            .map(|a| SaveVal::I2(a.d0, a.d1, a.as_raw_slice())),
         (false, 2) => ch
             .data_string_array_2d
             .get(slot)
-            .map(|a| SaveVal::S2(a.d0, a.d1, &a.data)),
+            .map(|a| SaveVal::S2(a.d0, a.d1, a.as_raw_slice())),
         _ => None,
     }
 }
@@ -881,14 +879,8 @@ fn chara_target(ch: &mut CharacterData, code: VariableCode) -> Option<LoadTarget
             .data_string_array
             .get_mut(slot)
             .map(|a| LoadTarget::S1(a.as_mut_slice())),
-        (true, 2) => ch
-            .data_integer_array_2d
-            .get_mut(slot)
-            .map(|a| LoadTarget::I2(a.d0, a.d1, a.data.as_mut_slice())),
-        (false, 2) => ch
-            .data_string_array_2d
-            .get_mut(slot)
-            .map(|a| LoadTarget::S2(a.d0, a.d1, a.data.as_mut_slice())),
+        (true, 2) => ch.data_integer_array_2d.get_mut(slot).map(LoadTarget::I2),
+        (false, 2) => ch.data_string_array_2d.get_mut(slot).map(LoadTarget::S2),
         _ => None,
     }
 }
@@ -896,44 +888,40 @@ fn chara_target(ch: &mut CharacterData, code: VariableCode) -> Option<LoadTarget
 fn storage_save_val(st: &UserDefinedVarStorage) -> SaveVal<'_> {
     match st {
         UserDefinedVarStorage::Int1D(a) => SaveVal::I1(a),
-        UserDefinedVarStorage::Int2D(a) => SaveVal::I2(a.d0, a.d1, &a.data),
-        UserDefinedVarStorage::Int3D(a) => SaveVal::I3(a.d0, a.d1, a.d2, &a.data),
+        UserDefinedVarStorage::Int2D(a) => SaveVal::I2(a.d0, a.d1, a.as_raw_slice()),
+        UserDefinedVarStorage::Int3D(a) => SaveVal::I3(a.d0, a.d1, a.d2, a.as_raw_slice()),
         UserDefinedVarStorage::Str1D(a) => SaveVal::S1(a),
-        UserDefinedVarStorage::Str2D(a) => SaveVal::S2(a.d0, a.d1, &a.data),
-        UserDefinedVarStorage::Str3D(a) => SaveVal::S3(a.d0, a.d1, a.d2, &a.data),
+        UserDefinedVarStorage::Str2D(a) => SaveVal::S2(a.d0, a.d1, a.as_raw_slice()),
+        UserDefinedVarStorage::Str3D(a) => SaveVal::S3(a.d0, a.d1, a.d2, a.as_raw_slice()),
     }
 }
 
 fn storage_target(st: &mut UserDefinedVarStorage) -> LoadTarget<'_> {
     match st {
         UserDefinedVarStorage::Int1D(a) => LoadTarget::I1(a.as_mut_slice()),
-        UserDefinedVarStorage::Int2D(a) => LoadTarget::I2(a.d0, a.d1, a.data.as_mut_slice()),
-        UserDefinedVarStorage::Int3D(a) => {
-            LoadTarget::I3(a.d0, a.d1, a.d2, a.data.as_mut_slice())
-        }
+        UserDefinedVarStorage::Int2D(a) => LoadTarget::I2(a),
+        UserDefinedVarStorage::Int3D(a) => LoadTarget::I3(a),
         UserDefinedVarStorage::Str1D(a) => LoadTarget::S1(a.as_mut_slice()),
-        UserDefinedVarStorage::Str2D(a) => LoadTarget::S2(a.d0, a.d1, a.data.as_mut_slice()),
-        UserDefinedVarStorage::Str3D(a) => {
-            LoadTarget::S3(a.d0, a.d1, a.d2, a.data.as_mut_slice())
-        }
+        UserDefinedVarStorage::Str2D(a) => LoadTarget::S2(a),
+        UserDefinedVarStorage::Str3D(a) => LoadTarget::S3(a),
     }
 }
 
 fn chara_arr_save_val(arr: &UserDefCharaArray) -> SaveVal<'_> {
     match arr {
         UserDefCharaArray::Int1D(a) => SaveVal::I1(a),
-        UserDefCharaArray::Int2D(a) => SaveVal::I2(a.d0, a.d1, &a.data),
+        UserDefCharaArray::Int2D(a) => SaveVal::I2(a.d0, a.d1, a.as_raw_slice()),
         UserDefCharaArray::Str1D(a) => SaveVal::S1(a),
-        UserDefCharaArray::Str2D(a) => SaveVal::S2(a.d0, a.d1, &a.data),
+        UserDefCharaArray::Str2D(a) => SaveVal::S2(a.d0, a.d1, a.as_raw_slice()),
     }
 }
 
 fn chara_arr_target(arr: &mut UserDefCharaArray) -> LoadTarget<'_> {
     match arr {
         UserDefCharaArray::Int1D(a) => LoadTarget::I1(a.as_mut_slice()),
-        UserDefCharaArray::Int2D(a) => LoadTarget::I2(a.d0, a.d1, a.data.as_mut_slice()),
+        UserDefCharaArray::Int2D(a) => LoadTarget::I2(a),
         UserDefCharaArray::Str1D(a) => LoadTarget::S1(a.as_mut_slice()),
-        UserDefCharaArray::Str2D(a) => LoadTarget::S2(a.d0, a.d1, a.data.as_mut_slice()),
+        UserDefCharaArray::Str2D(a) => LoadTarget::S2(a),
     }
 }
 
@@ -1445,6 +1433,9 @@ impl TextWriter {
     }
 
     fn ext_int_2d(&mut self, key: &str, d0: usize, d1: usize, a: &[i64]) {
+        if a.is_empty() {
+            return;
+        }
         let mut count_x = 0usize;
         let mut count_y = vec![0usize; d0];
         for x in 0..d0 {
@@ -1471,6 +1462,9 @@ impl TextWriter {
     }
 
     fn ext_int_3d(&mut self, key: &str, d0: usize, d1: usize, d2: usize, a: &[i64]) {
+        if a.is_empty() {
+            return;
+        }
         let mut count_x = 0usize;
         let mut count_y = vec![0usize; d0];
         let mut count_z = vec![0usize; d0 * d1];
@@ -1544,21 +1538,21 @@ fn apply_str_list(t: Option<LoadTarget<'_>>, src: &[String]) {
 }
 
 fn apply_int_2d(t: Option<LoadTarget<'_>>, src: &[Vec<i64>]) {
-    if let Some(LoadTarget::I2(d0, d1, d)) = t {
-        for (x, row) in src.iter().enumerate().take(d0) {
-            for (y, v) in row.iter().enumerate().take(d1) {
-                d[x * d1 + y] = *v;
+    if let Some(LoadTarget::I2(arr)) = t {
+        for (x, row) in src.iter().enumerate().take(arr.d0) {
+            for (y, &v) in row.iter().enumerate().take(arr.d1) {
+                arr.set(x, y, v);
             }
         }
     }
 }
 
 fn apply_int_3d(t: Option<LoadTarget<'_>>, src: &[Vec<Vec<i64>>]) {
-    if let Some(LoadTarget::I3(d0, d1, d2, d)) = t {
-        for (x, plane) in src.iter().enumerate().take(d0) {
-            for (y, row) in plane.iter().enumerate().take(d1) {
-                for (z, v) in row.iter().enumerate().take(d2) {
-                    d[(x * d1 + y) * d2 + z] = *v;
+    if let Some(LoadTarget::I3(arr)) = t {
+        for (x, plane) in src.iter().enumerate().take(arr.d0) {
+            for (y, row) in plane.iter().enumerate().take(arr.d1) {
+                for (z, &v) in row.iter().enumerate().take(arr.d2) {
+                    arr.set(x, y, z, v);
                 }
             }
         }
@@ -1648,7 +1642,7 @@ fn text_write_chara_ext(w: &mut TextWriter, ch: &CharacterData) {
     w.separator();
     for code in ext_save_codes(true, false, 2) {
         if let Some(a) = ch.data_integer_array_2d.get(code.slot_index()) {
-            w.ext_int_2d(code.canonical_name(), a.d0, a.d1, &a.data);
+            w.ext_int_2d(code.canonical_name(), a.d0, a.d1, a.as_raw_slice());
         }
     }
     w.separator();
@@ -1710,9 +1704,9 @@ fn text_write_user_vars(w: &mut TextWriter, vars: &VariableData, global: bool) {
             match st {
                 UserDefinedVarStorage::Str1D(a) => w.ext_str_array(&def.name, a),
                 UserDefinedVarStorage::Int1D(a) => w.ext_int_array(&def.name, a),
-                UserDefinedVarStorage::Int2D(a) => w.ext_int_2d(&def.name, a.d0, a.d1, &a.data),
+                UserDefinedVarStorage::Int2D(a) => w.ext_int_2d(&def.name, a.d0, a.d1, a.as_raw_slice()),
                 UserDefinedVarStorage::Int3D(a) => {
-                    w.ext_int_3d(&def.name, a.d0, a.d1, a.d2, &a.data);
+                    w.ext_int_3d(&def.name, a.d0, a.d1, a.d2, a.as_raw_slice());
                 }
                 // StringArray2D/3D saving is not implemented by the original.
                 UserDefinedVarStorage::Str2D(_) | UserDefinedVarStorage::Str3D(_) => {}
@@ -1828,14 +1822,14 @@ fn text_write_vars_ext(w: &mut TextWriter, vars: &VariableData) {
     w.separator();
     for code in ext_save_codes(false, false, 2) {
         if let Some(a) = vars.data_integer_array_2d.get(code.slot_index()) {
-            w.ext_int_2d(code.canonical_name(), a.d0, a.d1, &a.data);
+            w.ext_int_2d(code.canonical_name(), a.d0, a.d1, a.as_raw_slice());
         }
     }
     w.separator();
     w.separator();
     for code in ext_save_codes(false, false, 3) {
         if let Some(a) = vars.data_integer_array_3d.get(code.slot_index()) {
-            w.ext_int_3d(code.canonical_name(), a.d0, a.d1, a.d2, &a.data);
+            w.ext_int_3d(code.canonical_name(), a.d0, a.d1, a.d2, a.as_raw_slice());
         }
     }
     w.separator();
@@ -2763,7 +2757,7 @@ mod tests {
             a[2] = 77;
         }
         if let Some(UserDefinedVarStorage::Int2D(a)) = v.user_def_storage.get_mut("USTATIC") {
-            a.data[4] = -5;
+            a.set(1, 1, -5);
         }
         if let Some(UserDefinedVarStorage::Str1D(a)) = v.user_def_storage.get_mut("USTATICS") {
             a[1] = Some("ユーザー".to_string());
@@ -2970,16 +2964,16 @@ mod tests {
         w.string("終わり");
         let mut r = BinReader { buf: &w.buf, pos: 0 };
         let mut one_out = [0; 9];
-        let mut two_out = [0; 15];
-        let mut three_out = [0; 24];
+        let mut two_out = Array2D::new(5, 3, 0i64);
+        let mut three_out = Array3D::new(2, 3, 4, 0i64);
         let mut strs_out = [const { None }; 6];
         r.read_arr1(Some(&mut one_out)).unwrap();
-        r.read_arr2(Some((5, 3, &mut two_out))).unwrap();
-        r.read_arr3(Some((2, 3, 4, &mut three_out))).unwrap();
+        r.read_arr2(Some(&mut two_out)).unwrap();
+        r.read_arr3(Some(&mut three_out)).unwrap();
         r.read_arr1(Some(&mut strs_out)).unwrap();
         assert_eq!(one_out.as_slice(), one);
-        assert_eq!(two_out.as_slice(), two);
-        assert_eq!(three_out.as_slice(), three);
+        assert_eq!(two_out.as_raw_slice(), two);
+        assert_eq!(three_out.as_raw_slice(), three);
         assert_eq!(strs_out.as_slice(), strs);
         assert_eq!(r.string().unwrap(), "終わり");
     }
@@ -3030,12 +3024,12 @@ mod tests {
         let mut one = [99i64; 4];
         r.read_arr1(Some(&mut one)).unwrap();
         assert_eq!(one, [0, 5, 0, 0]);
-        let mut two = [99i64; 3];
-        r.read_arr2(Some((3, 1, &mut two))).unwrap();
-        assert_eq!(two, [0, 0, 99]);
-        let mut three = [99i64; 8];
-        r.read_arr3(Some((2, 2, 2, &mut three))).unwrap();
-        assert_eq!(three, [0, 0, 0, 0, 0, 0, 0, 7]);
+        let mut two = Array2D::new(3, 1, 99i64);
+        r.read_arr2(Some(&mut two)).unwrap();
+        assert_eq!(two.as_raw_slice(), [0, 0, 99]);
+        let mut three = Array3D::new(2, 2, 2, 99i64);
+        r.read_arr3(Some(&mut three)).unwrap();
+        assert_eq!(three.as_raw_slice(), [0, 0, 0, 0, 0, 0, 0, 7]);
         assert_eq!(r.string().unwrap(), "A".repeat(64));
         assert_eq!(r.remaining(), 0);
     }
@@ -3068,9 +3062,9 @@ mod tests {
         w.u8(9);
         w.u8(EB_EOD);
         let mut r = BinReader { buf: &w.buf, pos: 0 };
-        let mut target = [0i64];
-        r.read_arr2(Some((1, 1, &mut target))).unwrap();
-        assert_eq!(target, [9]);
+        let mut target = Array2D::new(1, 1, 0i64);
+        r.read_arr2(Some(&mut target)).unwrap();
+        assert_eq!(target.as_raw_slice(), [9]);
     }
 
     #[test]
@@ -3165,12 +3159,17 @@ mod tests {
             assert_eq!(world.vars.money(), 123);
             let ch = &world.vars.characters[0];
             assert_eq!(ch.data_integer[VariableCode::NO.slot_index()], 17);
-            assert_eq!(ch.data_integer_array_2d[VariableCode::CDFLAG.slot_index()].data[1],
-                if era >= 1803 { 73 } else { 0 });
+            assert_eq!(
+                ch.data_integer_array_2d[VariableCode::CDFLAG.slot_index()]
+                    .get(0, 1)
+                    .copied()
+                    .unwrap_or(0),
+                if era >= 1803 { 73 } else { 0 }
+            );
             let UserDefinedVarStorage::Int2D(a) = &world.vars.user_def_storage["USTATIC"] else {
                 panic!("expected #DIM SAVEDATA 2D storage");
             };
-            assert_eq!(a.data[1], if era >= 1808 { 29 } else { 0 });
+            assert_eq!(a.get(0, 1).copied().unwrap_or(0), if era >= 1808 { 29 } else { 0 });
         }
     }
 
@@ -3205,16 +3204,16 @@ mod tests {
         w.arr3(2, 2, 3, &src3);
 
         let mut r = BinReader { buf: &w.buf, pos: 0 };
-        let mut dst2 = vec![77i64; 6];
-        r.read_arr2(Some((3, 2, &mut dst2))).unwrap();
-        assert_eq!(dst2, [10, 0, 20, 21, 77, 77]);
+        let mut dst2 = Array2D::new(3, 2, 77i64);
+        r.read_arr2(Some(&mut dst2)).unwrap();
+        assert_eq!(dst2.as_raw_slice(), [10, 0, 20, 21, 77, 77]);
 
-        let mut dst3 = vec![55i64; 12];
-        r.read_arr3(Some((2, 3, 2, &mut dst3))).unwrap();
-        assert_eq!(dst3[9], 88);
-        assert_eq!(dst3[0], 0);
+        let mut dst3 = Array3D::new(2, 3, 2, 55i64);
+        r.read_arr3(Some(&mut dst3)).unwrap();
+        assert_eq!(dst3.as_raw_slice()[9], 88);
+        assert_eq!(dst3.as_raw_slice()[0], 0);
         // (0, 2, 0) is outside overlap d1 = 2, so it retains 55.
-        assert_eq!(dst3[4], 55);
+        assert_eq!(dst3.as_raw_slice()[4], 55);
     }
 
     #[test]
@@ -3228,8 +3227,8 @@ mod tests {
                 ).unwrap();
             }
             let cells = match source.vars.user_def_storage.get_mut(name).unwrap() {
-                UserDefinedVarStorage::Str2D(a) => &mut a.data,
-                UserDefinedVarStorage::Str3D(a) => &mut a.data,
+                UserDefinedVarStorage::Str2D(a) => a.ensure_data_mut(),
+                UserDefinedVarStorage::Str3D(a) => a.ensure_data_mut(),
                 _ => panic!("expected #DIMS SAVEDATA storage"),
             };
             *cells.last_mut().unwrap() = Some("日本語♥".to_owned());
@@ -3239,12 +3238,7 @@ mod tests {
         decode_normal_binary(&mut r, &target.replace, &target.constant, &target.idents, &mut target.vars)
             .unwrap();
         for name in ["STR2", "STR3"] {
-            let cells = |storage: &UserDefinedVarStorage| match storage {
-                UserDefinedVarStorage::Str2D(a) => a.data.clone(),
-                UserDefinedVarStorage::Str3D(a) => a.data.clone(),
-                _ => panic!("expected #DIMS SAVEDATA storage"),
-            };
-            assert_eq!(cells(&target.vars.user_def_storage[name]), cells(&source.vars.user_def_storage[name]));
+            assert_eq!(target.vars.user_def_storage[name], source.vars.user_def_storage[name]);
         }
     }
 
@@ -3276,5 +3270,89 @@ mod tests {
         assert_eq!(get_dat_files(&dir.0, true, "a*?1").unwrap(), ["Alpha1"]);
         assert_eq!(get_dat_files(&dir.0, true, "alpha*").unwrap(), ["Alpha1", "Alpha12"]);
         assert_eq!(get_dat_files(&dir.0, true, "a..b").unwrap(), ["a..b"]);
+    }
+
+    #[test]
+    fn lazy_array_save_load_equivalence() {
+        // 1. Binary writer equivalence for unallocated vs allocated all-zero 2D/3D int & str arrays
+        for (d0, d1) in [(3usize, 4usize), (2, 0), (0, 3)] {
+            let unalloc_i2 = Array2D::new(d0, d1, 0i64);
+            assert!(!unalloc_i2.is_allocated());
+            let mut w_unalloc = BinWriter::new();
+            w_unalloc.arr2(unalloc_i2.d0, unalloc_i2.d1, unalloc_i2.as_raw_slice());
+
+            let zeros_i2 = vec![0i64; d0 * d1];
+            let mut w_alloc = BinWriter::new();
+            w_alloc.arr2(d0, d1, &zeros_i2);
+            assert_eq!(w_unalloc.buf, w_alloc.buf);
+
+            let unalloc_s2 = Array2D::<Option<String>>::new(d0, d1, None);
+            let mut ws_unalloc = BinWriter::new();
+            ws_unalloc.arr2(unalloc_s2.d0, unalloc_s2.d1, unalloc_s2.as_raw_slice());
+
+            let zeros_s2: Vec<Option<String>> = vec![None; d0 * d1];
+            let mut ws_alloc = BinWriter::new();
+            ws_alloc.arr2(d0, d1, &zeros_s2);
+            assert_eq!(ws_unalloc.buf, ws_alloc.buf);
+        }
+
+        for (d0, d1, d2) in [(2usize, 3usize, 2usize), (2, 0, 3), (0, 2, 2)] {
+            let unalloc_i3 = Array3D::new(d0, d1, d2, 0i64);
+            assert!(!unalloc_i3.is_allocated());
+            let mut w_unalloc = BinWriter::new();
+            w_unalloc.arr3(unalloc_i3.d0, unalloc_i3.d1, unalloc_i3.d2, unalloc_i3.as_raw_slice());
+
+            let zeros_i3 = vec![0i64; d0 * d1 * d2];
+            let mut w_alloc = BinWriter::new();
+            w_alloc.arr3(d0, d1, d2, &zeros_i3);
+            assert_eq!(w_unalloc.buf, w_alloc.buf);
+
+            let unalloc_s3 = Array3D::<Option<String>>::new(d0, d1, d2, None);
+            let mut ws_unalloc = BinWriter::new();
+            ws_unalloc.arr3(unalloc_s3.d0, unalloc_s3.d1, unalloc_s3.d2, unalloc_s3.as_raw_slice());
+
+            let zeros_s3: Vec<Option<String>> = vec![None; d0 * d1 * d2];
+            let mut ws_alloc = BinWriter::new();
+            ws_alloc.arr3(d0, d1, d2, &zeros_s3);
+            assert_eq!(ws_unalloc.buf, ws_alloc.buf);
+        }
+
+        // 2. Binary reader on all-zero saves keeps unallocated target unallocated & frees allocated target
+        let mut w_zero = BinWriter::new();
+        let a2 = Array2D::new(3, 4, 0i64);
+        let a3 = Array3D::new(2, 3, 2, 0i64);
+        w_zero.arr2(a2.d0, a2.d1, a2.as_raw_slice());
+        w_zero.arr3(a3.d0, a3.d1, a3.d2, a3.as_raw_slice());
+
+        let mut r = BinReader { buf: &w_zero.buf, pos: 0 };
+        let mut t2_unalloc = Array2D::new(3, 4, 0i64);
+        r.read_arr2(Some(&mut t2_unalloc)).unwrap();
+        assert!(!t2_unalloc.is_allocated());
+        let mut t3_unalloc = Array3D::new(2, 3, 2, 0i64);
+        r.read_arr3(Some(&mut t3_unalloc)).unwrap();
+        assert!(!t3_unalloc.is_allocated());
+
+        let mut r2 = BinReader { buf: &w_zero.buf, pos: 0 };
+        let mut t2_alloc = Array2D::new(4, 4, 9i64);
+        assert!(t2_alloc.is_allocated());
+        r2.read_arr2(Some(&mut t2_alloc)).unwrap();
+        assert!(!t2_alloc.is_allocated());
+        let mut t3_alloc = Array3D::new(2, 3, 2, 7i64);
+        assert!(t3_alloc.is_allocated());
+        r2.read_arr3(Some(&mut t3_alloc)).unwrap();
+        assert!(!t3_alloc.is_allocated());
+
+        // 3. Text writer equivalence for unallocated vs allocated all-zero arrays
+        let mut tw_unalloc = TextWriter::new();
+        tw_unalloc.ext_int_2d("DA", a2.d0, a2.d1, a2.as_raw_slice());
+        tw_unalloc.ext_int_3d("TA", a3.d0, a3.d1, a3.d2, a3.as_raw_slice());
+        assert!(tw_unalloc.out.is_empty());
+
+        let mut tw_alloc = TextWriter::new();
+        let z2 = vec![0i64; 12];
+        let z3 = vec![0i64; 12];
+        tw_alloc.ext_int_2d("DA", 3, 4, &z2);
+        tw_alloc.ext_int_3d("TA", 2, 3, 2, &z3);
+        assert_eq!(tw_unalloc.out, tw_alloc.out);
     }
 }

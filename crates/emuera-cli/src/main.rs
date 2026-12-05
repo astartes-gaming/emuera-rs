@@ -344,8 +344,8 @@ fn run_inspect(
             no: c.no,
             csv_no: c.csv_no,
             is_sp_chara: c.is_sp_chara,
-            name: c.name.clone().unwrap_or_default(),
-            callname: c.callname.clone().unwrap_or_default(),
+            name: c.name.as_deref().unwrap_or("").to_owned(),
+            callname: c.callname.as_deref().unwrap_or("").to_owned(),
         })
         .collect();
 

@@ -84,12 +84,12 @@ impl CharacterData {
     ) -> Self {
         let mut ch = Self::empty(constant, user_def_chara_defs);
         ch.data_integer[VariableCode::NO.slot_index()] = tmpl.no;
-        ch.data_string[VariableCode::NAME.slot_index()] = tmpl.name.clone();
-        ch.data_string[VariableCode::CALLNAME.slot_index()] = tmpl.callname.clone();
-        ch.data_string[VariableCode::NICKNAME.slot_index()] = tmpl.nickname.clone();
-        ch.data_string[VariableCode::MASTERNAME.slot_index()] = tmpl.mastername.clone();
+        ch.data_string[VariableCode::NAME.slot_index()] = tmpl.name.as_deref().map(str::to_owned);
+        ch.data_string[VariableCode::CALLNAME.slot_index()] = tmpl.callname.as_deref().map(str::to_owned);
+        ch.data_string[VariableCode::NICKNAME.slot_index()] = tmpl.nickname.as_deref().map(str::to_owned);
+        ch.data_string[VariableCode::MASTERNAME.slot_index()] = tmpl.mastername.as_deref().map(str::to_owned);
 
-        for (&k, &v) in &tmpl.maxbase {
+        for (k, &v) in tmpl.maxbase.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::MAXBASE.slot_index()].get_mut(k) {
                 *slot = v;
             }
@@ -97,22 +97,22 @@ impl CharacterData {
                 *slot = v;
             }
         }
-        for (&k, &v) in &tmpl.mark {
+        for (k, &v) in tmpl.mark.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::MARK.slot_index()].get_mut(k) {
                 *slot = v;
             }
         }
-        for (&k, &v) in &tmpl.exp {
+        for (k, &v) in tmpl.exp.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::EXP.slot_index()].get_mut(k) {
                 *slot = v;
             }
         }
-        for (&k, &v) in &tmpl.abl {
+        for (k, &v) in tmpl.abl.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::ABL.slot_index()].get_mut(k) {
                 *slot = v;
             }
         }
-        for (&k, &v) in &tmpl.talent {
+        for (k, &v) in tmpl.talent.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::TALENT.slot_index()].get_mut(k) {
                 *slot = v;
             }
@@ -120,30 +120,30 @@ impl CharacterData {
 
         let rel_arr = &mut ch.data_integer_array[VariableCode::RELATION.slot_index()];
         rel_arr.fill(replace.relation_def);
-        for (&k, &v) in &tmpl.relation {
+        for (k, &v) in tmpl.relation.iter() {
             if let Some(slot) = rel_arr.get_mut(k) {
                 *slot = v;
             }
         }
 
-        for (&k, &v) in &tmpl.cflag {
+        for (k, &v) in tmpl.cflag.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::CFLAG.slot_index()].get_mut(k) {
                 *slot = v;
             }
         }
-        for (&k, &v) in &tmpl.equip {
+        for (k, &v) in tmpl.equip.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::EQUIP.slot_index()].get_mut(k) {
                 *slot = v;
             }
         }
-        for (&k, &v) in &tmpl.juel {
+        for (k, &v) in tmpl.juel.iter() {
             if let Some(slot) = ch.data_integer_array[VariableCode::JUEL.slot_index()].get_mut(k) {
                 *slot = v;
             }
         }
-        for (&k, v) in &tmpl.cstr {
+        for (k, v) in tmpl.cstr.iter() {
             if let Some(slot) = ch.data_string_array[VariableCode::CSTR.slot_index()].get_mut(k) {
-                *slot = Some(v.clone());
+                *slot = Some(v.as_ref().to_owned());
             }
         }
         ch

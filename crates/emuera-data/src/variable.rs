@@ -9,79 +9,268 @@ use crate::var_code::{
 use emuera_core::{EmueraError, ReplaceConfig};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Default element value trait for lazily allocated multi-dimensional arrays.
+pub trait ZeroDefault: Clone + Default + PartialEq + 'static {
+    const ZERO_REF: &'static Self;
+    fn is_zero(&self) -> bool;
+}
+
+impl ZeroDefault for i64 {
+    const ZERO_REF: &'static Self = &0;
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        *self == 0
+    }
+}
+
+impl ZeroDefault for Option<String> {
+    const ZERO_REF: &'static Self = &None;
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Array2D<T> {
     pub d0: usize,
     pub d1: usize,
-    pub data: Vec<T>,
+    data: Vec<T>,
 }
 
-impl<T: Clone> Array2D<T> {
-    pub fn new(d0: usize, d1: usize, default_val: T) -> Self {
-        Self {
-            d0,
-            d1,
-            data: vec![default_val; d0.saturating_mul(d1)],
+impl<T: ZeroDefault> PartialEq for Array2D<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.d0 != other.d0 || self.d1 != other.d1 {
+            return false;
+        }
+        match (self.data.is_empty(), other.data.is_empty()) {
+            (true, true) => true,
+            (true, false) => other.data.iter().all(ZeroDefault::is_zero),
+            (false, true) => self.data.iter().all(ZeroDefault::is_zero),
+            (false, false) => self.data == other.data,
         }
     }
+}
 
+impl<T: ZeroDefault + Eq> Eq for Array2D<T> {}
+
+impl<T: ZeroDefault> Array2D<T> {
+    pub fn new(d0: usize, d1: usize, default_val: T) -> Self {
+        let len = d0.saturating_mul(d1);
+        let data = if len == 0 || default_val.is_zero() {
+            Vec::new()
+        } else {
+            vec![default_val; len]
+        };
+        Self { d0, d1, data }
+    }
+
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    #[inline]
+    pub fn as_raw_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    pub fn ensure_data_mut(&mut self) -> &mut [T] {
+        if self.data.is_empty() {
+            let len = self.d0.saturating_mul(self.d1);
+            if len > 0 {
+                self.data = vec![T::default(); len];
+            }
+        }
+        &mut self.data
+    }
+
+    #[inline]
+    pub fn clear_to_default(&mut self) {
+        self.data = Vec::new();
+    }
+
+    #[inline]
     pub fn get(&self, x: usize, y: usize) -> Option<&T> {
         if x < self.d0 && y < self.d1 {
-            Some(&self.data[x * self.d1 + y])
+            if self.data.is_empty() {
+                Some(T::ZERO_REF)
+            } else {
+                Some(&self.data[x * self.d1 + y])
+            }
         } else {
             None
         }
     }
 
+    #[inline]
     pub fn get_mut(&mut self, x: usize, y: usize) -> Option<&mut T> {
         if x < self.d0 && y < self.d1 {
-            Some(&mut self.data[x * self.d1 + y])
+            let idx = x * self.d1 + y;
+            Some(&mut self.ensure_data_mut()[idx])
         } else {
             None
         }
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, val: T) -> bool {
+        if x >= self.d0 || y >= self.d1 {
+            return false;
+        }
+        if self.data.is_empty() && val.is_zero() {
+            return true;
+        }
+        let idx = x * self.d1 + y;
+        self.ensure_data_mut()[idx] = val;
+        true
     }
 
     pub fn fill(&mut self, val: T) {
-        self.data.fill(val);
+        if val.is_zero() {
+            self.data = Vec::new();
+        } else if self.d0 > 0 && self.d1 > 0 {
+            if self.data.is_empty() {
+                self.data = vec![val; self.d0.saturating_mul(self.d1)];
+            } else {
+                self.data.fill(val);
+            }
+        }
+    }
+
+    pub fn permute_first_dim(&mut self, perm: &[usize]) {
+        if self.data.is_empty() || self.d1 == 0 {
+            return;
+        }
+        let d1 = self.d1;
+        let orig = self.data.clone();
+        for (dst, &src) in perm.iter().enumerate() {
+            self.data[dst * d1..(dst + 1) * d1]
+                .clone_from_slice(&orig[src * d1..(src + 1) * d1]);
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Array3D<T> {
     pub d0: usize,
     pub d1: usize,
     pub d2: usize,
-    pub data: Vec<T>,
+    data: Vec<T>,
 }
 
-impl<T: Clone> Array3D<T> {
-    pub fn new(d0: usize, d1: usize, d2: usize, default_val: T) -> Self {
-        Self {
-            d0,
-            d1,
-            d2,
-            data: vec![default_val; d0.saturating_mul(d1).saturating_mul(d2)],
+impl<T: ZeroDefault> PartialEq for Array3D<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.d0 != other.d0 || self.d1 != other.d1 || self.d2 != other.d2 {
+            return false;
+        }
+        match (self.data.is_empty(), other.data.is_empty()) {
+            (true, true) => true,
+            (true, false) => other.data.iter().all(ZeroDefault::is_zero),
+            (false, true) => self.data.iter().all(ZeroDefault::is_zero),
+            (false, false) => self.data == other.data,
         }
     }
+}
 
+impl<T: ZeroDefault + Eq> Eq for Array3D<T> {}
+
+impl<T: ZeroDefault> Array3D<T> {
+    pub fn new(d0: usize, d1: usize, d2: usize, default_val: T) -> Self {
+        let len = d0.saturating_mul(d1).saturating_mul(d2);
+        let data = if len == 0 || default_val.is_zero() {
+            Vec::new()
+        } else {
+            vec![default_val; len]
+        };
+        Self { d0, d1, d2, data }
+    }
+
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    #[inline]
+    pub fn as_raw_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    pub fn ensure_data_mut(&mut self) -> &mut [T] {
+        if self.data.is_empty() {
+            let len = self.d0.saturating_mul(self.d1).saturating_mul(self.d2);
+            if len > 0 {
+                self.data = vec![T::default(); len];
+            }
+        }
+        &mut self.data
+    }
+
+    #[inline]
+    pub fn clear_to_default(&mut self) {
+        self.data = Vec::new();
+    }
+
+    #[inline]
     pub fn get(&self, x: usize, y: usize, z: usize) -> Option<&T> {
         if x < self.d0 && y < self.d1 && z < self.d2 {
-            Some(&self.data[(x * self.d1 + y) * self.d2 + z])
+            if self.data.is_empty() {
+                Some(T::ZERO_REF)
+            } else {
+                Some(&self.data[(x * self.d1 + y) * self.d2 + z])
+            }
         } else {
             None
         }
     }
 
+    #[inline]
     pub fn get_mut(&mut self, x: usize, y: usize, z: usize) -> Option<&mut T> {
         if x < self.d0 && y < self.d1 && z < self.d2 {
-            Some(&mut self.data[(x * self.d1 + y) * self.d2 + z])
+            let idx = (x * self.d1 + y) * self.d2 + z;
+            Some(&mut self.ensure_data_mut()[idx])
         } else {
             None
         }
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, z: usize, val: T) -> bool {
+        if x >= self.d0 || y >= self.d1 || z >= self.d2 {
+            return false;
+        }
+        if self.data.is_empty() && val.is_zero() {
+            return true;
+        }
+        let idx = (x * self.d1 + y) * self.d2 + z;
+        self.ensure_data_mut()[idx] = val;
+        true
     }
 
     pub fn fill(&mut self, val: T) {
-        self.data.fill(val);
+        if val.is_zero() {
+            self.data = Vec::new();
+        } else if self.d0 > 0 && self.d1 > 0 && self.d2 > 0 {
+            if self.data.is_empty() {
+                self.data = vec![val; self.d0.saturating_mul(self.d1).saturating_mul(self.d2)];
+            } else {
+                self.data.fill(val);
+            }
+        }
+    }
+
+    pub fn permute_first_dim(&mut self, perm: &[usize]) {
+        let stride = self.d1 * self.d2;
+        if self.data.is_empty() || stride == 0 {
+            return;
+        }
+        let orig = self.data.clone();
+        for (dst, &src) in perm.iter().enumerate() {
+            self.data[dst * stride..(dst + 1) * stride]
+                .clone_from_slice(&orig[src * stride..(src + 1) * stride]);
+        }
     }
 }
 
@@ -1038,5 +1227,114 @@ mod ops_tests {
         assert_eq!(v.characters[0].data_integer_array[VariableCode::PALAM.slot_index()][0], 0);
         assert!(v.set_default_stain(3, &r).is_err());
         v.set_default_stain(0, &r).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lazy_array_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_array_2d_int_and_str() {
+        let mut a = Array2D::new(4, 3, 0i64);
+        assert!(!a.is_allocated());
+        assert_eq!(a.get(2, 1), Some(&0));
+        assert_eq!(a.get(4, 0), None);
+        assert!(a.set(2, 1, 0));
+        assert!(!a.is_allocated());
+        assert!(!a.set(4, 0, 1));
+        assert!(!a.is_allocated());
+
+        assert!(a.set(2, 1, 42));
+        assert!(a.is_allocated());
+        assert_eq!(a.get(2, 1), Some(&42));
+        assert_eq!(a.get(0, 0), Some(&0));
+
+        let mut b = Array2D::new(4, 3, 0i64);
+        assert_ne!(a, b);
+        b.set(2, 1, 42);
+        assert_eq!(a, b);
+
+        a.fill(0);
+        assert!(!a.is_allocated());
+        let mut zero_alloc = Array2D::new(4, 3, 5i64);
+        assert!(zero_alloc.is_allocated());
+        zero_alloc.set(0, 0, 0);
+        for x in 0..4 {
+            for y in 0..3 {
+                zero_alloc.set(x, y, 0);
+            }
+        }
+        assert!(zero_alloc.is_allocated());
+        assert_eq!(a, zero_alloc);
+        assert_eq!(zero_alloc, a);
+        assert_ne!(a, Array2D::new(3, 4, 0i64));
+
+        // Permute unallocated stays unallocated.
+        a.permute_first_dim(&[3, 2, 1, 0]);
+        assert!(!a.is_allocated());
+        // Permute allocated reverses rows.
+        a.set(0, 2, 7);
+        a.set(3, 1, 9);
+        a.permute_first_dim(&[3, 2, 1, 0]);
+        assert_eq!(a.get(0, 1), Some(&9));
+        assert_eq!(a.get(3, 2), Some(&7));
+        assert_eq!(a.get(0, 2), Some(&0));
+
+        // String Array2D
+        let mut s = Array2D::<Option<String>>::new(2, 2, None);
+        assert!(!s.is_allocated());
+        assert_eq!(s.get(1, 1), Some(&None));
+        assert!(s.set(1, 1, None));
+        assert!(!s.is_allocated());
+        assert!(s.set(0, 1, Some("hi".to_owned())));
+        assert!(s.is_allocated());
+        assert_eq!(s.get(0, 1).and_then(|v| v.as_deref()), Some("hi"));
+        s.fill(None);
+        assert!(!s.is_allocated());
+    }
+
+    #[test]
+    fn lazy_array_3d_int_and_str() {
+        let mut a = Array3D::new(3, 2, 2, 0i64);
+        assert!(!a.is_allocated());
+        assert_eq!(a.get(2, 1, 1), Some(&0));
+        assert_eq!(a.get(3, 0, 0), None);
+        assert!(a.set(1, 0, 1, 0));
+        assert!(!a.is_allocated());
+        assert!(!a.set(3, 0, 0, 5));
+
+        assert!(a.set(0, 1, 1, 11));
+        assert!(a.set(2, 0, 1, 22));
+        assert!(a.is_allocated());
+
+        let unalloc = Array3D::new(3, 2, 2, 0i64);
+        assert_ne!(a, unalloc);
+        let mut alloc_zero = Array3D::new(3, 2, 2, 1i64);
+        for x in 0..3 {
+            for y in 0..2 {
+                for z in 0..2 {
+                    alloc_zero.set(x, y, z, 0);
+                }
+            }
+        }
+        assert_eq!(unalloc, alloc_zero);
+        assert_eq!(alloc_zero, unalloc);
+
+        a.permute_first_dim(&[2, 1, 0]);
+        assert_eq!(a.get(0, 0, 1), Some(&22));
+        assert_eq!(a.get(2, 1, 1), Some(&11));
+
+        a.fill(0);
+        assert!(!a.is_allocated());
+        assert_eq!(a, unalloc);
+
+        let mut s = Array3D::<Option<String>>::new(2, 2, 2, None);
+        assert!(!s.is_allocated());
+        assert_eq!(s.get(1, 1, 1), Some(&None));
+        assert!(s.set(1, 0, 1, Some("abc".to_owned())));
+        assert!(s.is_allocated());
+        s.fill(None);
+        assert!(!s.is_allocated());
     }
 }

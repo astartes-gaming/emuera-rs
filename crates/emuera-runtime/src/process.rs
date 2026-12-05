@@ -4611,9 +4611,7 @@ fn ref_set(
                             let a = &mut ch.data_integer_array_2d[s];
                             let (i, j) =
                                 (chk(ix(r, 0), a.d0, name, 2)?, chk(ix(r, 1), a.d1, name, 3)?);
-                            if let Some(d) = a.get_mut(i, j) {
-                                *d = x;
-                            }
+                            a.set(i, j, x);
                         } else if code.is_array_1d() {
                             let a = &mut ch.data_integer_array[s];
                             let i = chk(ix(r, 0), a.len(), name, 2)?;
@@ -4627,9 +4625,7 @@ fn ref_set(
                             let a = &mut ch.data_string_array_2d[s];
                             let (i, j) =
                                 (chk(ix(r, 0), a.d0, name, 2)?, chk(ix(r, 1), a.d1, name, 3)?);
-                            if let Some(d) = a.get_mut(i, j) {
-                                *d = Some(x);
-                            }
+                            a.set(i, j, Some(x));
                         } else if code.is_array_1d() {
                             let a = &mut ch.data_string_array[s];
                             let i = chk(ix(r, 0), a.len(), name, 2)?;
@@ -4650,16 +4646,12 @@ fn ref_set(
                         let i = chk(ix(r, 0), a.d0, name, 1)?;
                         let j = chk(ix(r, 1), a.d1, name, 2)?;
                         let k = chk(ix(r, 2), a.d2, name, 3)?;
-                        if let Some(d) = a.get_mut(i, j, k) {
-                            *d = x;
-                        }
+                        a.set(i, j, k, x);
                     } else if code.is_array_2d() {
                         let a = &mut vars.data_integer_array_2d[s];
                         let i = chk(ix(r, 0), a.d0, name, 1)?;
                         let j = chk(ix(r, 1), a.d1, name, 2)?;
-                        if let Some(d) = a.get_mut(i, j) {
-                            *d = x;
-                        }
+                        a.set(i, j, x);
                     } else if code.is_array_1d() {
                         let a = &mut vars.data_integer_array[s];
                         let i = chk(ix(r, 0), a.len(), name, 1)?;
@@ -4674,16 +4666,12 @@ fn ref_set(
                         let i = chk(ix(r, 0), a.d0, name, 1)?;
                         let j = chk(ix(r, 1), a.d1, name, 2)?;
                         let k = chk(ix(r, 2), a.d2, name, 3)?;
-                        if let Some(d) = a.get_mut(i, j, k) {
-                            *d = Some(x);
-                        }
+                        a.set(i, j, k, Some(x));
                     } else if code.is_array_2d() {
                         let a = &mut vars.data_string_array_2d[s];
                         let i = chk(ix(r, 0), a.d0, name, 1)?;
                         let j = chk(ix(r, 1), a.d1, name, 2)?;
-                        if let Some(d) = a.get_mut(i, j) {
-                            *d = Some(x);
-                        }
+                        a.set(i, j, Some(x));
                     } else if code.is_array_1d() {
                         let a = &mut vars.data_string_array[s];
                         let i = chk(ix(r, 0), a.len(), name, 1)?;
@@ -4730,17 +4718,13 @@ fn ref_set(
                 (UserDefinedVarStorage::Int2D(a), Value::Int(x)) => {
                     let i = chk(ix(r, 0), a.d0, name, 1)?;
                     let j = chk(ix(r, 1), a.d1, name, 2)?;
-                    if let Some(d) = a.get_mut(i, j) {
-                        *d = x;
-                    }
+                    a.set(i, j, x);
                 }
                 (UserDefinedVarStorage::Int3D(a), Value::Int(x)) => {
                     let i = chk(ix(r, 0), a.d0, name, 1)?;
                     let j = chk(ix(r, 1), a.d1, name, 2)?;
                     let k = chk(ix(r, 2), a.d2, name, 3)?;
-                    if let Some(d) = a.get_mut(i, j, k) {
-                        *d = x;
-                    }
+                    a.set(i, j, k, x);
                 }
                 (UserDefinedVarStorage::Str1D(v), Value::Str(x)) => {
                     let i = chk(ix(r, 0), v.len(), name, 1)?;
@@ -4749,17 +4733,13 @@ fn ref_set(
                 (UserDefinedVarStorage::Str2D(a), Value::Str(x)) => {
                     let i = chk(ix(r, 0), a.d0, name, 1)?;
                     let j = chk(ix(r, 1), a.d1, name, 2)?;
-                    if let Some(d) = a.get_mut(i, j) {
-                        *d = Some(x);
-                    }
+                    a.set(i, j, Some(x));
                 }
                 (UserDefinedVarStorage::Str3D(a), Value::Str(x)) => {
                     let i = chk(ix(r, 0), a.d0, name, 1)?;
                     let j = chk(ix(r, 1), a.d1, name, 2)?;
                     let k = chk(ix(r, 2), a.d2, name, 3)?;
-                    if let Some(d) = a.get_mut(i, j, k) {
-                        *d = Some(x);
-                    }
+                    a.set(i, j, k, Some(x));
                 }
                 _ => return Err(type_mismatch(name)),
             }
@@ -4784,9 +4764,7 @@ fn ref_set(
                 (UserDefCharaArray::Int2D(a), Value::Int(x)) => {
                     let i = chk(ix(r, 0), a.d0, name, 2)?;
                     let j = chk(ix(r, 1), a.d1, name, 3)?;
-                    if let Some(d) = a.get_mut(i, j) {
-                        *d = x;
-                    }
+                    a.set(i, j, x);
                 }
                 (UserDefCharaArray::Str1D(v), Value::Str(x)) => {
                     let i = chk(ix(r, 0), v.len(), name, 2)?;
@@ -4795,9 +4773,7 @@ fn ref_set(
                 (UserDefCharaArray::Str2D(a), Value::Str(x)) => {
                     let i = chk(ix(r, 0), a.d0, name, 2)?;
                     let j = chk(ix(r, 1), a.d1, name, 3)?;
-                    if let Some(d) = a.get_mut(i, j) {
-                        *d = Some(x);
-                    }
+                    a.set(i, j, Some(x));
                 }
                 _ => return Err(type_mismatch(name)),
             }
